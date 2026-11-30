@@ -1,3 +1,4 @@
+import { useAccountEpoch } from "@shared/account-boundary";
 import { countPromptCharacters, parseInputLengthError } from "@shared/prompt-length";
 import { useState, useEffect, useCallback, useMemo, useRef, type FocusEvent } from "react";
 import browser from "webextension-polyfill";
@@ -8,6 +9,7 @@ import { ProcessingScreen } from "./components/ProcessingScreen";
 import { OptimizerResult } from "./components/OptimizerResult";
 import { ActionBar } from "./components/ActionBar";
 import { SiteIcons } from "./components/SiteIcons";
+import { AccountControl } from "./components/AccountControl";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
@@ -568,8 +570,10 @@ function OptimizerApp({
       siteContextPendingRef.current = false;
   }, [sourceContextReady, siteContext.revision]);
 
+  const accountEpoch = useAccountEpoch();
   const sessionDraft = useMemo<PopupSessionDraft>(
     () => ({
+      ...(accountEpoch !== undefined ? { accountEpoch } : {}),
       draftSessionId,
       draftCreatedAt,
       sourceTabId,
@@ -593,6 +597,7 @@ function OptimizerApp({
       ...(resultCompletedAt !== null ? { resultCompletedAt } : {}),
     }),
     [
+      accountEpoch,
       draftSessionId,
       draftCreatedAt,
       sourceTabId,
@@ -1100,16 +1105,20 @@ function OptimizerApp({
         BACKEND_MODE === "fastapi"
           ? async () => {
               const installationId = await getInstallationId();
-              await apiClient.savePrompt({
-                installation_id: installationId,
-                client: "extension",
-                client_version: browser.runtime.getManifest().version,
-                original_text: originalTrimmed,
-                improved_text: improvedTrimmed,
-                meta: { source: viewMode },
-              });
+              await apiClient.savePrompt(
+                {
+                  installation_id: installationId,
+                  client: "extension",
+                  client_version: browser.runtime.getManifest().version,
+                  original_text: originalTrimmed,
+                  improved_text: improvedTrimmed,
+                  meta: { source: viewMode },
+                },
+                accountEpoch,
+              );
             }
           : undefined,
+        accountEpoch,
       );
       refreshLibraryCount();
       return true;
@@ -1136,6 +1145,7 @@ function OptimizerApp({
     mapErrorToToast,
     recoverQuota,
     viewMode,
+    accountEpoch,
     t,
   ]);
 
@@ -1275,6 +1285,7 @@ function OptimizerApp({
           </div>
         </div>
       </header>
+      <AccountControl disabled={loading || saving || layoutTransition} />
 
       <nav className="tab-bar">
         <button

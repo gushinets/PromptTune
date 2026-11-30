@@ -1,0 +1,56 @@
+import browser from "webextension-polyfill";
+
+export const AUTH_SESSION_KEY = "portal_auth_session";
+export const AUTH_OWNER_KEY = "portal_auth_owner";
+export const AUTH_EPOCH_KEY = "portal_auth_epoch";
+export const AUTH_ATTEMPT_KEY = "portal_auth_attempt";
+
+export interface PortalIdentity {
+  tenant_id: string;
+  region: string;
+  user_id: string;
+  consumer_id: string;
+}
+
+export interface PortalSession {
+  session_token: string;
+  identity: PortalIdentity;
+  expires_at: number;
+}
+
+export async function getPortalSession(): Promise<PortalSession | null> {
+  const data = await browser.storage.session.get(AUTH_SESSION_KEY);
+  return (data[AUTH_SESSION_KEY] as PortalSession | undefined) ?? null;
+}
+
+export async function portalHeaders(expectedEpoch?: string): Promise<Record<string, string>> {
+  return withPortalAccountLock<Record<string, string>>(async () => {
+    if (expectedEpoch !== undefined) await assertAccountEpoch(expectedEpoch);
+    const session = await getPortalSession();
+    // Send even an expired local token: the backend must reject it rather than
+    // silently turn a requested authenticated operation into a guest operation.
+    const headers: Record<string, string> = {};
+    if (session) headers.Authorization = `Bearer ${session.session_token}`;
+    return headers;
+  });
+}
+
+export async function activeLibraryKey(): Promise<string> {
+  const data = await browser.storage.local.get(AUTH_OWNER_KEY);
+  return typeof data[AUTH_OWNER_KEY] === "string"
+    ? `portal_library_${data[AUTH_OWNER_KEY]}`
+    : "library";
+}
+
+let accountQueue: Promise<unknown> = Promise.resolve();
+export async function withPortalAccountLock<T>(operation: () => Promise<T>): Promise<T> {
+  if (navigator.locks) return await navigator.locks.request("prompttune-account", operation);
+  const result = accountQueue.then(operation);
+  accountQueue = result.catch(() => undefined);
+  return result;
+}
+
+export async function assertAccountEpoch(expected: string): Promise<void> {
+  const data = await browser.storage.local.get(AUTH_EPOCH_KEY);
+  if ((data[AUTH_EPOCH_KEY] ?? "") !== expected) throw new Error("Account changed");
+}

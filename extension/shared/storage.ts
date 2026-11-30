@@ -1,4 +1,10 @@
 import browser from "webextension-polyfill";
+import {
+  activeLibraryKey,
+  AUTH_EPOCH_KEY,
+  assertAccountEpoch,
+  withPortalAccountLock,
+} from "./portal-session";
 import { ensureBrowserSessionId, getBrowserSessionId } from "./browser-target";
 import { STORAGE_KEYS, LIMITS } from "./constants";
 import type { AudienceMode, ImproveGoal, OptimizerRequestContext } from "./types";
@@ -21,6 +27,7 @@ export function popupHandoffKey(windowId: number): string {
 }
 
 export interface PopupSessionDraft {
+  accountEpoch?: string;
   audienceMode?: AudienceMode | null;
   saveOnEditOnly?: boolean;
   draftSessionId?: string;
@@ -131,8 +138,12 @@ export function getInstallationId(): Promise<string> {
 }
 
 export async function getAll(): Promise<LibraryEntry[]> {
-  const data = await browser.storage.local.get(STORAGE_KEYS.LIBRARY);
-  return (data[STORAGE_KEYS.LIBRARY] as LibraryEntry[]) ?? [];
+  return getLibraryEntries(await activeLibraryKey());
+}
+
+async function getLibraryEntries(key: string): Promise<LibraryEntry[]> {
+  const data = await browser.storage.local.get(key);
+  return (data[key] as LibraryEntry[]) ?? [];
 }
 
 export class LibraryStorageError extends Error {
@@ -145,6 +156,10 @@ export class LibraryStorageError extends Error {
 let libraryQueue: Promise<unknown> = Promise.resolve();
 
 async function withLibraryLock<T>(operation: () => Promise<T>): Promise<T> {
+  return withPortalAccountLock(() => withLibraryWriteLock(operation));
+}
+
+async function withLibraryWriteLock<T>(operation: () => Promise<T>): Promise<T> {
   if (navigator.locks) return navigator.locks.request("prompttune-library", operation);
   // Serialize callers within a context on older browsers without Web Locks.
   const result = libraryQueue.then(operation);
@@ -204,14 +219,18 @@ async function withSaveLease<T>(id: string, operation: () => Promise<T>): Promis
 export async function save(
   entry: Omit<LibraryEntry, "id" | "createdAt">,
   persistRemote?: () => Promise<unknown>,
+  expectedAccountEpoch?: string,
 ): Promise<LibraryEntry> {
+  if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
+  const libraryKey = await activeLibraryKey();
   const newEntry: LibraryEntry = { ...entry, id: crypto.randomUUID(), createdAt: Date.now() };
   if (!boundedLibrary([newEntry]).length) throw new LibraryStorageError();
   if (!persistRemote) {
     await withLibraryLock(async () => {
-      const updated = boundedLibrary([newEntry, ...(await getAll())]);
+      if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
+      const updated = boundedLibrary([newEntry, ...(await getLibraryEntries(libraryKey))]);
       try {
-        await browser.storage.local.set({ [STORAGE_KEYS.LIBRARY]: updated });
+        await browser.storage.local.set({ [libraryKey]: updated });
       } catch {
         throw new LibraryStorageError();
       }
@@ -220,6 +239,7 @@ export async function save(
   }
   return withSaveLease(newEntry.id, async () => {
     await withLibraryLock(async () => {
+      if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
       const pending = [...(await livePendingSaves()), newEntry];
       if (
         storedBytes(STORAGE_KEYS.PENDING_LIBRARY_SAVES, pending) > LIMITS.MAX_PENDING_LIBRARY_BYTES
@@ -237,6 +257,7 @@ export async function save(
     } catch (remoteError) {
       try {
         await withLibraryLock(async () => {
+          if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
           const pending = (await pendingSaves()).filter((item) => item.id !== newEntry.id);
           await browser.storage.local.set({ [STORAGE_KEYS.PENDING_LIBRARY_SAVES]: pending });
         });
@@ -247,12 +268,13 @@ export async function save(
     }
     try {
       await withLibraryLock(async () => {
+        if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
         const pending = await pendingSaves();
         if (!pending.some((item) => item.id === newEntry.id)) throw new LibraryStorageError();
-        const updated = boundedLibrary([newEntry, ...(await getAll())]);
+        const updated = boundedLibrary([newEntry, ...(await getLibraryEntries(libraryKey))]);
         // Move reserved data into the library atomically; pruning happens only now.
         await browser.storage.local.set({
-          [STORAGE_KEYS.LIBRARY]: updated,
+          [libraryKey]: updated,
           [STORAGE_KEYS.PENDING_LIBRARY_SAVES]: pending.filter((item) => item.id !== newEntry.id),
         });
       });
@@ -264,9 +286,10 @@ export async function save(
 }
 
 export async function remove(id: string): Promise<void> {
+  const libraryKey = await activeLibraryKey();
   await withLibraryLock(async () => {
-    const entries = await getAll();
-    await browser.storage.local.set({ [STORAGE_KEYS.LIBRARY]: entries.filter((e) => e.id !== id) });
+    const entries = await getLibraryEntries(libraryKey);
+    await browser.storage.local.set({ [libraryKey]: entries.filter((e) => e.id !== id) });
   });
 }
 
@@ -561,6 +584,10 @@ export async function setPopupSessionDraft(draft: PopupSessionDraft): Promise<vo
     : STORAGE_KEYS.POPUP_SESSION_DRAFT;
   const value = { ...draft, updatedAt: Date.now() } satisfies StoredPopupSessionDraft;
   await withOptimizerStorageLock(async () => {
+    if (draft.accountEpoch !== undefined) {
+      const current = await browser.storage.local.get(AUTH_EPOCH_KEY);
+      if ((current[AUTH_EPOCH_KEY] ?? "") !== draft.accountEpoch) return;
+    }
     await writeWithDraftBudget(key, value, value);
   });
 }
@@ -576,6 +603,8 @@ export async function initializePopupSessionDraft(
   if (!draft.draftSessionId) throw new Error("Selection draft identity unavailable");
   const id = draft.draftSessionId;
   return withOptimizerStorageLock(async () => {
+    if (draft.accountEpoch !== undefined || draft.improved)
+      await assertAccountEpoch(draft.accountEpoch ?? "");
     const existing = await getPopupSessionDraftById(id);
     if (existing) return { created: false, draft: existing };
     if (options.restoreLatestResult) {
@@ -603,6 +632,10 @@ export async function initializePopupSessionDraft(
 /** Keep draft growth from blocking selection/panel handoffs, including after an upgrade. */
 export async function setOptimizerHandoff(key: string, value: unknown): Promise<void> {
   await withOptimizerStorageLock(async () => {
+    const epoch = (value as { accountEpoch?: unknown } | null)?.accountEpoch;
+    if (typeof epoch === "string") await assertAccountEpoch(epoch);
+    const draft = (value as { draft?: PopupSessionDraft } | null)?.draft;
+    if (draft) await assertAccountEpoch(draft.accountEpoch ?? "");
     await writeWithDraftBudget(key, value);
   });
 }

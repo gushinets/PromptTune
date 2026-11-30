@@ -3,6 +3,13 @@ import {
   INSTALLATION_REGISTRATION_ALARM,
   INSTALLATION_TIMESTAMP_ALARM_PREFIX,
 } from "@shared/installation-registration";
+import {
+  loginToPortal,
+  logoutFromPortal,
+  portalStatus,
+  preparePortalView,
+} from "@shared/portal-auth";
+import { AUTH_EPOCH_KEY, assertAccountEpoch } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
@@ -492,6 +499,31 @@ export default defineBackground(() => {
     const msg = raw as Message;
 
     switch (msg.type) {
+      case "AUTH_INIT":
+      case "AUTH_STATUS":
+      case "AUTH_LOGIN":
+      case "AUTH_LOGOUT": {
+        const source = sender.url?.split("?")[0];
+        if (
+          source !== browser.runtime.getURL("popup.html") &&
+          source !== browser.runtime.getURL("sidepanel.html")
+        )
+          throw new Error("Invalid authentication sender");
+        try {
+          if (msg.type === "AUTH_INIT") {
+            await preparePortalView();
+            return { ok: true };
+          }
+          if (msg.type === "AUTH_STATUS") return await portalStatus();
+          for (const request of pendingRequests.values()) request.abort();
+          if (msg.type === "AUTH_LOGIN") await loginToPortal();
+          else await logoutFromPortal();
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+
       case "GET_PENDING_PANEL_HANDOFFS": {
         if (sender.url !== browser.runtime.getURL("sidepanel.html")) return { intents: [] };
         return { intents: pendingPanelHandoffs(msg.windowId) };
@@ -552,6 +584,7 @@ export default defineBackground(() => {
         const controller = owner?.controller ?? new AbortController();
         pendingRequests.set(requestKey, controller);
         try {
+          const authEpoch = (await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY];
           if (BACKEND_MODE === "fastapi") {
             await apiClient.promptInputLimit(true);
             apiClient.validateImproveInput(msg.payload.text);
@@ -618,8 +651,13 @@ export default defineBackground(() => {
                 client_ts: Date.now() / 1000,
               },
               controller.signal,
+              typeof authEpoch === "string" ? authEpoch : "",
             );
 
+            controller.signal.throwIfAborted();
+            const latestEpoch = (await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY];
+            if (latestEpoch !== authEpoch) throw new Error("Account changed");
+            result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at = Date.now();
             if (typeof result.latency_ms !== "number") {
               result.latency_ms = Date.now() - startedAt;
@@ -664,6 +702,7 @@ export default defineBackground(() => {
       }
 
       case "SHOW_QUOTA": {
+        if (msg.payload.result) await assertAccountEpoch(msg.payload.result.account_epoch ?? "");
         if (!sender.tab) throw new Error("Quota window requires a source tab");
         await openQuotaWindow(
           msg.payload.original,

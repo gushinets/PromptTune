@@ -1,0 +1,215 @@
+import browser from "webextension-polyfill";
+import { API_BASE_URL } from "./constants";
+import {
+  getInstallationId,
+  POPUP_DRAFT_PREFIX,
+  POPUP_HANDOFF_KEY,
+  withOptimizerStorageLock,
+} from "./storage";
+import {
+  AUTH_ATTEMPT_KEY,
+  AUTH_EPOCH_KEY,
+  AUTH_OWNER_KEY,
+  AUTH_SESSION_KEY,
+  getPortalSession,
+  withPortalAccountLock,
+  type PortalSession,
+} from "./portal-session";
+
+export { AUTH_ATTEMPT_KEY, AUTH_SESSION_KEY } from "./portal-session";
+const ATTEMPT_TTL_MS = 15 * 60 * 1000;
+interface PkceAttempt {
+  state: string;
+  verifier: string;
+  challenge: string;
+  createdAt: number;
+}
+
+function base64url(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+export async function createPkceAttempt(): Promise<PkceAttempt> {
+  const state = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  const challenge = base64url(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))),
+  );
+  return { state, verifier, challenge, createdAt: Date.now() };
+}
+
+async function authRequest<T>(path: string, body?: unknown, token?: string): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}/v1/auth/${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(15_000),
+    cache: "no-store",
+  });
+  if (!response.ok)
+    throw new Error(response.status === 401 ? "Sign in again" : "Portal login unavailable");
+  return response.json() as Promise<T>;
+}
+
+let transitionQueue: Promise<unknown> = Promise.resolve();
+function withAccountTransition<T>(operation: () => Promise<T>): Promise<T> {
+  const result = transitionQueue.then(operation);
+  transitionQueue = result.catch(() => undefined);
+  return result;
+}
+
+async function changeOwner(session: PortalSession | null): Promise<void> {
+  return withPortalAccountLock(() =>
+    withOptimizerStorageLock(async () => {
+      const data = await browser.storage.local.get(null);
+      const sensitive = Object.keys(data).filter(
+        (key) =>
+          key.startsWith(POPUP_DRAFT_PREFIX) ||
+          key.startsWith(POPUP_HANDOFF_KEY) ||
+          key.startsWith("optimizer_panel_") ||
+          key.startsWith("optimizer_selection_") ||
+          key === "popup_session_draft" ||
+          key === "pending_library_saves",
+      );
+      if (sensitive.length) await browser.storage.local.remove(sensitive);
+      if (session) {
+        const { tenant_id, region, user_id } = session.identity;
+        // Canonical scope, including tenant and region, isolates equal user IDs.
+        const owner = base64url(
+          new Uint8Array(
+            await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(JSON.stringify([tenant_id, region, user_id])),
+            ),
+          ),
+        );
+        await browser.storage.session.set({ [AUTH_SESSION_KEY]: session });
+        await browser.storage.local.set({ [AUTH_OWNER_KEY]: owner });
+      } else {
+        await browser.storage.session.remove(AUTH_SESSION_KEY);
+        await browser.storage.local.remove(AUTH_OWNER_KEY);
+      }
+      // Every open extension view discards in-memory results on account transitions.
+      await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
+      await browser.storage.local.set({ [AUTH_EPOCH_KEY]: crypto.randomUUID() });
+    }),
+  );
+}
+
+let loginInFlight: Promise<void> | null = null;
+
+export function loginToPortal(): Promise<void> {
+  if (loginInFlight) return loginInFlight;
+  const operation = async () => {
+    const attempt = await createPkceAttempt();
+    await browser.storage.session.set({ [AUTH_ATTEMPT_KEY]: attempt });
+    try {
+      const { authorization_url } = await authRequest<{ authorization_url: string }>("start", {
+        state: attempt.state,
+        code_challenge: attempt.challenge,
+        extension_id: browser.runtime.id,
+      });
+      if (new URL(authorization_url).protocol !== "https:") throw new Error("Invalid portal URL");
+      const callback = await browser.identity.launchWebAuthFlow({
+        url: authorization_url,
+        interactive: true,
+      });
+      if (!callback) throw new Error("Login canceled");
+      await finishPortalLogin(callback);
+    } finally {
+      await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
+    }
+  };
+  loginInFlight = operation().finally(() => {
+    loginInFlight = null;
+  });
+  return loginInFlight;
+}
+
+export async function finishPortalLogin(callback: string): Promise<void> {
+  const data = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
+  const attempt = data[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
+  const url = new URL(callback);
+  const redirect = new URL(browser.identity.getRedirectURL("portal-callback"));
+  const params = new URLSearchParams(url.hash.slice(1));
+  if (
+    !attempt ||
+    Date.now() - attempt.createdAt > ATTEMPT_TTL_MS ||
+    url.origin !== redirect.origin ||
+    url.pathname !== redirect.pathname ||
+    params.get("state") !== attempt.state ||
+    params.has("error") ||
+    !params.get("code")
+  ) {
+    throw new Error("Invalid or canceled login attempt");
+  }
+  const session = await authRequest<PortalSession>("exchange", {
+    state: attempt.state,
+    code: params.get("code"),
+    code_verifier: attempt.verifier,
+    installation_id: await getInstallationId(),
+  });
+  await withAccountTransition(async () => {
+    const latest = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
+    if ((latest[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined)?.state !== attempt.state) {
+      await authRequest("logout", {}, session.session_token).catch(() => undefined);
+      throw new Error("Login canceled");
+    }
+    await changeOwner(session);
+    await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
+  });
+}
+
+export async function logoutFromPortal(): Promise<void> {
+  const session = await withAccountTransition(async () => {
+    const current = await getPortalSession();
+    await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
+    // Clear local access even if the network/portal is unavailable.
+    await changeOwner(null);
+    return current;
+  });
+  if (session) await authRequest("logout", {}, session.session_token).catch(() => undefined);
+}
+
+export async function portalStatus(): Promise<{
+  enabled: boolean;
+  signedIn: boolean;
+  pending: boolean;
+  userId?: string;
+}> {
+  const session = await getPortalSession();
+  const attempt = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
+  const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
+  let signedIn = false;
+  if (session && session.expires_at * 1000 > Date.now()) {
+    try {
+      await authRequest("session", undefined, session.session_token);
+      signedIn = true;
+    } catch {
+      /* Expired/revoked tokens remain until explicit login/logout; never fall back silently. */
+    }
+  }
+  const config = await authRequest<{ enabled: boolean }>("config").catch(() => ({
+    enabled: false,
+  }));
+  return {
+    enabled: config.enabled,
+    signedIn,
+    pending: !!pending && Date.now() - pending.createdAt < ATTEMPT_TTL_MS,
+    ...(session ? { userId: session.identity.user_id } : {}),
+  };
+}
+
+/** Called before mounting any extension view, including after a browser restart. */
+export async function preparePortalView(): Promise<void> {
+  await withAccountTransition(async () => {
+    const data = await browser.storage.local.get(AUTH_OWNER_KEY);
+    if (data[AUTH_OWNER_KEY] && !(await getPortalSession())) await changeOwner(null);
+  });
+}

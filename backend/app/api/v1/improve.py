@@ -14,9 +14,10 @@ from app.dependencies import (
     get_redis,
 )
 from app.goals import normalize_goal_selection
+from app.services.portal_auth import optional_portal_identity
 from app.services.prompt_service import PromptService
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(optional_portal_identity)])
 
 
 def _extract_changes(result_meta: object) -> list[str] | None:

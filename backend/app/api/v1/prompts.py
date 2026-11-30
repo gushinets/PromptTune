@@ -13,8 +13,9 @@ from app.dependencies import (
     get_db,
     get_redis,
 )
+from app.services.portal_auth import optional_portal_identity
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(optional_portal_identity)])
 
 
 @router.post("/prompts", response_model=SavePromptResponse)

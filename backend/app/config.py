@@ -107,6 +107,13 @@ class BotConfig:
     analytics_retention_months: int
     analytics_ingest_req_per_min: int
 
+    portal_api_url: str | None = None
+    portal_authorize_url: str | None = None
+    portal_service_key: str | None = None
+    portal_consumer_id: str | None = None
+    portal_tenant_id: str | None = None
+    portal_region: str | None = None
+    portal_callback_url: str | None = None
     llm_reasoning_effort: str | None = None
     free_req_per_ip_min: int = 50
     smtp_host: str | None = None
@@ -125,6 +132,13 @@ class BotConfig:
         llm_model = _get_env("LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini"
 
         return cls(
+            portal_api_url=_get_env("PORTAL_API_URL"),
+            portal_authorize_url=_get_env("PORTAL_AUTHORIZE_URL"),
+            portal_service_key=_get_env("PORTAL_SERVICE_KEY"),
+            portal_consumer_id=_get_env("PORTAL_CONSUMER_ID"),
+            portal_tenant_id=_get_env("PORTAL_TENANT_ID"),
+            portal_region=_get_env("PORTAL_REGION"),
+            portal_callback_url=_get_env("PORTAL_CALLBACK_URL"),
             database_url=_get_env(
                 "DATABASE_URL",
                 "postgresql+asyncpg://prompttune:prompttune@localhost:5432/prompttune",
@@ -172,6 +186,35 @@ class BotConfig:
 
     def validate(self) -> None:
         """Validate configuration consistency and business rules."""
+        portal_values = (
+            self.portal_api_url,
+            self.portal_authorize_url,
+            self.portal_service_key,
+            self.portal_consumer_id,
+            self.portal_tenant_id,
+            self.portal_region,
+            self.portal_callback_url,
+        )
+        if any(portal_values):
+            from urllib.parse import urlparse
+
+            if not all(portal_values):
+                raise ValueError("All PORTAL_* authentication settings must be configured together")
+            for value in (self.portal_api_url, self.portal_authorize_url, self.portal_callback_url):
+                parsed = urlparse(value)
+                if (
+                    parsed.scheme != "https"
+                    or not parsed.netloc
+                    or parsed.username
+                    or parsed.password
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    raise ValueError(
+                        "Portal URLs must be fixed HTTPS URLs without credentials or query"
+                    )
+            if urlparse(self.portal_callback_url).path != "/v1/auth/callback":
+                raise ValueError("PORTAL_CALLBACK_URL must point to /v1/auth/callback")
         if self.llm_backend not in ("OPENAI", "OPENROUTER"):
             raise ValueError(
                 f"LLM_BACKEND must be one of: OPENAI, OPENROUTER. Got: {self.llm_backend}"

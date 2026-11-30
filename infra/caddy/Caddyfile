@@ -13,6 +13,15 @@ api.anytoolai.store {
 
 	log {
 		output stdout
-		format console
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					replace code REDACTED
+					replace state REDACTED
+				}
+				resp_headers>Location delete
+			}
+		}
 	}
 }

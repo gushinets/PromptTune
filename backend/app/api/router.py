@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1.analytics import router as analytics_router
+from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
 from app.api.v1.improve import router as improve_router
 from app.api.v1.limits import router as limits_router
@@ -15,3 +16,5 @@ api_router.include_router(limits_router, prefix="/v1", tags=["limits"])
 api_router.include_router(analytics_router, prefix="/v1", tags=["analytics"])
 
 api_router.include_router(public_config_router, prefix="/v1", tags=["config"])
+
+api_router.include_router(auth_router, prefix="/v1", tags=["auth"])

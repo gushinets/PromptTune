@@ -1,6 +1,14 @@
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 export const en = {
+  accountSignIn: "Sign in",
+  accountSignOut: "Sign out",
+  accountGuest: "Guest",
+  accountSignedIn: "Portal account",
+  accountPending: "Signing in…",
+  accountSignInAgain: "Sign in again",
+  accountError: "Login was canceled or is unavailable. You can continue as a guest.",
+
   returnToResult: "Return to result",
   quotaPending: "Improvements are still processing. Your balance will refresh when they finish.",
   emailBonusAlreadyClaimed:

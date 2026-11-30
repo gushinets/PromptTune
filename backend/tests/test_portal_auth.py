@@ -1,0 +1,302 @@
+import base64
+import hashlib
+from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from app.config import settings
+from app.dependencies import get_redis
+from app.main import app
+from app.services.portal_auth import portal_post as real_portal_post
+
+STATE = "s" * 43
+VERIFIER = "v" * 43
+CHALLENGE = (
+    base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).decode().rstrip("=")
+)
+EXTENSION = "a" * 32
+IDENTITY = {"tenant_id": "tenant", "region": "test", "user_id": "user", "consumer_id": "optimizer"}
+
+
+@pytest.fixture
+async def auth(client, monkeypatch):
+    from app.services import portal_auth
+
+    for name, value in {
+        "portal_api_url": "https://portal.test",
+        "portal_authorize_url": "https://portal.test/authorize",
+        "portal_service_key": "server-secret",
+        "portal_consumer_id": "optimizer",
+        "portal_tenant_id": "tenant",
+        "portal_region": "test",
+        "portal_callback_url": "https://api.test/v1/auth/callback",
+        "allowed_origins": f"chrome-extension://{EXTENSION}",
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    values = {}
+    redis = AsyncMock()
+
+    async def put(key, value, **kwargs):
+        if kwargs.get("nx") and key in values:
+            return False
+        values[key] = value
+        return True
+
+    async def take(key):
+        return values.pop(key, None)
+
+    redis.set.side_effect = put
+    redis.get.side_effect = lambda key: values.get(key)
+    redis.getdel.side_effect = take
+
+    async def delete(key):
+        return values.pop(key, None)
+
+    redis.delete.side_effect = delete
+    app.dependency_overrides[get_redis] = lambda: redis
+    post = AsyncMock(
+        side_effect=[
+            {"access_token": "delegated", "expires_in": 3600},
+            {"active": True, **IDENTITY},
+        ]
+    )
+    monkeypatch.setattr(portal_auth, "portal_post", post)
+    return client, post, values
+
+
+async def start(client, **changes):
+    return await client.post(
+        "/v1/auth/start",
+        json={
+            "state": STATE,
+            "code_challenge": CHALLENGE,
+            "extension_id": EXTENSION,
+            **changes,
+        },
+    )
+
+
+async def exchange(client, **changes):
+    return await client.post(
+        "/v1/auth/exchange",
+        json={
+            "state": STATE,
+            "code": "one-time-code",
+            "code_verifier": VERIFIER,
+            "installation_id": "installation-one",
+            **changes,
+        },
+    )
+
+
+async def test_auth_start_binds_fixed_callback_and_s256(auth):
+    client, _, _ = auth
+    response = await start(client)
+    assert response.status_code == 200
+    params = parse_qs(urlparse(response.json()["authorization_url"]).query)
+    assert params["redirect_uri"] == [settings.portal_callback_url]
+    assert params["consumer_id"] == ["optimizer"]
+    assert params["state"] == [STATE]
+    assert params["code_challenge_method"] == ["S256"]
+    assert params["code_challenge"] == [CHALLENGE]
+    assert (await start(client, extension_id="b" * 32)).status_code == 403
+    assert (await start(client)).status_code == 409
+
+
+async def test_callback_relays_only_to_initiating_extension_without_caching(auth):
+    client, _, _ = auth
+    await start(client)
+    response = await client.get(
+        "/v1/auth/callback", params={"state": STATE, "code": "code"}, follow_redirects=False
+    )
+    assert response.status_code == 303
+    target = urlparse(response.headers["location"])
+    assert target.netloc == f"{EXTENSION}.chromiumapp.org"
+    assert parse_qs(target.fragment) == {"state": [STATE], "code": ["code"]}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert (
+        await client.get("/v1/auth/callback", params={"state": "foreign", "code": "code"})
+    ).status_code == 400
+
+
+@pytest.mark.parametrize("changes", [{"state": "f" * 43}, {"code_verifier": "w" * 43}])
+async def test_bad_attempt_cannot_exchange(auth, changes):
+    client, portal, _ = auth
+    await start(client)
+    assert (await exchange(client, **changes)).status_code == 400
+    portal.assert_not_awaited()
+
+
+async def test_login_returns_opaque_session_and_durable_installation_link(auth, mock_db):
+    client, portal, values = auth
+    await start(client)
+    response = await exchange(client)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["identity"] == IDENTITY
+    assert "delegated" not in response.text and "server-secret" not in response.text
+    assert any("delegated" in value for value in values.values())
+    from app.db.models import PortalIdentityLink
+
+    links = [
+        call.args[0]
+        for call in mock_db.add.call_args_list
+        if isinstance(call.args[0], PortalIdentityLink)
+    ]
+    assert links[0].installation_id == "installation-one"
+    assert links[0].user_id == "user"
+    assert (await exchange(client)).status_code == 400
+    assert portal.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"active": False},
+        {"tenant_id": "foreign"},
+        {"region": "foreign"},
+        {"consumer_id": "foreign"},
+        {"user_id": ""},
+    ],
+)
+async def test_untrusted_portal_scope_cannot_create_session(auth, mock_db, scope):
+    client, portal, values = auth
+    portal.side_effect = [
+        {"access_token": "delegated", "expires_in": 3600},
+        {"active": True, **IDENTITY, **scope},
+    ]
+    await start(client)
+    assert (await exchange(client)).status_code == 401
+    assert not any(key.startswith("portal:session:") for key in values)
+
+
+async def test_revocation_is_checked_each_request_and_logout_invalidates_session(auth, mock_db):
+    client, portal, _ = auth
+    await start(client)
+    data = (await exchange(client)).json()
+    headers = {"Authorization": f"Bearer {data['session_token']}"}
+    portal.side_effect = None
+    portal.return_value = {"active": True, **IDENTITY}
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
+    portal.return_value = {"active": False}
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 401
+    assert (await client.post("/v1/auth/logout", headers=headers)).status_code == 200
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 401
+
+
+async def test_expired_attempt_and_unknown_session_fail_closed(auth, mock_db):
+    client, _, _ = auth
+    assert (await exchange(client)).status_code == 400
+    assert (await client.get("/v1/auth/session")).status_code == 401
+    assert (
+        await client.get("/v1/auth/session", headers={"Authorization": "Bearer unknown"})
+    ).status_code == 401
+
+
+async def test_two_installations_share_canonical_owner_but_keep_distinct_installation_ids(
+    auth, mock_db
+):
+    client, portal, _ = auth
+    identities = []
+    for installation, state in [("installation-one", STATE), ("installation-two", "t" * 43)]:
+        portal.side_effect = [
+            {"access_token": "delegated", "expires_in": 3600},
+            {"active": True, **IDENTITY},
+        ]
+        await start(client, state=state)
+        response = await exchange(client, state=state, installation_id=installation)
+        assert response.status_code == 200
+        identities.append(response.json()["identity"])
+    assert identities[0] == identities[1]
+    from app.db.models import PortalIdentityLink
+
+    assert {
+        call.args[0].installation_id
+        for call in mock_db.add.call_args_list
+        if isinstance(call.args[0], PortalIdentityLink)
+    } == {"installation-one", "installation-two"}
+
+
+async def test_authenticated_improve_rejects_expired_session_before_guest_quota(auth, mock_db):
+    client, _, _ = auth
+    response = await client.post(
+        "/v1/improve",
+        headers={"Authorization": "Bearer expired"},
+        json={"text": "test", "installation_id": "installation"},
+    )
+    assert response.status_code == 401
+    mock_db.quota_reserve.assert_not_awaited()
+
+
+async def test_rejected_portal_code_cannot_be_retried(auth, mock_db):
+    from fastapi import HTTPException
+
+    client, portal, _ = auth
+    portal.side_effect = HTTPException(401, "Invalid code")
+    await start(client)
+    assert (await exchange(client)).status_code == 401
+    assert (await exchange(client)).status_code == 400
+    mock_db.add.assert_not_called()
+
+
+@pytest.mark.parametrize("ttl", [0, -1, True, "3600", None])
+async def test_invalid_portal_expiry_does_not_create_session(auth, mock_db, ttl):
+    client, portal, values = auth
+    portal.side_effect = [{"access_token": "delegated", "expires_in": ttl}]
+    await start(client)
+    assert (await exchange(client)).status_code == 502
+    assert not any(key.startswith("portal:session:") for key in values)
+
+
+async def test_portal_http_adapter_uses_server_auth_and_consumer_scope(auth, monkeypatch):
+    import json
+
+    import httpx
+
+    original_client = httpx.AsyncClient
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        assert str(request.url) == "https://portal.test/internal/v1/backend-sessions/exchange"
+        assert request.headers["Authorization"] == "Bearer server-secret"
+        assert json.loads(request.content) == {"consumer_id": "optimizer", "code": "one-time"}
+        return httpx.Response(200, json={"access_token": "delegated", "expires_in": 3600})
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    data = await real_portal_post("exchange", {"code": "one-time"})
+    assert data["access_token"] == "delegated"
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "status, expected", [(401, 401), (410, 401), (429, 503), (500, 503), (302, 503)]
+)
+async def test_portal_http_adapter_fails_closed_without_exposing_response_secrets(
+    auth, monkeypatch, status, expected
+):
+    import httpx
+    from fastapi import HTTPException
+
+    original_client = httpx.AsyncClient
+
+    def respond(request):
+        return httpx.Response(
+            status, text="private token or secret", headers={"Location": "https://foreign.test"}
+        )
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    with pytest.raises(HTTPException) as error:
+        await real_portal_post("introspect", {"token": "delegated"})
+    assert error.value.status_code == expected
+    assert "private" not in error.value.detail

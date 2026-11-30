@@ -1,3 +1,5 @@
+import browser from "webextension-polyfill";
+import { AccountBoundary } from "@shared/account-boundary";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { PrivateSelectionNotice } from "./PrivateSelectionNotice";
@@ -17,10 +19,16 @@ async function main() {
     );
     return;
   }
+  const initialized = (await browser.runtime.sendMessage({ type: "AUTH_INIT" })) as
+    | { ok?: boolean }
+    | undefined;
+  if (!initialized?.ok) return;
   const selectionSession = await loadSelectionSession(window.location.search);
   createRoot(root).render(
     <I18nProvider>
-      <App viewMode="popup" {...selectionSession} />
+      <AccountBoundary>
+        <App viewMode="popup" {...selectionSession} />
+      </AccountBoundary>
     </I18nProvider>,
   );
 }

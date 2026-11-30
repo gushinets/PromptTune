@@ -1,0 +1,63 @@
+# Payment Portal login (ANY-955)
+
+**Draft implementation; keep disabled.** The existing adapter is not yet compatible with the producer contract found in Payment Portal `origin/main` at `7826d696`. Registration, contract alignment and live acceptance are deferred. The configuration examples below are placeholders.
+
+Chrome login runs in the extension background via `chrome.identity.launchWebAuthFlow`, so closing the action popup does not cancel it. Every attempt generates independent 256-bit state and a PKCE verifier. The extension saves these in `storage.session` before opening the portal, sends only the S256 challenge to `/v1/auth/start`, and verifies state and the exact Chromium redirect origin/path before exchanging the code.
+
+The portal callback registered for the consumer is **the backend HTTPS URL**, never the Chromium URL. `/v1/auth/callback` resolves the server-side state record and redirects to `https://<initiating-extension-id>.chromiumapp.org/portal-callback#code=…&state=…`. The extension ID must be an exact `chrome-extension://…` entry in `ALLOWED_ORIGINS`. No request-supplied redirect target is accepted. Callback responses use `no-store` and `no-referrer`.
+
+The backend atomically consumes each attempt, checks the PKCE verifier, exchanges the one-time code using its service credentials, and introspects the delegated session. It returns a separate random session handle; the delegated token stays in Redis. Protected requests introspect again and require matching `consumer_id`, configured `tenant_id`/`region`, and the same `user_id` as at login. No caching is introduced in ANY-955. Invalid/expired/revoked sessions return 401 without guest fallback. Logout deletes the local backend handle even if the delegated session remains valid at the portal. Closing the browser clears extension session storage and requires a new login.
+
+Login history is stored in `portal_identity_links` (migration `009`), with the original installation ID and verified canonical owner. Existing consent-controlled guest analytics remain unchanged and can be joined by installation ID and login timestamps. This history does not reclassify guest usage or debit a paid allowance.
+
+Saved libraries are separated by SHA-256 of `[tenant_id, region, user_id]`. The existing `library` key remains the guest library. Login/logout clears transient results, drafts and pending saves, changes the browser handoff nonce, and reloads open editors. Stale request results and editor autosaves are rejected using the account epoch. Guest installation ID, quota and email bonus are preserved. Authenticated improve calls currently still use the existing guest execution path; paid access/debit belong to ANY-956/957.
+
+## Server configuration
+
+Set all seven variables together in the backend environment (`infra/.env` for Compose). Missing all variables leaves portal login disabled; partial/invalid configuration fails startup. Do not put service credentials in a `VITE_*` variable, extension build or ticket.
+
+```dotenv
+PORTAL_API_URL=https://portal-api.example.com
+PORTAL_AUTHORIZE_URL=https://portal.example.com/authorize
+PORTAL_SERVICE_KEY=<server-side-secret>
+PORTAL_CONSUMER_ID=<registered-consumer>
+PORTAL_TENANT_ID=<tenant>
+PORTAL_REGION=<region>
+PORTAL_CALLBACK_URL=https://api.anytoolai.store/v1/auth/callback
+```
+
+Apply `alembic upgrade head` before enabling the configuration. Register the exact callback with the portal, add every permitted Chrome extension ID to `ALLOWED_ORIGINS`, and rebuild the extension to include the `identity` permission. No portal host permission is needed: only the browser navigation goes to the portal. The Chrome manifest requires version 116 or later, which keeps the service worker alive while `launchWebAuthFlow` is pending. Firefox continues to use the existing guest path; this ticket targets Chrome.
+
+Run Uvicorn with `--no-access-log` (included in the image/dev Compose commands); `prompttune.access` already records paths without queries. Caddy filters callback code/state and drops response Location from its logs using the official [log filter syntax](https://caddyserver.com/docs/caddyfile/directives/log). Any additional ingress or debug logging must also avoid callback query strings, Location, Authorization and request bodies for exchange.
+
+## Portal adapter contract and outstanding live acceptance
+
+**Known producer incompatibilities; not verified against a running Portal.** ANY-961 owns registration and the test endpoint/credentials handoff. The local portal working tree was on the old `ANY-103` branch; subsequent inspection found the actual [product backend contract at 7826d696](https://github.com/gushinets/payments-portal/blob/7826d696/docs/contracts/product-backend-api/README.md) in `origin/main`.
+
+The current adapter and tests still use the provisional schema listed below. Before enabling login, align these differences:
+
+- Authorize is `/[locale]/backend/authorize` and accepts exactly `consumer_id`, `state`, `code_challenge`, `code_challenge_method`; it refuses the currently added `response_type`/`redirect_uri` fields.
+- The registered backend callback receives code/state in the URL fragment, not a server-visible query. Add the callback relay page/flow needed to pass the fragment safely to the initiating extension; the current GET handler alone cannot read it.
+- Exchange accepts only `{code, code_verifier}`. Consumer identity comes from service authentication. Its V2 response contains `expires_at`, canonical scope, `consumer_policy_revision` and `token_type`, not `expires_in`.
+- Introspection accepts `{access_token}` and returns V2 canonical scope, `consumer_policy_revision` and `valid_until`; there is no `active` flag. Validate the producer schema and expiry instead of the provisional response.
+
+The site `https://any-tool-ai.ru` serves the portal and `/ru/backend/authorize`, but unauthenticated GET and empty-body POST checks for both internal backend-session endpoints returned HTTP 404. This does not identify a working production service API. Configured Optimizer consumer credentials/callback registration were not found in the available environment files. Keep live checks as NOT RUN and do not treat passing provisional fixture tests as proof of producer compatibility.
+
+The following describes the **current provisional adapter**, not the authoritative Portal contract:
+
+- Authorize: configured URL with `consumer_id`, `response_type=code`, fixed `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`. Portal must preserve this attempt through registration and email verification.
+- `POST /internal/v1/backend-sessions/exchange`: service `Authorization: Bearer <PORTAL_SERVICE_KEY>`; JSON `{consumer_id, code, code_verifier, redirect_uri}`. Expected response `{access_token: string, expires_in: positive number}`. Portal must atomically reject expired/replayed codes and bind each code to its consumer, callback and PKCE challenge.
+- `POST /internal/v1/backend-sessions/introspect`: same service auth; JSON `{consumer_id, token}`. Expected response `{active: boolean, tenant_id: string, region: string, user_id: string, consumer_id: string}`. Only literal `active: true` and exact scope matches authorize requests.
+- Redirects are not followed by the backend client; errors never expose portal response bodies or credentials. Upstream 400/401/403/404/410 become 401; transport/other upstream failures become 503.
+- Local sessions expire no later than `min(expires_in, 24 hours)` and are introspected on each protected operation. Attempts expire in 15 minutes and are consumed on the first exchange, including failed verifier/code attempts. An interrupted or failed exchange starts a fresh login; it is never blindly retried.
+
+## Acceptance on the test portal
+
+1. Configure the registered consumer/callback/credentials from ANY-961 and migrate the backend. Confirm `/v1/auth/config` reports `enabled: true`.
+2. Load a Chrome build with its allowlisted extension ID. Click Sign in, close the extension popup, register and confirm email, then reopen the extension. Repeat with an existing account. Verify the same installation ID and the expected verified portal user.
+3. Sign in from a second installation. Verify identical tenant/region/user and distinct installation IDs in `portal_identity_links`.
+4. Substitute state/verifier, expire/reuse a code, cancel the portal window, and revoke/expire the portal session. No invalid session may be created. Invalid authenticated improve/save requests must return 401 before quota reservation; logout restores the guest path.
+5. Save an account result, leave it open in a side panel and standalone window, and log out from another surface while requests/saves are in flight. Open another account. The old library/results must not appear. Sign back into the first account to confirm its library is preserved separately; guest library/quota/email bonus must also be unchanged.
+6. Check API/ingress logs for callback code/state, verifier, credentials and tokens; none should be present. Record real Portal build/configuration and PASS/FAIL evidence without secrets. These real registration/email/Chrome checks have not been run by the fixture tests.
+
+Local checks use `backend/.venv/bin/pytest backend/tests`, extension `npm test`, `npm run typecheck`, `npm run lint`, and `npm run build`. PostgreSQL integration tests require `QUOTA_TEST_DATABASE_URL`; Redis integration tests require `ABUSE_TEST_REDIS_URL`. Use disposable test services. Missing integration services produce skips, not evidence of a live check. Migration `009` was separately exercised through upgrade, downgrade to `008`, and upgrade on a disposable PostgreSQL 16 instance during implementation.

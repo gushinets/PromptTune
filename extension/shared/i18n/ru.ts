@@ -3,6 +3,14 @@ import { formatCharacterCount } from "../prompt-length";
 import type { TranslationKeys } from "./en";
 
 export const ru: TranslationKeys = {
+  accountSignIn: "Войти",
+  accountSignOut: "Выйти",
+  accountGuest: "Гость",
+  accountSignedIn: "Аккаунт портала",
+  accountPending: "Выполняется вход…",
+  accountSignInAgain: "Войти повторно",
+  accountError: "Вход отменён или недоступен. Можно продолжить в гостевом режиме.",
+
   returnToResult: "Вернуться к результату",
   quotaPending: "Улучшения ещё обрабатываются. Остаток обновится после завершения запросов.",
   emailBonusAlreadyClaimed:

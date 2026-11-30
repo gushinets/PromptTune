@@ -394,6 +394,7 @@ describe("App", () => {
           original_text: "Original | prompt",
           improved_text: "Keep this successful result",
         }),
+        undefined,
       );
       expect(restoredData.library).toEqual([
         expect.objectContaining({

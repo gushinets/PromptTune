@@ -24,6 +24,7 @@ export async function openQuotaWindow(
     const limits = result?.rate_limit;
     if (limits) {
       await setOptimizerHandoff(key, {
+        ...(result?.account_epoch !== undefined ? { accountEpoch: result.account_epoch } : {}),
         quotaOnly: true,
         sourceSessionId: sessionId,
         expiresAt: Date.now() + LIMITS.HANDOFF_TTL_MS,
@@ -69,6 +70,7 @@ export async function openQuotaWindow(
   }
   await initializePopupSessionDraft(
     {
+      ...(result?.account_epoch !== undefined ? { accountEpoch: result.account_epoch } : {}),
       draftSessionId,
       draftCreatedAt: Date.now(),
       sourceTabId: source.id,
@@ -94,6 +96,7 @@ export async function openQuotaWindow(
   );
   if (result?.rate_limit) {
     await setOptimizerHandoff(`optimizer_selection_${draftSessionId}`, {
+      ...(result?.account_epoch !== undefined ? { accountEpoch: result.account_epoch } : {}),
       text: original,
       sourceTabId: source.id,
       sourceSessionId,

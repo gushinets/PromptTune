@@ -10,6 +10,7 @@ WebExtension `storage.session`).
 - **infra/** — Docker Compose configs, Caddy reverse proxy
 - **docs/** — Project documentation
   - Metrics runbook: `docs/metrics.md`
+  - Chrome Payment Portal login: [configuration and acceptance](docs/portal-auth.md)
 
 ## Quick Start
 

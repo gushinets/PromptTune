@@ -25,6 +25,7 @@ export default defineConfig({
   }),
   manifest: (env) => ({
     name: "PromptOptimizer",
+    ...(env.browser !== "firefox" ? { minimum_chrome_version: "116" } : {}),
     description: "Improve your AI prompts with one click",
     icons: {
       "16": "icon-16.png",
@@ -32,7 +33,7 @@ export default defineConfig({
       "48": "icon-48.png",
       "128": "icon-128.png",
     },
-    permissions: ["storage", "activeTab", "sidePanel", "contextMenus", "alarms"],
+    permissions: ["identity", "storage", "activeTab", "sidePanel", "contextMenus", "alarms"],
     host_permissions: [
       getApiHostPermission(),
       "https://chatgpt.com/*",
