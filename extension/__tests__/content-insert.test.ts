@@ -275,7 +275,11 @@ it.each([
   document.body.append(field);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
     if ((message as Message).type === "IMPROVE_REQUEST")
-      return { type: "IMPROVE_ERROR", error: { kind: "api", status, detail } };
+      return {
+        type: "IMPROVE_ERROR",
+        account_epoch: "submitted-account",
+        error: { kind: "api", status, detail },
+      };
     return { ok: true };
   });
   const work = handle({ type: "IMPROVE_ACTIVE_FIELD" });
@@ -283,6 +287,12 @@ it.each([
   else await work;
   expect(field.value).toBe("Existing prompt");
   const showQuota = expect.objectContaining({ type: "SHOW_QUOTA" });
-  if (status === 429) expect(browser.runtime.sendMessage).toHaveBeenCalledWith(showQuota);
+  if (status === 429)
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "SHOW_QUOTA",
+        payload: expect.objectContaining({ account_epoch: "submitted-account" }),
+      }),
+    );
   else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(showQuota);
 });

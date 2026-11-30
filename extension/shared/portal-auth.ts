@@ -8,6 +8,8 @@ import {
 } from "./storage";
 import {
   AUTH_ATTEMPT_KEY,
+  AUTH_RECOVERY_KEY,
+  AUTH_TRANSITION_KEY,
   AUTH_EPOCH_KEY,
   AUTH_OWNER_KEY,
   AUTH_SESSION_KEY,
@@ -64,40 +66,81 @@ function withAccountTransition<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
+interface AccountRecovery {
+  session: PortalSession | null;
+  owner: string | null;
+  epoch: string;
+  browserSession: string;
+}
+
+async function restoreAccount(previous: AccountRecovery): Promise<void> {
+  if (previous.session) await browser.storage.session.set({ [AUTH_SESSION_KEY]: previous.session });
+  else await browser.storage.session.remove(AUTH_SESSION_KEY);
+  await browser.storage.session.set({ optimizer_browser_session: previous.browserSession });
+  // Publish ownership and unblock access together, after credentials are restored.
+  await browser.storage.local.set({
+    [AUTH_OWNER_KEY]: previous.owner,
+    [AUTH_EPOCH_KEY]: previous.epoch,
+    [AUTH_TRANSITION_KEY]: false,
+  });
+  await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
+}
+
 async function changeOwner(session: PortalSession | null): Promise<void> {
   return withPortalAccountLock(() =>
     withOptimizerStorageLock(async () => {
       const data = await browser.storage.local.get(null);
-      const sensitive = Object.keys(data).filter(
-        (key) =>
-          key.startsWith(POPUP_DRAFT_PREFIX) ||
-          key.startsWith(POPUP_HANDOFF_KEY) ||
-          key.startsWith("optimizer_panel_") ||
-          key.startsWith("optimizer_selection_") ||
-          key === "popup_session_draft" ||
-          key === "pending_library_saves",
-      );
-      if (sensitive.length) await browser.storage.local.remove(sensitive);
-      if (session) {
-        const { tenant_id, region, user_id } = session.identity;
-        // Canonical scope, including tenant and region, isolates equal user IDs.
-        const owner = base64url(
-          new Uint8Array(
-            await crypto.subtle.digest(
-              "SHA-256",
-              new TextEncoder().encode(JSON.stringify([tenant_id, region, user_id])),
-            ),
-          ),
+      if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
+      const sessionData = await browser.storage.session.get([
+        AUTH_SESSION_KEY,
+        "optimizer_browser_session",
+      ]);
+      const previous: AccountRecovery = {
+        session: (sessionData[AUTH_SESSION_KEY] as PortalSession | undefined) ?? null,
+        owner: (data[AUTH_OWNER_KEY] as string | undefined) ?? null,
+        epoch: (data[AUTH_EPOCH_KEY] as string | undefined) ?? "",
+        browserSession:
+          (sessionData.optimizer_browser_session as string | undefined) ?? crypto.randomUUID(),
+      };
+      await browser.storage.session.set({ [AUTH_RECOVERY_KEY]: previous });
+      // A failed/crashed publication must block both credentials and library access.
+      await browser.storage.local.set({ [AUTH_TRANSITION_KEY]: true });
+      try {
+        const sensitive = Object.keys(data).filter(
+          (key) =>
+            key.startsWith(POPUP_DRAFT_PREFIX) ||
+            key.startsWith(POPUP_HANDOFF_KEY) ||
+            key.startsWith("optimizer_panel_") ||
+            key.startsWith("optimizer_selection_") ||
+            key === "popup_session_draft" ||
+            key === "pending_library_saves",
         );
-        await browser.storage.session.set({ [AUTH_SESSION_KEY]: session });
-        await browser.storage.local.set({ [AUTH_OWNER_KEY]: owner });
-      } else {
-        await browser.storage.session.remove(AUTH_SESSION_KEY);
-        await browser.storage.local.remove(AUTH_OWNER_KEY);
+        if (sensitive.length) await browser.storage.local.remove(sensitive);
+        let owner: string | null = null;
+        if (session) {
+          const { tenant_id, region, user_id } = session.identity;
+          owner = base64url(
+            new Uint8Array(
+              await crypto.subtle.digest(
+                "SHA-256",
+                new TextEncoder().encode(JSON.stringify([tenant_id, region, user_id])),
+              ),
+            ),
+          );
+          await browser.storage.session.set({ [AUTH_SESSION_KEY]: session });
+        } else await browser.storage.session.remove(AUTH_SESSION_KEY);
+        await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
+        await browser.storage.local.set({
+          [AUTH_OWNER_KEY]: owner,
+          [AUTH_EPOCH_KEY]: crypto.randomUUID(),
+          [AUTH_TRANSITION_KEY]: false,
+        });
+      } catch (error) {
+        // If rollback also fails, retain the marker/journal for AUTH_INIT recovery.
+        await restoreAccount(previous).catch(() => undefined);
+        throw error;
       }
-      // Every open extension view discards in-memory results on account transitions.
-      await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
-      await browser.storage.local.set({ [AUTH_EPOCH_KEY]: crypto.randomUUID() });
+      await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
     }),
   );
 }
@@ -161,7 +204,12 @@ export async function finishPortalLogin(callback: string): Promise<void> {
       await authRequest("logout", {}, session.session_token).catch(() => undefined);
       throw new Error("Login canceled");
     }
-    await changeOwner(session);
+    try {
+      await changeOwner(session);
+    } catch (error) {
+      await authRequest("logout", {}, session.session_token).catch(() => undefined);
+      throw error;
+    }
     await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
   });
 }
@@ -209,6 +257,20 @@ export async function portalStatus(): Promise<{
 /** Called before mounting any extension view, including after a browser restart. */
 export async function preparePortalView(): Promise<void> {
   await withAccountTransition(async () => {
+    await withPortalAccountLock(async () => {
+      const status = await browser.storage.local.get(AUTH_TRANSITION_KEY);
+      if (status[AUTH_TRANSITION_KEY]) {
+        const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
+        await restoreAccount(
+          (saved[AUTH_RECOVERY_KEY] as AccountRecovery | undefined) ?? {
+            session: null,
+            owner: null,
+            epoch: crypto.randomUUID(),
+            browserSession: crypto.randomUUID(),
+          },
+        );
+      }
+    });
     const data = await browser.storage.local.get(AUTH_OWNER_KEY);
     if (data[AUTH_OWNER_KEY] && !(await getPortalSession())) await changeOwner(null);
   });

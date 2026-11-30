@@ -1844,3 +1844,25 @@ it("accepts the next confirmed live transfer after a confirmation error", async 
   ).toBe(false);
   expect(data[firstKey]).toBeUndefined();
 });
+
+it("keeps the recovery editor empty after a startup failure in a signed-in account", async () => {
+  const { AccountBoundary } = await import("@shared/account-boundary");
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    portal_auth_epoch: "account-a",
+    audience_mode: "ai",
+    library: [],
+    popup_session_draft: { ...selected.draft, accountEpoch: "account-a", updatedAt: Date.now() },
+  });
+  vi.mocked(browser.windows.getCurrent).mockRejectedValueOnce(new Error("Window unavailable"));
+  await act(async () =>
+    root.render(
+      <AccountBoundary>
+        <SidepanelApp />
+      </AccountBoundary>,
+    ),
+  );
+  expect(host.querySelector('[role="alert"]')).not.toBeNull();
+  await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
+  expect(host.querySelector<HTMLTextAreaElement>(".original-textarea")?.value).toBe("");
+  expect(host.textContent).not.toContain("Improved selection");
+});

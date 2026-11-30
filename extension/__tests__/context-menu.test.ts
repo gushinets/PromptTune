@@ -65,6 +65,7 @@ it("opens the optimizer with an isolated, exact selection payload", async () => 
   expect(key).toBeTruthy();
   expect(browser.storage.local.set).toHaveBeenCalledWith({
     [key!]: {
+      accountEpoch: "",
       text: "  Привет 👋\nworld  ",
       sourceTabId: 42,
       sourceSessionId: "test-session",

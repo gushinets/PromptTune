@@ -85,7 +85,7 @@ it.each(hosts)("quota handoff on %s preserves goal %s", async (hostname, goal) =
   await handle({ type: "IMPROVE_ACTIVE_FIELD" });
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
     type: "SHOW_QUOTA",
-    payload: { original: "Original prompt", goal },
+    payload: { original: "Original prompt", goal, account_epoch: "" },
   });
   expect(field.value).toBe("Original prompt");
 });

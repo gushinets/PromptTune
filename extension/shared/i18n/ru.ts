@@ -3,6 +3,7 @@ import { formatCharacterCount } from "../prompt-length";
 import type { TranslationKeys } from "./en";
 
 export const ru: TranslationKeys = {
+  accountInitError: "Не удалось подготовить аккаунт. Повторите попытку, чтобы открыть редактор.",
   accountSignIn: "Войти",
   accountSignOut: "Выйти",
   accountGuest: "Гость",

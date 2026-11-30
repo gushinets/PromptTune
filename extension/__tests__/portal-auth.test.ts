@@ -219,7 +219,7 @@ it("clears stale account drafts after the browser session storage was reset", as
   local.optimizer_panel_handoff_7_private = { improved: "private result" };
   local.optimizer_selection_private = { text: "private prompt" };
   await preparePortalView();
-  expect(local.portal_auth_owner).toBeUndefined();
+  expect(local.portal_auth_owner).toBeNull();
   expect(local.optimizer_panel_handoff_7_private).toBeUndefined();
   expect(local.optimizer_selection_private).toBeUndefined();
   expect(local.library).toEqual([{ id: "guest" }]);
@@ -270,4 +270,148 @@ it("does not publish a stale quota selection containing the previous original", 
     }),
   ).rejects.toThrow("Account changed");
   expect(local.optimizer_selection_private).toBeUndefined();
+});
+
+it("restores the previous credentials and owner if publishing the new owner fails", async () => {
+  const previous = {
+    session_token: "previous",
+    identity: { ...identity, user_id: "previous" },
+    expires_at: Date.now() / 1000 + 3600,
+  };
+  stored[AUTH_SESSION_KEY] = previous;
+  local.portal_auth_owner = "previous-owner";
+  local.portal_auth_epoch = "previous-epoch";
+  const attempt = await createPkceAttempt();
+  stored[AUTH_ATTEMPT_KEY] = attempt;
+  let fail = true;
+  vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+    if (fail && "portal_auth_owner" in data) {
+      fail = false;
+      throw new Error("Storage failed");
+    }
+    Object.assign(local, data);
+  });
+  request.mockResolvedValue(
+    new Response(
+      JSON.stringify({ session_token: "new", identity, expires_at: Date.now() / 1000 + 3600 }),
+      { status: 200 },
+    ),
+  );
+  await expect(
+    finishPortalLogin(
+      `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+    ),
+  ).rejects.toThrow("Storage failed");
+  expect(stored[AUTH_SESSION_KEY]).toEqual(previous);
+  expect(local.portal_auth_owner).toBe("previous-owner");
+  expect(local.portal_auth_epoch).toBe("previous-epoch");
+});
+
+it("blocks access after a failed rollback and recovers the previous account on retry", async () => {
+  const { portalHeaders } = await import("@shared/portal-session");
+  const { preparePortalView } = await import("@shared/portal-auth");
+  const previous = { session_token: "previous", identity, expires_at: Date.now() / 1000 + 3600 };
+  stored[AUTH_SESSION_KEY] = previous;
+  local.portal_auth_owner = "previous-owner";
+  local.portal_auth_epoch = "previous-epoch";
+  const attempt = await createPkceAttempt();
+  stored[AUTH_ATTEMPT_KEY] = attempt;
+  request.mockResolvedValue(
+    new Response(
+      JSON.stringify({ session_token: "new", identity, expires_at: Date.now() / 1000 + 3600 }),
+      { status: 200 },
+    ),
+  );
+  vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+    if ("portal_auth_owner" in data) throw new Error("Storage unavailable");
+    Object.assign(local, data);
+  });
+  await expect(
+    finishPortalLogin(
+      `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+    ),
+  ).rejects.toThrow();
+  await expect(portalHeaders()).rejects.toThrow("Account recovery required");
+  await expect(getAll()).rejects.toThrow("Account recovery required");
+  vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+    Object.assign(local, data);
+  });
+  await preparePortalView();
+  expect(await portalHeaders("previous-epoch")).toEqual({ Authorization: "Bearer previous" });
+  expect(local.portal_auth_owner).toBe("previous-owner");
+});
+
+it("rejects stale input-only quota drafts after the account changes", async () => {
+  const { openQuotaWindow } = await import("@shared/quota-window");
+  local.portal_auth_epoch = "new-account";
+  await expect(
+    openQuotaWindow(
+      "private old original",
+      undefined,
+      { id: 42 } as never,
+      "general",
+      "previous-account",
+    ),
+  ).rejects.toThrow("Account changed");
+  expect(JSON.stringify(local)).not.toContain("private old original");
+  expect(browser.windows.create).not.toHaveBeenCalled();
+});
+
+it("keeps a failed first login on the guest path without sending the new token", async () => {
+  const { portalHeaders } = await import("@shared/portal-session");
+  const attempt = await createPkceAttempt();
+  stored[AUTH_ATTEMPT_KEY] = attempt;
+  let fail = true;
+  vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+    if (fail && "portal_auth_owner" in data) {
+      fail = false;
+      throw new Error("Storage failed");
+    }
+    Object.assign(local, data);
+  });
+  request.mockResolvedValue(
+    new Response(
+      JSON.stringify({ session_token: "new", identity, expires_at: Date.now() / 1000 + 3600 }),
+      { status: 200 },
+    ),
+  );
+  await expect(
+    finishPortalLogin(
+      `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+    ),
+  ).rejects.toThrow();
+  expect(await portalHeaders("")).toEqual({});
+  expect(await getAll()).toEqual([{ id: "guest" }]);
+});
+
+it("skips a newer foreign-account draft when restoring the current account", async () => {
+  const { getPopupSessionDraft } = await import("@shared/storage");
+  const template = {
+    activeTab: "improve",
+    original: "private original",
+    improved: "private result",
+    changes: [],
+    goal: null,
+    lastRequestId: null,
+    lastRequestContextKey: null,
+    lastModel: null,
+    lastLatencyMs: null,
+    attemptN: 0,
+    updatedAt: Date.now(),
+  };
+  local.portal_auth_epoch = "current-account";
+  local.optimizer_draft_foreign = {
+    ...template,
+    draftSessionId: "foreign",
+    draftCreatedAt: 200,
+    accountEpoch: "foreign-account",
+  };
+  local.optimizer_draft_current = {
+    ...template,
+    original: "current original",
+    draftSessionId: "current",
+    draftCreatedAt: 100,
+    accountEpoch: "current-account",
+  };
+  expect((await getPopupSessionDraft(false))?.original).toBe("current original");
 });

@@ -1,7 +1,8 @@
 import browser from "webextension-polyfill";
 import {
-  activeLibraryKey,
   AUTH_EPOCH_KEY,
+  AUTH_TRANSITION_KEY,
+  activeLibraryKey,
   assertAccountEpoch,
   withPortalAccountLock,
 } from "./portal-session";
@@ -332,6 +333,13 @@ export async function getPopupSessionDraft(
         if (!handoff || handoff.windowId !== window.id) return null;
         const browserSessionId = await getBrowserSessionId();
         await browser.storage.local.remove(key).catch(() => undefined);
+        if (isPopupSessionDraft(handoff.draft)) {
+          try {
+            await assertAccountEpoch(handoff.draft.accountEpoch ?? "");
+          } catch {
+            return null;
+          }
+        }
         return !!browserSessionId &&
           handoff.browserSessionId === browserSessionId &&
           typeof handoff.expiresAt === "number" &&
@@ -352,6 +360,9 @@ async function selectPopupSessionDraft(
   options: { independent?: boolean; resultOnly?: boolean },
   lockHeld = false,
 ): Promise<PopupSessionDraft | null> {
+  const custody = await browser.storage.local.get([AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY]);
+  if (custody[AUTH_TRANSITION_KEY]) return null;
+  const currentEpoch = custody[AUTH_EPOCH_KEY] ?? "";
   // Generic restores open an independent editor; explicit one-shot handoffs above retain identity.
   const restored = (draft: PopupSessionDraft): PopupSessionDraft =>
     options.independent
@@ -370,6 +381,7 @@ async function selectPopupSessionDraft(
       return (
         key.startsWith(POPUP_DRAFT_PREFIX) &&
         isPopupSessionDraft(draft) &&
+        (draft.accountEpoch ?? "") === currentEpoch &&
         (!options.resultOnly || Boolean(draft.improved.trim())) &&
         typeof updatedAt === "number" &&
         Number.isFinite(updatedAt) &&
@@ -397,6 +409,7 @@ async function selectPopupSessionDraft(
     | boolean
     | undefined;
   if (!draft) return null;
+  if (isPopupSessionDraft(draft) && (draft.accountEpoch ?? "") !== currentEpoch) return null;
   if (
     options.resultOnly &&
     (typeof draft !== "object" || !isPopupSessionDraft(draft) || !draft.improved.trim())
@@ -449,6 +462,11 @@ export async function getPopupSessionDraftById(id: string): Promise<PopupSession
   const data = await browser.storage.local.get(key);
   const draft = data[key] as Partial<StoredPopupSessionDraft> | undefined;
   const updatedAt = draft?.updatedAt;
+  try {
+    await assertAccountEpoch(draft?.accountEpoch ?? "");
+  } catch {
+    return null;
+  }
   if (
     !isPopupSessionDraft(draft) ||
     draft.draftSessionId !== id ||
@@ -584,9 +602,10 @@ export async function setPopupSessionDraft(draft: PopupSessionDraft): Promise<vo
     : STORAGE_KEYS.POPUP_SESSION_DRAFT;
   const value = { ...draft, updatedAt: Date.now() } satisfies StoredPopupSessionDraft;
   await withOptimizerStorageLock(async () => {
-    if (draft.accountEpoch !== undefined) {
-      const current = await browser.storage.local.get(AUTH_EPOCH_KEY);
-      if ((current[AUTH_EPOCH_KEY] ?? "") !== draft.accountEpoch) return;
+    try {
+      await assertAccountEpoch(draft.accountEpoch ?? "");
+    } catch {
+      return;
     }
     await writeWithDraftBudget(key, value, value);
   });
@@ -603,8 +622,7 @@ export async function initializePopupSessionDraft(
   if (!draft.draftSessionId) throw new Error("Selection draft identity unavailable");
   const id = draft.draftSessionId;
   return withOptimizerStorageLock(async () => {
-    if (draft.accountEpoch !== undefined || draft.improved)
-      await assertAccountEpoch(draft.accountEpoch ?? "");
+    await assertAccountEpoch(draft.accountEpoch ?? "");
     const existing = await getPopupSessionDraftById(id);
     if (existing) return { created: false, draft: existing };
     if (options.restoreLatestResult) {

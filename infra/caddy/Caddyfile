@@ -1,4 +1,17 @@
 {
+	log default {
+		output stdout
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					replace code REDACTED
+					replace state REDACTED
+				}
+				resp_headers>Location delete
+			}
+		}
+	}
 	# Optional: set an email for ACME notifications.
 	# email ops@anytoolai.store
 }

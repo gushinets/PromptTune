@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import secrets
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -104,6 +105,7 @@ async def create_session(redis, delegated: dict) -> tuple[str, PortalIdentity, i
     identity = verified_identity(await portal_post("introspect", {"token": token}))
     ttl = min(int(ttl), SESSION_MAX_TTL)
     local_token = secrets.token_urlsafe(32)
+    expires_at = int(time.time()) + ttl
     await redis.set(
         session_key(local_token),
         json.dumps(
@@ -112,9 +114,9 @@ async def create_session(redis, delegated: dict) -> tuple[str, PortalIdentity, i
                 "identity": identity.as_dict(),
             }
         ),
-        ex=ttl,
+        exat=expires_at,
     )
-    return local_token, identity, ttl
+    return local_token, identity, expires_at
 
 
 async def optional_portal_identity(

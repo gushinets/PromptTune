@@ -2,7 +2,6 @@ import base64
 import hashlib
 import json
 import secrets
-import time
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
@@ -97,11 +96,25 @@ async def callback(
     if raw is None or (not code and not error):
         raise HTTPException(400, "Invalid or expired login attempt")
     attempt = json.loads(raw)
+    # Select a server-owned URL by exact configured origin; Redis/client text
+    # never becomes the redirect host, even if a saved attempt is malformed.
+    redirects = {
+        origin.removeprefix(
+            "chrome-extension://"
+        ): f"https://{origin.removeprefix('chrome-extension://')}.chromiumapp.org/portal-callback"
+        for origin in settings.allowed_origins_list
+        if origin.startswith("chrome-extension://")
+        and len(origin.removeprefix("chrome-extension://")) == 32
+        and all(char in "abcdefghijklmnop" for char in origin.removeprefix("chrome-extension://"))
+    }
+    target = redirects.get(attempt.get("extension_id"))
+    if target is None:
+        raise HTTPException(400, "Extension is no longer registered")
     params = {"state": state}
     # Forward only a generic cancellation marker, never arbitrary error descriptions.
     params.update({"error": "access_denied"} if error else {"code": code})
     return RedirectResponse(
-        f"https://{attempt['extension_id']}.chromiumapp.org/portal-callback#{urlencode(params)}",
+        f"{target}#{urlencode(params)}",
         status_code=303,
         headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
     )
@@ -132,7 +145,7 @@ async def exchange(
             "redirect_uri": settings.portal_callback_url,
         },
     )
-    token, identity, ttl = await create_session(redis, delegated)
+    token, identity, expires_at = await create_session(redis, delegated)
     try:
         db.add(
             PortalIdentityLink(
@@ -148,7 +161,7 @@ async def exchange(
     return {
         "session_token": token,
         "identity": identity.as_dict(),
-        "expires_at": int(time.time()) + ttl,
+        "expires_at": expires_at,
     }
 
 

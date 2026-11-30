@@ -137,6 +137,19 @@ interface AppProps {
 }
 
 export function App(props: AppProps) {
+  const epoch = useAccountEpoch();
+  if (
+    epoch !== undefined &&
+    ((props.initialDraft && (props.initialDraft.accountEpoch ?? "") !== epoch) ||
+      (props.initialSelection && (props.initialSelection.accountEpoch ?? "") !== epoch))
+  ) {
+    props = {
+      ...props,
+      initialDraft: undefined,
+      initialSelection: undefined,
+      initialQuota: undefined,
+    };
+  }
   if (props.quotaOnly)
     return (
       <QuotaOnlyWindow initialQuota={props.initialQuota} returnTarget={props.quotaReturnTarget} />
@@ -153,6 +166,14 @@ function OptimizerApp({
   quotaReturnTarget,
 }: AppProps) {
   const t = useT();
+  const viewEpoch = useAccountEpoch();
+  const [accountEpoch] = useState(() =>
+    initialDraft
+      ? (initialDraft.accountEpoch ?? "")
+      : initialSelection
+        ? (initialSelection.accountEpoch ?? "")
+        : viewEpoch,
+  );
   const [initialQuotaSnapshot] = useState(initialQuota);
   const [isSelectionLaunch] = useState(
     () => viewMode === "popup" && new URLSearchParams(window.location.search).has("selection"),
@@ -444,6 +465,8 @@ function OptimizerApp({
             : getPopupSessionDraft(viewMode === "popup", { independent: true }),
     ])
       .then(([mode, draft]) => {
+        if (viewEpoch !== undefined && draft && (draft.accountEpoch ?? "") !== viewEpoch)
+          draft = null;
         const resultMode =
           draft && isOptimizerRequestContext(draft.result_context)
             ? draft.result_context.mode
@@ -498,7 +521,7 @@ function OptimizerApp({
         setSessionDraftLoaded(true);
         setModeReady(true);
       });
-  }, [initialSelection, initialDraft, viewMode, isSelectionLaunch]);
+  }, [initialSelection, initialDraft, viewMode, isSelectionLaunch, viewEpoch]);
 
   useEffect(() => {
     if (!sessionDraftLoaded) return;
@@ -570,7 +593,6 @@ function OptimizerApp({
       siteContextPendingRef.current = false;
   }, [sourceContextReady, siteContext.revision]);
 
-  const accountEpoch = useAccountEpoch();
   const sessionDraft = useMemo<PopupSessionDraft>(
     () => ({
       ...(accountEpoch !== undefined ? { accountEpoch } : {}),

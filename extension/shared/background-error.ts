@@ -1,6 +1,7 @@
 import { ApiError } from "./api-client";
 
 export type BackgroundErrorResponse = {
+  account_epoch?: string;
   type: "IMPROVE_ERROR" | "LIMITS_ERROR";
   error:
     | { kind: "api"; status: number; detail: string }
@@ -46,4 +47,9 @@ export function throwIfBackgroundFailed(response: unknown): void {
   const restored = new Error(error.message);
   restored.name = error.name;
   throw restored;
+}
+
+export function backgroundAccountEpoch(response: unknown): string | undefined {
+  if (!response || typeof response !== "object" || !("account_epoch" in response)) return;
+  return typeof response.account_epoch === "string" ? response.account_epoch : undefined;
 }

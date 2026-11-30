@@ -28,7 +28,7 @@ PORTAL_CALLBACK_URL=https://api.anytoolai.store/v1/auth/callback
 
 Apply `alembic upgrade head` before enabling the configuration. Register the exact callback with the portal, add every permitted Chrome extension ID to `ALLOWED_ORIGINS`, and rebuild the extension to include the `identity` permission. No portal host permission is needed: only the browser navigation goes to the portal. The Chrome manifest requires version 116 or later, which keeps the service worker alive while `launchWebAuthFlow` is pending. Firefox continues to use the existing guest path; this ticket targets Chrome.
 
-Run Uvicorn with `--no-access-log` (included in the image/dev Compose commands); `prompttune.access` already records paths without queries. Caddy filters callback code/state and drops response Location from its logs using the official [log filter syntax](https://caddyserver.com/docs/caddyfile/directives/log). Any additional ingress or debug logging must also avoid callback query strings, Location, Authorization and request bodies for exchange.
+Run Uvicorn with `--no-access-log` (included in the image/dev Compose commands); `prompttune.access` already records paths without queries. Caddy filters callback code/state and drops response Location in both global runtime logs and site access logs using the official [log filter syntax](https://caddyserver.com/docs/caddyfile/directives/log). Any additional ingress or debug logging must also avoid callback query strings, Location, Authorization and request bodies for exchange.
 
 ## Portal adapter contract and outstanding live acceptance
 
@@ -61,3 +61,9 @@ The following describes the **current provisional adapter**, not the authoritati
 6. Check API/ingress logs for callback code/state, verifier, credentials and tokens; none should be present. Record real Portal build/configuration and PASS/FAIL evidence without secrets. These real registration/email/Chrome checks have not been run by the fixture tests.
 
 Local checks use `backend/.venv/bin/pytest backend/tests`, extension `npm test`, `npm run typecheck`, `npm run lint`, and `npm run build`. PostgreSQL integration tests require `QUOTA_TEST_DATABASE_URL`; Redis integration tests require `ABUSE_TEST_REDIS_URL`. Use disposable test services. Missing integration services produce skips, not evidence of a live check. Migration `009` was separately exercised through upgrade, downgrade to `008`, and upgrade on a disposable PostgreSQL 16 instance during implementation.
+
+### Review regression coverage
+
+Popup bootstrap loads selections after account initialization under the shared account lock. Stored custody epochs are checked before restore and retained for autosaves; initialization failures keep editors blocked and expose a localized Retry action. Input-only quota launches carry the epoch captured by the failed improve request.
+
+Account publication uses a private recovery journal in session storage and a public in-progress marker in local storage. Credential/library access is blocked during incomplete transitions. Storage failures roll back the prior session/owner/epoch; if rollback also fails, AUTH_INIT retries recovery before editors mount. Recovery without a surviving session journal restores a fresh guest context. Local backend session responses use the same absolute deadline enforced by Redis, including when identity-link commits are slow.

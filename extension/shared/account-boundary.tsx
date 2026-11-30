@@ -1,43 +1,76 @@
 import browser from "webextension-polyfill";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { AUTH_EPOCH_KEY } from "./portal-session";
+import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "./portal-session";
+import { useT } from "./i18n";
 
 const AccountEpochContext = createContext<string | undefined>(undefined);
 export function useAccountEpoch(): string | undefined {
   return useContext(AccountEpochContext);
 }
 
-/** Do not mount editors until stale account state from a browser restart is cleared. */
-export function AccountBoundary({ children }: { children: ReactNode }) {
+/** Initialize custody before loading any prompt and block editors on recoverable failures. */
+export function AccountBoundary({
+  children,
+  load,
+}: {
+  children?: ReactNode;
+  load?: (epoch: string) => Promise<ReactNode>;
+}) {
+  const t = useT();
   const [epoch, setEpoch] = useState("");
-  const [ready, setReady] = useState(false);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [content, setContent] = useState<ReactNode>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
-    void browser.runtime
-      .sendMessage({ type: "AUTH_INIT" })
-      .then(async (raw) => {
-        const result = raw as { ok?: boolean } | undefined;
-        if (!result?.ok) return;
-        const data = await browser.storage.local.get(AUTH_EPOCH_KEY);
-        if (active) {
-          setEpoch((data[AUTH_EPOCH_KEY] as string | undefined) ?? "");
-          setReady(true);
-        }
-      })
-      .catch(() => undefined);
+    let invalidated = false;
+    setState("loading");
     const changed = (changes: Record<string, unknown>, area: string) => {
       if (area === "local" && AUTH_EPOCH_KEY in changes) {
-        // Destroy the entire editor context, including asynchronous save callbacks.
+        invalidated = true;
+        setState("loading");
         window.location.reload();
       }
     };
     browser.storage.onChanged.addListener(changed);
+    void (async () => {
+      try {
+        const result = (await browser.runtime.sendMessage({ type: "AUTH_INIT" })) as
+          | { ok?: boolean }
+          | undefined;
+        if (!result?.ok) throw new Error("Initialization unavailable");
+        await withPortalAccountLock(async () => {
+          const data = await browser.storage.local.get(AUTH_EPOCH_KEY);
+          const initialEpoch = (data[AUTH_EPOCH_KEY] as string | undefined) ?? "";
+          const loaded = load ? await load(initialEpoch) : null;
+          await assertAccountEpoch(initialEpoch);
+          if (active && !invalidated) {
+            setEpoch(initialEpoch);
+            setContent(loaded);
+            setState("ready");
+          }
+        });
+      } catch {
+        if (active && !invalidated) setState("error");
+      }
+    })();
     return () => {
       active = false;
       browser.storage.onChanged.removeListener(changed);
     };
-  }, []);
-  return ready ? (
-    <AccountEpochContext.Provider value={epoch}>{children}</AccountEpochContext.Provider>
+  }, [load, attempt]);
+  if (state === "error")
+    return (
+      <div className="account-control" role="alert">
+        <p>{t.accountInitError}</p>
+        <button type="button" onClick={() => setAttempt((value) => value + 1)}>
+          {t.btnRetry}
+        </button>
+      </div>
+    );
+  return state === "ready" ? (
+    <AccountEpochContext.Provider value={epoch}>
+      {load ? content : children}
+    </AccountEpochContext.Provider>
   ) : null;
 }

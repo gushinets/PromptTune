@@ -36,7 +36,12 @@ export type Message =
   | { type: "GET_LIMITS" }
   | {
       type: "SHOW_QUOTA";
-      payload: { original: string; result?: ImproveResponse; goal?: ImproveGoal };
+      payload: {
+        original: string;
+        result?: ImproveResponse;
+        goal?: ImproveGoal;
+        account_epoch?: string;
+      };
     }
   | { type: "REQUEST_EMAIL_BONUS"; email: string }
   | { type: "CONFIRM_EMAIL_BONUS"; code: string }

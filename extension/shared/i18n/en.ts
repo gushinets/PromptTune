@@ -1,6 +1,7 @@
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 export const en = {
+  accountInitError: "Could not initialize your account. Retry to open the editor.",
   accountSignIn: "Sign in",
   accountSignOut: "Sign out",
   accountGuest: "Guest",

@@ -3,7 +3,7 @@ import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
 import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response-utils";
 import { ApiError } from "@shared/api-client";
-import { throwIfBackgroundFailed } from "@shared/background-error";
+import { throwIfBackgroundFailed, backgroundAccountEpoch } from "@shared/background-error";
 import type { Message } from "@shared/messages";
 import type { ImproveGoal } from "@shared/types";
 
@@ -117,6 +117,7 @@ export default defineContentScript({
                 type: "SHOW_QUOTA",
                 payload: {
                   original: text,
+                  account_epoch: backgroundAccountEpoch(response) ?? "",
                   goal: detectAiGoalFromHostname(location.hostname),
                 },
               });

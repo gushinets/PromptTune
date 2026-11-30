@@ -300,3 +300,45 @@ async def test_portal_http_adapter_fails_closed_without_exposing_response_secret
         await real_portal_post("introspect", {"token": "delegated"})
     assert error.value.status_code == expected
     assert "private" not in error.value.detail
+
+
+async def test_session_deadline_does_not_move_during_identity_commit(auth, mock_db, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+
+    async def slow_commit():
+        clock[0] += 120
+
+    mock_db.commit.side_effect = slow_commit
+    client, _, values = auth
+    await start(client)
+    response = await exchange(client)
+    assert response.status_code == 200
+    assert response.json()["expires_at"] == 4600
+
+
+async def test_logout_invalidates_a_live_session_without_portal_revocation(auth, mock_db):
+    client, portal, _ = auth
+    await start(client)
+    data = (await exchange(client)).json()
+    headers = {"Authorization": f"Bearer {data['session_token']}"}
+    portal.side_effect = None
+    portal.return_value = {"active": True, **IDENTITY}
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
+    assert (await client.post("/v1/auth/logout", headers=headers)).status_code == 200
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 401
+
+
+@pytest.mark.parametrize("extension_id", ["evil.test/path?x=", "b" * 32])
+async def test_callback_rejects_unregistered_return_target_from_attempt(auth, extension_id):
+    import json
+
+    from app.api.v1.auth import attempt_key
+
+    client, _, values = auth
+    await start(client)
+    values[attempt_key(STATE)] = json.dumps(
+        {"extension_id": extension_id, "code_challenge": CHALLENGE}
+    )
+    response = await client.get("/v1/auth/callback", params={"state": STATE, "code": "code"})
+    assert response.status_code == 400

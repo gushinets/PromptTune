@@ -1,3 +1,4 @@
+import { assertAccountEpoch } from "./portal-session";
 import browser from "webextension-polyfill";
 import { ensureBrowserSessionId } from "./browser-target";
 import { initializePopupSessionDraft, setOptimizerHandoff } from "./storage";
@@ -10,7 +11,9 @@ export async function openQuotaWindow(
   result: ImproveResponse | undefined,
   source: browser.Tabs.Tab,
   goal: ImproveGoal = "general",
+  submittedEpoch: string = result?.account_epoch ?? "",
 ): Promise<void> {
+  await assertAccountEpoch(submittedEpoch);
   if (source.incognito) {
     // Transfer only quota fields: private text and results never enter shared storage.
     const id = crypto.randomUUID();
@@ -24,7 +27,7 @@ export async function openQuotaWindow(
     const limits = result?.rate_limit;
     if (limits) {
       await setOptimizerHandoff(key, {
-        ...(result?.account_epoch !== undefined ? { accountEpoch: result.account_epoch } : {}),
+        accountEpoch: submittedEpoch,
         quotaOnly: true,
         sourceSessionId: sessionId,
         expiresAt: Date.now() + LIMITS.HANDOFF_TTL_MS,
@@ -70,7 +73,7 @@ export async function openQuotaWindow(
   }
   await initializePopupSessionDraft(
     {
-      ...(result?.account_epoch !== undefined ? { accountEpoch: result.account_epoch } : {}),
+      accountEpoch: submittedEpoch,
       draftSessionId,
       draftCreatedAt: Date.now(),
       sourceTabId: source.id,
@@ -96,7 +99,7 @@ export async function openQuotaWindow(
   );
   if (result?.rate_limit) {
     await setOptimizerHandoff(`optimizer_selection_${draftSessionId}`, {
-      ...(result?.account_epoch !== undefined ? { accountEpoch: result.account_epoch } : {}),
+      accountEpoch: submittedEpoch,
       text: original,
       sourceTabId: source.id,
       sourceSessionId,

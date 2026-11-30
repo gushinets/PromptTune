@@ -583,8 +583,12 @@ export default defineBackground(() => {
         if (owner) owner.started = true;
         const controller = owner?.controller ?? new AbortController();
         pendingRequests.set(requestKey, controller);
+        let authEpoch: string | undefined;
         try {
-          const authEpoch = (await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY];
+          authEpoch =
+            ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as
+              | string
+              | undefined) ?? "";
           if (BACKEND_MODE === "fastapi") {
             await apiClient.promptInputLimit(true);
             apiClient.validateImproveInput(msg.payload.text);
@@ -656,7 +660,7 @@ export default defineBackground(() => {
 
             controller.signal.throwIfAborted();
             const latestEpoch = (await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY];
-            if (latestEpoch !== authEpoch) throw new Error("Account changed");
+            if ((latestEpoch ?? "") !== authEpoch) throw new Error("Account changed");
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at = Date.now();
             if (typeof result.latency_ms !== "number") {
@@ -695,20 +699,32 @@ export default defineBackground(() => {
             throw error;
           }
         } catch (error) {
-          return serializeBackgroundError(error);
+          if (authEpoch !== undefined) {
+            try {
+              await assertAccountEpoch(authEpoch);
+            } catch {
+              return serializeBackgroundError(new DOMException("Account changed", "AbortError"));
+            }
+          }
+          const response = serializeBackgroundError(error);
+          return error instanceof ApiError && error.status === 429 && authEpoch !== undefined
+            ? { ...response, account_epoch: authEpoch }
+            : response;
         } finally {
           pendingRequests.delete(requestKey);
         }
       }
 
       case "SHOW_QUOTA": {
-        if (msg.payload.result) await assertAccountEpoch(msg.payload.result.account_epoch ?? "");
+        const epoch = msg.payload.account_epoch ?? msg.payload.result?.account_epoch ?? "";
+        await assertAccountEpoch(epoch);
         if (!sender.tab) throw new Error("Quota window requires a source tab");
         await openQuotaWindow(
           msg.payload.original,
           msg.payload.result,
           sender.tab,
           msg.payload.goal,
+          epoch,
         );
         return { ok: true };
       }

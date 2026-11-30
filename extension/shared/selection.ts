@@ -1,3 +1,4 @@
+import { AUTH_EPOCH_KEY, assertAccountEpoch } from "./portal-session";
 import { extractRateLimitResponse } from "./response-utils";
 import type { RateLimitInfo } from "./types";
 import browser from "webextension-polyfill";
@@ -21,6 +22,7 @@ export const SELECTION_CLEANUP_ALARM = "optimizer-selection-cleanup";
 const SELECTION_KEY_PREFIX = "optimizer_selection_";
 
 export interface PromptSelection {
+  accountEpoch?: string;
   text: string;
   sourceTabId?: number;
   sourceSessionId?: string;
@@ -45,11 +47,14 @@ export async function openSelection(
     });
     return;
   }
+  const accountEpoch =
+    ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as string | undefined) ?? "";
   const sourceSessionId = sourceTabId !== undefined ? await ensureBrowserSessionId() : undefined;
   const draftSessionId = crypto.randomUUID();
   const draftCreatedAt = Date.now();
   const key = `${SELECTION_KEY_PREFIX}${draftSessionId}`;
   await setOptimizerHandoff(key, {
+    accountEpoch,
     text,
     sourceTabId,
     sourceSessionId,
@@ -85,7 +90,13 @@ export async function readSelection(search: string): Promise<PromptSelection | u
     await browser.storage.local.remove(key).catch(() => undefined);
     return;
   }
+  try {
+    await assertAccountEpoch(value.accountEpoch ?? "");
+  } catch {
+    return;
+  }
   return {
+    ...(typeof value.accountEpoch === "string" ? { accountEpoch: value.accountEpoch } : {}),
     text: value.text,
     ...(typeof value.draftSessionId === "string" ? { draftSessionId: value.draftSessionId } : {}),
     ...(typeof value.draftCreatedAt === "number" ? { draftCreatedAt: value.draftCreatedAt } : {}),
@@ -185,6 +196,7 @@ export async function loadSelectionSession(search: string): Promise<{
   };
   try {
     const initial = await initializePopupSessionDraft({
+      ...(selection.accountEpoch !== undefined ? { accountEpoch: selection.accountEpoch } : {}),
       draftSessionId: id,
       draftCreatedAt: initialSelection.draftCreatedAt,
       sourceTabId: selection.sourceTabId,

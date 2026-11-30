@@ -170,3 +170,49 @@ it("does not POST if cancellation arrives during configuration lookup", async ()
     false,
   );
 });
+
+it("returns the submitted account epoch with a live quota error", async () => {
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    installation_id: "i",
+    portal_auth_epoch: "account-a",
+  });
+  global.fetch = vi.fn().mockImplementation(async (url) => {
+    if (String(url).endsWith("/v1/config"))
+      return { ok: true, json: async () => ({ prompt_input_max_chars: 30000 }) };
+    return {
+      ok: false,
+      status: 429,
+      statusText: "Too many requests",
+      text: async () => JSON.stringify({ detail: "Monthly improvement quota exhausted" }),
+    };
+  });
+  expect(
+    await handle({ type: "IMPROVE_REQUEST", payload: { text: "private original" } }),
+  ).toMatchObject({
+    type: "IMPROVE_ERROR",
+    account_epoch: "account-a",
+    error: { kind: "api", status: 429 },
+  });
+});
+
+it("does not return an actionable quota error from the previous account", async () => {
+  let epoch = "account-a";
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
+    installation_id: "i",
+    portal_auth_epoch: epoch,
+  }));
+  global.fetch = vi.fn().mockImplementation(async (url) => {
+    if (String(url).endsWith("/v1/config"))
+      return { ok: true, json: async () => ({ prompt_input_max_chars: 30000 }) };
+    epoch = "account-b";
+    return {
+      ok: false,
+      status: 429,
+      statusText: "Too many requests",
+      text: async () => JSON.stringify({ detail: "Monthly improvement quota exhausted" }),
+    };
+  });
+  expect(
+    await handle({ type: "IMPROVE_REQUEST", payload: { text: "private original" } }),
+  ).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+});
