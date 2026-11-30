@@ -271,3 +271,41 @@ it("opens a hotkey quota window with a saved result and its original target", as
     optimizer_screen: "result",
   });
 });
+
+it("initializes the restarted account before publishing its first context-menu selection", async () => {
+  const local: Record<string, unknown> = {
+    portal_auth_owner: "previous",
+    portal_auth_epoch: "previous-epoch",
+  };
+  const session: Record<string, unknown> = {};
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...local }));
+  vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+    Object.assign(local, data);
+  });
+  vi.mocked(browser.storage.local.remove).mockImplementation(async (keys) => {
+    for (const key of [keys].flat()) delete local[key];
+  });
+  vi.mocked(browser.storage.session.get).mockImplementation(async () => ({ ...session }));
+  vi.mocked(browser.storage.session.set).mockImplementation(async (data) => {
+    Object.assign(session, data);
+  });
+  vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+    for (const key of [keys].flat()) delete session[key];
+  });
+  const clicked = vi.mocked(browser.contextMenus.onClicked.addListener).mock.calls.at(-1)![0];
+  await clicked(
+    { menuItemId: "optimize-selection", selectionText: "first selection after restart" } as never,
+    { id: 42 } as never,
+  );
+  const { preparePortalView } = await import("@shared/portal-auth");
+  const { loadSelectionSession } = await import("@shared/selection");
+  await preparePortalView();
+  const options = vi.mocked(browser.windows.create).mock.calls.at(-1)![0]!;
+  const restored = await loadSelectionSession(
+    new URL(String(options.url), "https://extension.test").search,
+  );
+  expect(restored.initialSelection?.text ?? restored.initialDraft?.original).toBe(
+    "first selection after restart",
+  );
+  expect(local.portal_auth_owner).toBeNull();
+});

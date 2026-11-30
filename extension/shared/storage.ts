@@ -189,6 +189,43 @@ function boundedLibrary(entries: LibraryEntry[]): LibraryEntry[] {
   return updated;
 }
 
+/** All account libraries share one budget; callers hold account/library locks. */
+async function sharedLibraryPlan(
+  activeKey: string,
+  activeEntries: LibraryEntry[],
+  protectedIds: Set<string>,
+): Promise<Record<string, LibraryEntry[]>> {
+  const isLibrary = (key: string) =>
+    key === STORAGE_KEYS.LIBRARY || key.startsWith("portal_library_");
+  const stored = await readLocalEntries(isLibrary);
+  const libraries: Record<string, LibraryEntry[]> = {};
+  for (const [key, entries] of Object.entries(stored)) {
+    if (isLibrary(key) && Array.isArray(entries)) libraries[key] = [...entries];
+  }
+  libraries[activeKey] = [...activeEntries];
+  const changed = new Set([activeKey]);
+  let bytes = Object.entries(libraries).reduce(
+    (sum, [key, entries]) => sum + storedBytes(key, entries),
+    0,
+  );
+  const candidates = Object.entries(libraries)
+    .flatMap(([key, entries]) =>
+      entries
+        .filter((entry) => key !== activeKey || !protectedIds.has(entry.id))
+        .map((entry) => ({ key, entry })),
+    )
+    .sort((left, right) => left.entry.createdAt - right.entry.createdAt);
+  for (const { key, entry } of candidates) {
+    if (bytes <= LIMITS.MAX_LIBRARY_BYTES) break;
+    const entries = libraries[key]!;
+    bytes -= storedBytes("", entry) + (entries.length > 1 ? 1 : 0);
+    entries.splice(entries.indexOf(entry), 1);
+    changed.add(key);
+  }
+  if (bytes > LIMITS.MAX_LIBRARY_BYTES) throw new LibraryStorageError();
+  return Object.fromEntries([...changed].map((key) => [key, libraries[key]!]));
+}
+
 async function pendingSaves(): Promise<LibraryEntry[]> {
   const data = await browser.storage.local.get(STORAGE_KEYS.PENDING_LIBRARY_SAVES);
   return (data[STORAGE_KEYS.PENDING_LIBRARY_SAVES] as LibraryEntry[] | undefined) ?? [];
@@ -230,8 +267,9 @@ export async function save(
     await withLibraryLock(async () => {
       if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
       const updated = boundedLibrary([newEntry, ...(await getLibraryEntries(libraryKey))]);
+      const libraries = await sharedLibraryPlan(libraryKey, updated, new Set([newEntry.id]));
       try {
-        await browser.storage.local.set({ [libraryKey]: updated });
+        await browser.storage.local.set(libraries);
       } catch {
         throw new LibraryStorageError();
       }
@@ -247,8 +285,19 @@ export async function save(
       )
         throw new LibraryStorageError();
       try {
-        // Reserve the full payload before POST without pruning committed entries.
-        await browser.storage.local.set({ [STORAGE_KEYS.PENDING_LIBRARY_SAVES]: pending });
+        // Compact inactive libraries before reserving; the active library stays
+        // intact until remote success, even for an already-full legacy profile.
+        const active = await getLibraryEntries(libraryKey);
+        const libraries = await sharedLibraryPlan(
+          libraryKey,
+          active,
+          new Set(active.map((entry) => entry.id)),
+        );
+        delete libraries[libraryKey];
+        await browser.storage.local.set({
+          ...libraries,
+          [STORAGE_KEYS.PENDING_LIBRARY_SAVES]: pending,
+        });
       } catch {
         throw new LibraryStorageError();
       }
@@ -273,9 +322,10 @@ export async function save(
         const pending = await pendingSaves();
         if (!pending.some((item) => item.id === newEntry.id)) throw new LibraryStorageError();
         const updated = boundedLibrary([newEntry, ...(await getLibraryEntries(libraryKey))]);
-        // Move reserved data into the library atomically; pruning happens only now.
+        const libraries = await sharedLibraryPlan(libraryKey, updated, new Set([newEntry.id]));
+        // Commit the result and all shared-budget evictions together.
         await browser.storage.local.set({
-          [libraryKey]: updated,
+          ...libraries,
           [STORAGE_KEYS.PENDING_LIBRARY_SAVES]: pending.filter((item) => item.id !== newEntry.id),
         });
       });

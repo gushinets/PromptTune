@@ -11,8 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import PortalIdentityLink
-from app.dependencies import get_db, get_redis
+from app.dependencies import get_client_ip, get_db, get_redis
 from app.services import portal_auth
+from app.services.abuse_limiter import throttle
 from app.services.portal_auth import (
     ATTEMPT_TTL,
     PortalIdentity,
@@ -53,10 +54,19 @@ async def auth_config(response: Response):
 
 
 @router.post("/start")
-async def start(req: StartRequest, response: Response, redis=Depends(get_redis)):
+async def start(
+    req: StartRequest,
+    response: Response,
+    redis=Depends(get_redis),
+    ip: str = Depends(get_client_ip),
+):
     require_configured()
     if f"chrome-extension://{req.extension_id}" not in settings.allowed_origins_list:
         raise HTTPException(403, "Extension is not registered")
+    # Check the fixed global bucket first so rejected floods cannot allocate
+    # unbounded per-IP counters. Both bounds precede the attempt allocation.
+    await throttle(redis, "portal-start-global", "all", 1000, ATTEMPT_TTL)
+    await throttle(redis, "portal-start-ip", ip, 10, 60)
     saved = await redis.set(
         attempt_key(req.state),
         json.dumps(

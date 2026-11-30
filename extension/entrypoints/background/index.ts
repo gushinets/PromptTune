@@ -487,6 +487,7 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener(async (info, tab) => {
     if (info.menuItemId !== SELECTION_MENU_ID || !info.selectionText?.trim()) return;
     try {
+      await preparePortalView();
       await openSelection(info.selectionText, tab?.id, tab?.incognito ?? false);
     } catch (error) {
       console.error("Could not open Prompt Optimizer", error);
@@ -585,6 +586,7 @@ export default defineBackground(() => {
         pendingRequests.set(requestKey, controller);
         let authEpoch: string | undefined;
         try {
+          await preparePortalView();
           authEpoch =
             ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as
               | string

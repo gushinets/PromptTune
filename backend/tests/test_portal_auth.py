@@ -36,6 +36,13 @@ async def auth(client, monkeypatch):
         monkeypatch.setattr(settings, name, value)
     values = {}
     redis = AsyncMock()
+    counters = {}
+
+    async def count(_script, _numkeys, key, _seconds):
+        counters[key] = counters.get(key, 0) + 1
+        return counters[key]
+
+    redis.eval.side_effect = count
 
     async def put(key, value, **kwargs):
         if kwargs.get("nx") and key in values:
@@ -342,3 +349,22 @@ async def test_callback_rejects_unregistered_return_target_from_attempt(auth, ex
     )
     response = await client.get("/v1/auth/callback", params={"state": STATE, "code": "code"})
     assert response.status_code == 400
+
+
+async def test_auth_start_throttles_before_allocating_new_attempts(auth):
+    client, _, values = auth
+    replies = [await start(client, state=f"{index:043d}") for index in range(11)]
+    assert [reply.status_code for reply in replies[:10]] == [200] * 10
+    assert replies[10].status_code == 429
+    assert replies[10].headers["Retry-After"]
+    assert sum(key.startswith("portal:attempt:") for key in values) == 10
+
+
+async def test_auth_start_global_capacity_refuses_without_allocating_per_ip_state(auth):
+    client, _, values = auth
+    redis = app.dependency_overrides[get_redis]()
+    redis.eval.side_effect = None
+    redis.eval.return_value = 1001
+    assert (await start(client)).status_code == 429
+    assert not any(key.startswith("portal:attempt:") for key in values)
+    assert redis.eval.await_count == 1

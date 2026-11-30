@@ -216,3 +216,44 @@ it("does not return an actionable quota error from the previous account", async 
     await handle({ type: "IMPROVE_REQUEST", payload: { text: "private original" } }),
   ).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
 });
+
+it("starts the first hotkey request as guest after browser session storage was reset", async () => {
+  const local: Record<string, unknown> = {
+    installation_id: "i",
+    portal_auth_owner: "previous",
+    portal_auth_epoch: "previous-epoch",
+  };
+  const session: Record<string, unknown> = {};
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...local }));
+  vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+    Object.assign(local, data);
+  });
+  vi.mocked(browser.storage.local.remove).mockImplementation(async (keys) => {
+    for (const key of [keys].flat()) delete local[key];
+  });
+  vi.mocked(browser.storage.session.get).mockImplementation(async () => ({ ...session }));
+  vi.mocked(browser.storage.session.set).mockImplementation(async (data) => {
+    Object.assign(session, data);
+  });
+  vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+    for (const key of [keys].flat()) delete session[key];
+  });
+  global.fetch = vi.fn().mockImplementation(async (url) => {
+    if (String(url).endsWith("/v1/config"))
+      return { ok: true, json: async () => ({ prompt_input_max_chars: 30000 }) };
+    return {
+      ok: false,
+      status: 429,
+      statusText: "Too many requests",
+      text: async () => JSON.stringify({ detail: "Monthly improvement quota exhausted" }),
+    };
+  });
+  const response = (await handle({
+    type: "IMPROVE_REQUEST",
+    payload: { text: "first hotkey after restart" },
+  })) as { account_epoch: string };
+  const { preparePortalView } = await import("@shared/portal-auth");
+  await preparePortalView();
+  expect(response.account_epoch).toBe(local.portal_auth_epoch);
+  expect(response.account_epoch).not.toBe("previous-epoch");
+});

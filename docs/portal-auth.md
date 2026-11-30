@@ -67,3 +67,13 @@ Local checks use `backend/.venv/bin/pytest backend/tests`, extension `npm test`,
 Popup bootstrap loads selections after account initialization under the shared account lock. Stored custody epochs are checked before restore and retained for autosaves; initialization failures keep editors blocked and expose a localized Retry action. Input-only quota launches carry the epoch captured by the failed improve request.
 
 Account publication uses a private recovery journal in session storage and a public in-progress marker in local storage. Credential/library access is blocked during incomplete transitions. Storage failures roll back the prior session/owner/epoch; if rollback also fails, AUTH_INIT retries recovery before editors mount. Recovery without a surviving session journal restores a fresh guest context. Local backend session responses use the same absolute deadline enforced by Redis, including when identity-link commits are slow.
+
+### Startup, capacity and admission review fixes
+
+The background initializes account state before capturing the epoch for a context-menu selection or improve/hotkey request. A first launch after browser restart therefore belongs to the recovered guest context and is not deleted by the popup's subsequent initialization.
+
+All guest and account libraries share one 6 MiB byte budget, leaving capacity for drafts, handoffs, pending saves and settings within Chrome's shared local-storage quota. Successful saves evict the oldest eligible entries across libraries atomically with the new result. Before a remote save, capacity maintenance may prune old entries from inactive libraries; the active library remains intact until remote success. Failed remote saves retain the active library.
+
+The private account recovery journal includes transient drafts, handoffs and pending saves as well as credentials/custody metadata. A failed publication restores these local records together before unblocking the previous context.
+
+Configured `/v1/auth/start` checks a fixed global admission bucket (1000 requests per 15 minutes), then an IP bucket (10 per minute), before allocating an attempt. Global admission runs first to avoid creating per-IP counters for an already-rejected flood. Refusals return HTTP 429 and Retry-After, using the existing Redis throttle implementation.

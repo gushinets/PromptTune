@@ -415,3 +415,54 @@ it("skips a newer foreign-account draft when restoring the current account", asy
   };
   expect((await getPopupSessionDraft(false))?.original).toBe("current original");
 });
+
+it.each(["session", "browser-session", "owner"])(
+  "restores transient records when the %s publication fails",
+  async (failure) => {
+    const transient = {
+      optimizer_draft_unsaved: {
+        original: "unsaved original",
+        improved: "unsaved result",
+        accountEpoch: "",
+      },
+      optimizer_selection_handoff: { text: "selected original", accountEpoch: "" },
+      pending_library_saves: [
+        { id: "save-in-flight", original: "reserved original", improved: "reserved result" },
+      ],
+    };
+    Object.assign(local, transient);
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    let fail = true;
+    vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+      if (fail && failure === "owner" && "portal_auth_owner" in data) {
+        fail = false;
+        throw new Error("Publication failed");
+      }
+      Object.assign(local, data);
+    });
+    vi.mocked(browser.storage.session.set).mockImplementation(async (data) => {
+      if (
+        fail &&
+        ((failure === "session" && AUTH_SESSION_KEY in data) ||
+          (failure === "browser-session" && "optimizer_browser_session" in data))
+      ) {
+        fail = false;
+        throw new Error("Publication failed");
+      }
+      Object.assign(stored, data);
+    });
+    request.mockResolvedValue(
+      new Response(
+        JSON.stringify({ session_token: "new", identity, expires_at: Date.now() / 1000 + 3600 }),
+        { status: 200 },
+      ),
+    );
+    await expect(
+      finishPortalLogin(
+        `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+      ),
+    ).rejects.toThrow("Publication failed");
+    for (const [key, value] of Object.entries(transient)) expect(local[key]).toEqual(value);
+  },
+);

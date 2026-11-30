@@ -71,6 +71,7 @@ interface AccountRecovery {
   owner: string | null;
   epoch: string;
   browserSession: string;
+  transient?: Record<string, unknown>;
 }
 
 async function restoreAccount(previous: AccountRecovery): Promise<void> {
@@ -79,6 +80,7 @@ async function restoreAccount(previous: AccountRecovery): Promise<void> {
   await browser.storage.session.set({ optimizer_browser_session: previous.browserSession });
   // Publish ownership and unblock access together, after credentials are restored.
   await browser.storage.local.set({
+    ...previous.transient,
     [AUTH_OWNER_KEY]: previous.owner,
     [AUTH_EPOCH_KEY]: previous.epoch,
     [AUTH_TRANSITION_KEY]: false,
@@ -95,7 +97,17 @@ async function changeOwner(session: PortalSession | null): Promise<void> {
         AUTH_SESSION_KEY,
         "optimizer_browser_session",
       ]);
+      const sensitive = Object.keys(data).filter(
+        (key) =>
+          key.startsWith(POPUP_DRAFT_PREFIX) ||
+          key.startsWith(POPUP_HANDOFF_KEY) ||
+          key.startsWith("optimizer_panel_") ||
+          key.startsWith("optimizer_selection_") ||
+          key === "popup_session_draft" ||
+          key === "pending_library_saves",
+      );
       const previous: AccountRecovery = {
+        transient: Object.fromEntries(sensitive.map((key) => [key, data[key]])),
         session: (sessionData[AUTH_SESSION_KEY] as PortalSession | undefined) ?? null,
         owner: (data[AUTH_OWNER_KEY] as string | undefined) ?? null,
         epoch: (data[AUTH_EPOCH_KEY] as string | undefined) ?? "",
@@ -106,15 +118,6 @@ async function changeOwner(session: PortalSession | null): Promise<void> {
       // A failed/crashed publication must block both credentials and library access.
       await browser.storage.local.set({ [AUTH_TRANSITION_KEY]: true });
       try {
-        const sensitive = Object.keys(data).filter(
-          (key) =>
-            key.startsWith(POPUP_DRAFT_PREFIX) ||
-            key.startsWith(POPUP_HANDOFF_KEY) ||
-            key.startsWith("optimizer_panel_") ||
-            key.startsWith("optimizer_selection_") ||
-            key === "popup_session_draft" ||
-            key === "pending_library_saves",
-        );
         if (sensitive.length) await browser.storage.local.remove(sensitive);
         let owner: string | null = null;
         if (session) {
