@@ -1,6 +1,6 @@
 import { getAll } from "@shared/storage";
 import { webcrypto } from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import {
   createPkceAttempt,
@@ -466,3 +466,99 @@ it.each(["session", "browser-session", "owner"])(
     for (const [key, value] of Object.entries(transient)) expect(local[key]).toEqual(value);
   },
 );
+
+describe("authentication request deadlines", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // Model Chrome timeout signals with the test clock; Node's native timeout
+    // otherwise uses real timers, independent of Vitest's virtual clock.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((milliseconds) => {
+      const controller = new AbortController();
+      setTimeout(
+        () => controller.abort(new DOMException("Request timed out", "TimeoutError")),
+        milliseconds,
+      );
+      return controller.signal;
+    });
+    launch.mockImplementation(async () => {
+      const attempt = stored[AUTH_ATTEMPT_KEY] as { state: string };
+      return `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`;
+    });
+  });
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function delayedReply(value: unknown, delay: number, signal: AbortSignal): Promise<Response> {
+    return new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      setTimeout(() => resolve(new Response(JSON.stringify(value), { status: 200 })), delay);
+    });
+  }
+
+  function startDelayedLogin(delay: number) {
+    request.mockImplementation(async (url: string, options: RequestInit) => {
+      if (url.endsWith("/exchange"))
+        return delayedReply(
+          {
+            session_token: "delayed-session",
+            identity,
+            expires_at: Date.now() / 1000 + 3600,
+          },
+          delay,
+          options.signal!,
+        );
+      return new Response(JSON.stringify({ authorization_url: "https://portal.test/authorize" }), {
+        status: 200,
+      });
+    });
+    return loginToPortal().then(
+      () => ({ ok: true }),
+      (error: Error) => ({ ok: false, name: error.name }),
+    );
+  }
+
+  it.each([16_000, 25_000])(
+    "completes login when exchange and persistence take %s ms",
+    async (delay) => {
+      const result = startDelayedLogin(delay);
+      await vi.waitFor(() =>
+        expect(request.mock.calls.some(([url]) => String(url).endsWith("/exchange"))).toBe(true),
+      );
+      await vi.advanceTimersByTimeAsync(delay);
+      expect(await result).toEqual({ ok: true });
+      expect(stored[AUTH_SESSION_KEY]).toMatchObject({
+        session_token: "delayed-session",
+        identity,
+      });
+      expect(stored[AUTH_ATTEMPT_KEY]).toBeUndefined();
+    },
+  );
+
+  it("retains a bounded deadline and cleans up a hanging exchange", async () => {
+    const result = startDelayedLogin(60_000);
+    await vi.waitFor(() =>
+      expect(request.mock.calls.some(([url]) => String(url).endsWith("/exchange"))).toBe(true),
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(stored[AUTH_ATTEMPT_KEY]).toBeDefined();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await result).toEqual({ ok: false, name: "TimeoutError" });
+    expect(stored[AUTH_ATTEMPT_KEY]).toBeUndefined();
+    expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+    expect(local.library).toEqual([{ id: "guest" }]);
+  });
+
+  it("keeps the shorter deadline for ordinary auth status requests", async () => {
+    const { portalStatus } = await import("@shared/portal-auth");
+    request.mockImplementation((_, options: RequestInit) =>
+      delayedReply({ enabled: true }, 20_000, options.signal!),
+    );
+    const result = portalStatus();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect((await result).enabled).toBe(false);
+  });
+});

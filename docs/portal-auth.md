@@ -77,3 +77,7 @@ All guest and account libraries share one 6 MiB byte budget, leaving capacity fo
 The private account recovery journal includes transient drafts, handoffs and pending saves as well as credentials/custody metadata. A failed publication restores these local records together before unblocking the previous context.
 
 Configured `/v1/auth/start` checks a fixed global admission bucket (1000 requests per 15 minutes) and an IP bucket (10 per minute), before allocating an attempt. One Redis Lua operation decides both limits atomically and increments both counters only for admitted requests. Shared exhaustion is checked before any per-IP allocation; per-IP rejections leave the shared counter unchanged. Refusals return HTTP 429 and Retry-After. The ordinary guest/email/installation throttles retain their existing behavior.
+
+### Extension exchange deadline
+
+The extension allows 45 seconds for `/v1/auth/exchange`: the backend performs two sequential Portal calls with 10-second client timeouts before Redis/session and identity-link persistence complete. Ordinary auth requests retain their 15-second deadline. A hung exchange still times out and clears the pending attempt; no automatic code exchange retry is introduced. Virtual-clock regressions cover successful 16- and 25-second exchanges, bounded timeout cleanup and the shorter ordinary-auth deadline. Producer integration remains deferred.
