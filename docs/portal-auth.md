@@ -76,4 +76,4 @@ All guest and account libraries share one 6 MiB byte budget, leaving capacity fo
 
 The private account recovery journal includes transient drafts, handoffs and pending saves as well as credentials/custody metadata. A failed publication restores these local records together before unblocking the previous context.
 
-Configured `/v1/auth/start` checks a fixed global admission bucket (1000 requests per 15 minutes), then an IP bucket (10 per minute), before allocating an attempt. Global admission runs first to avoid creating per-IP counters for an already-rejected flood. Refusals return HTTP 429 and Retry-After, using the existing Redis throttle implementation.
+Configured `/v1/auth/start` checks a fixed global admission bucket (1000 requests per 15 minutes) and an IP bucket (10 per minute), before allocating an attempt. One Redis Lua operation decides both limits atomically and increments both counters only for admitted requests. Shared exhaustion is checked before any per-IP allocation; per-IP rejections leave the shared counter unchanged. Refusals return HTTP 429 and Retry-After. The ordinary guest/email/installation throttles retain their existing behavior.

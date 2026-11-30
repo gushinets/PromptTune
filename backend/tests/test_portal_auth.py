@@ -38,9 +38,16 @@ async def auth(client, monkeypatch):
     redis = AsyncMock()
     counters = {}
 
-    async def count(_script, _numkeys, key, _seconds):
-        counters[key] = counters.get(key, 0) + 1
-        return counters[key]
+    async def count(
+        _script, _numkeys, shared_key, ip_key, shared_max, _shared_seconds, ip_max, _ip_seconds
+    ):
+        if counters.get(shared_key, 0) >= shared_max:
+            return 2
+        if counters.get(ip_key, 0) >= ip_max:
+            return 1
+        counters[shared_key] = counters.get(shared_key, 0) + 1
+        counters[ip_key] = counters.get(ip_key, 0) + 1
+        return 0
 
     redis.eval.side_effect = count
 
@@ -364,7 +371,97 @@ async def test_auth_start_global_capacity_refuses_without_allocating_per_ip_stat
     client, _, values = auth
     redis = app.dependency_overrides[get_redis]()
     redis.eval.side_effect = None
-    redis.eval.return_value = 1001
+    redis.eval.return_value = 2
     assert (await start(client)).status_code == 429
     assert not any(key.startswith("portal:attempt:") for key in values)
     assert redis.eval.await_count == 1
+
+
+async def test_ip_rejected_retries_do_not_exhaust_other_users_login_capacity(auth, monkeypatch):
+    import os
+    import uuid
+
+    import redis.asyncio as aioredis
+
+    from app.api.v1.auth import attempt_key
+    from app.services.abuse_limiter import _key
+
+    url = os.getenv("ABUSE_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("ABUSE_TEST_REDIS_URL required for Redis integration test")
+    monkeypatch.setattr(settings, "ip_salt", str(uuid.uuid4()))
+    client, _, _ = auth
+    states = [f"{uuid.uuid4().hex}{index:011d}" for index in range(11)]
+    shared_key = _key("portal-start-global", "all")
+    first_ip_key = _key("portal-start-ip", "127.0.0.1")
+    other_ip_key = _key("portal-start-ip", "192.0.2.2")
+    async with aioredis.from_url(url) as redis:
+        app.dependency_overrides[get_redis] = lambda: redis
+        try:
+            for state in states[:10]:
+                assert (await start(client, state=state)).status_code == 200
+            for _ in range(1000):
+                assert (await start(client)).status_code == 429
+            assert await redis.get(shared_key) == b"10"
+            response = await client.post(
+                "/v1/auth/start",
+                headers={"X-Real-IP": "192.0.2.2"},
+                json={
+                    "state": states[10],
+                    "code_challenge": CHALLENGE,
+                    "extension_id": EXTENSION,
+                },
+            )
+            assert response.status_code == 200
+            assert await redis.get(shared_key) == b"11"
+        finally:
+            await redis.delete(
+                shared_key, first_ip_key, other_ip_key, *(attempt_key(state) for state in states)
+            )
+
+
+async def test_auth_admission_is_atomic_at_shared_capacity_and_does_not_allocate_rejected_ip_keys(
+    auth, monkeypatch
+):
+    import asyncio
+    import os
+    import uuid
+
+    import redis.asyncio as aioredis
+
+    from app.api.v1.auth import attempt_key
+    from app.services.abuse_limiter import _key
+
+    url = os.getenv("ABUSE_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("ABUSE_TEST_REDIS_URL required for Redis integration test")
+    monkeypatch.setattr(settings, "ip_salt", str(uuid.uuid4()))
+    client, _, _ = auth
+    states = [f"{uuid.uuid4().hex}{index:011d}" for index in range(20)]
+    ips = [f"192.0.2.{index + 1}" for index in range(20)]
+    shared_key = _key("portal-start-global", "all")
+    ip_keys = [_key("portal-start-ip", ip) for ip in ips]
+    async with aioredis.from_url(url) as redis:
+        app.dependency_overrides[get_redis] = lambda: redis
+        try:
+            await redis.set(shared_key, 999, ex=900)
+            replies = await asyncio.gather(
+                *(
+                    client.post(
+                        "/v1/auth/start",
+                        headers={"X-Real-IP": ip},
+                        json={
+                            "state": state,
+                            "code_challenge": CHALLENGE,
+                            "extension_id": EXTENSION,
+                        },
+                    )
+                    for state, ip in zip(states, ips, strict=True)
+                )
+            )
+            assert [reply.status_code for reply in replies].count(200) == 1
+            assert [reply.status_code for reply in replies].count(429) == 19
+            assert await redis.get(shared_key) == b"1000"
+            assert sum(value is not None for value in await redis.mget(ip_keys)) == 1
+        finally:
+            await redis.delete(shared_key, *ip_keys, *(attempt_key(state) for state in states))

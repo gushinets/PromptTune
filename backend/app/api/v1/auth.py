@@ -13,7 +13,7 @@ from app.config import settings
 from app.db.models import PortalIdentityLink
 from app.dependencies import get_client_ip, get_db, get_redis
 from app.services import portal_auth
-from app.services.abuse_limiter import throttle
+from app.services.abuse_limiter import admit_login_start
 from app.services.portal_auth import (
     ATTEMPT_TTL,
     PortalIdentity,
@@ -63,10 +63,7 @@ async def start(
     require_configured()
     if f"chrome-extension://{req.extension_id}" not in settings.allowed_origins_list:
         raise HTTPException(403, "Extension is not registered")
-    # Check the fixed global bucket first so rejected floods cannot allocate
-    # unbounded per-IP counters. Both bounds precede the attempt allocation.
-    await throttle(redis, "portal-start-global", "all", 1000, ATTEMPT_TTL)
-    await throttle(redis, "portal-start-ip", ip, 10, 60)
+    await admit_login_start(redis, ip, attempt_ttl=ATTEMPT_TTL)
     saved = await redis.set(
         attempt_key(req.state),
         json.dumps(

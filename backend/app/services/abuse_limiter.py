@@ -31,3 +31,40 @@ async def throttle(redis, scope: str, identity: str, maximum: int, seconds: int)
         )
 
     return max(0, maximum - count)
+
+
+_LOGIN_START_SCRIPT = """
+local shared = tonumber(redis.call('GET', KEYS[1]) or '0')
+if shared >= tonumber(ARGV[1]) then return 2 end
+local individual = tonumber(redis.call('GET', KEYS[2]) or '0')
+if individual >= tonumber(ARGV[3]) then return 1 end
+local shared_next = redis.call('INCR', KEYS[1])
+if shared_next == 1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+local individual_next = redis.call('INCR', KEYS[2])
+if individual_next == 1 then redis.call('EXPIRE', KEYS[2], ARGV[4]) end
+return 0
+"""
+
+
+async def admit_login_start(redis, ip: str, *, attempt_ttl: int) -> None:
+    """Decide both limits atomically and charge only per-IP-admitted requests.
+
+    Shared exhaustion is checked before any per-IP allocation. Neither counter
+    changes on rejection, so one throttled client cannot consume others' slots.
+    """
+    decision = await redis.eval(
+        _LOGIN_START_SCRIPT,
+        2,
+        _key("portal-start-global", "all"),
+        _key("portal-start-ip", ip),
+        1000,
+        attempt_ttl,
+        10,
+        60,
+    )
+    if decision != 0:
+        raise HTTPException(
+            429,
+            "Too many requests. Please try again later",
+            headers={"Retry-After": str(attempt_ttl if decision == 2 else 60)},
+        )
