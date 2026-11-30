@@ -23,6 +23,11 @@ async def get_redis() -> aioredis.Redis:
     return _redis_pool
 
 
+async def get_resolved_client_ip(request: Request) -> str:
+    """Use the ASGI peer resolved by the server's trusted proxy policy."""
+    return request.client.host if request.client else "unknown"
+
+
 async def get_client_ip(request: Request) -> str:
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:

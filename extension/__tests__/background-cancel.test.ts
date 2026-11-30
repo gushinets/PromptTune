@@ -187,7 +187,10 @@ it("returns the submitted account epoch with a live quota error", async () => {
     };
   });
   expect(
-    await handle({ type: "IMPROVE_REQUEST", payload: { text: "private original" } }),
+    await handle({
+      type: "IMPROVE_REQUEST",
+      payload: { text: "private original", account_epoch: "account-a" },
+    }),
   ).toMatchObject({
     type: "IMPROVE_ERROR",
     account_epoch: "account-a",
@@ -213,7 +216,10 @@ it("does not return an actionable quota error from the previous account", async 
     };
   });
   expect(
-    await handle({ type: "IMPROVE_REQUEST", payload: { text: "private original" } }),
+    await handle({
+      type: "IMPROVE_REQUEST",
+      payload: { text: "private original", account_epoch: "account-a" },
+    }),
   ).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
 });
 
@@ -248,12 +254,58 @@ it("starts the first hotkey request as guest after browser session storage was r
       text: async () => JSON.stringify({ detail: "Monthly improvement quota exhausted" }),
     };
   });
+  const prepared = (await handle({ type: "GET_ACCOUNT_EPOCH" })) as { account_epoch: string };
   const response = (await handle({
     type: "IMPROVE_REQUEST",
-    payload: { text: "first hotkey after restart" },
+    payload: { text: "first hotkey after restart", account_epoch: prepared.account_epoch },
   })) as { account_epoch: string };
   const { preparePortalView } = await import("@shared/portal-auth");
   await preparePortalView();
   expect(response.account_epoch).toBe(local.portal_auth_epoch);
   expect(response.account_epoch).not.toBe("previous-epoch");
+});
+
+it("rejects text submitted under the old account while account initialization waits", async () => {
+  let epoch = "account-a";
+  let release!: () => void;
+  let initializing = false;
+  vi.mocked(browser.storage.local.get).mockImplementation(async (keys) => {
+    if (keys === "portal_auth_transition" && !initializing) {
+      initializing = true;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    }
+    return { installation_id: "i", portal_auth_epoch: epoch };
+  });
+  global.fetch = vi.fn();
+  const work = handle({
+    type: "IMPROVE_REQUEST",
+    payload: { text: "account-a private text", account_epoch: "account-a" },
+  });
+  await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+  epoch = "account-b";
+  release();
+  expect(await work).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("rejects a completed result while account publication is in progress", async () => {
+  const local: Record<string, unknown> = { installation_id: "i", portal_auth_epoch: "account-a" };
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...local }));
+  global.fetch = vi.fn().mockImplementation(async (url) => {
+    if (String(url).endsWith("/v1/config"))
+      return { ok: true, json: async () => ({ prompt_input_max_chars: 30000 }) };
+    local.portal_auth_transition = true;
+    return {
+      ok: true,
+      json: async () => ({ request_id: "result", improved_text: "private result" }),
+    };
+  });
+  expect(
+    await handle({
+      type: "IMPROVE_REQUEST",
+      payload: { text: "private", account_epoch: "account-a" },
+    }),
+  ).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
 });

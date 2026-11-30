@@ -285,17 +285,9 @@ export async function save(
       )
         throw new LibraryStorageError();
       try {
-        // Compact inactive libraries before reserving; the active library stays
-        // intact until remote success, even for an already-full legacy profile.
-        const active = await getLibraryEntries(libraryKey);
-        const libraries = await sharedLibraryPlan(
-          libraryKey,
-          active,
-          new Set(active.map((entry) => entry.id)),
-        );
-        delete libraries[libraryKey];
+        // Reserve without evicting saved entries. If Chrome's quota cannot fit
+        // the reservation, fail before remote work and leave all libraries intact.
         await browser.storage.local.set({
-          ...libraries,
           [STORAGE_KEYS.PENDING_LIBRARY_SAVES]: pending,
         });
       } catch {

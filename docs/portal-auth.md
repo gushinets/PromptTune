@@ -26,6 +26,8 @@ PORTAL_REGION=<region>
 PORTAL_CALLBACK_URL=https://api.anytoolai.store/v1/auth/callback
 ```
 
+Before enabling login behind Caddy, set `FORWARDED_ALLOW_IPS` in `infra/.env` to the actual backend-facing Caddy peer IP(s), and recreate the API container. This deployment uses an external Payment Portal Caddy, so its address must be determined on the target network; the repository does not assume a fixed container IP. Uvicorn otherwise trusts only loopback, causing proxied users to share one login IP bucket. Verify distinct clients receive separate buckets and direct forged forwarding headers do not change custody. Never use `*`.
+
 Apply `alembic upgrade head` before enabling the configuration. Register the exact callback with the portal, add every permitted Chrome extension ID to `ALLOWED_ORIGINS`, and rebuild the extension to include the `identity` permission. No portal host permission is needed: only the browser navigation goes to the portal. The Chrome manifest requires version 116 or later, which keeps the service worker alive while `launchWebAuthFlow` is pending. Firefox continues to use the existing guest path; this ticket targets Chrome.
 
 Run Uvicorn with `--no-access-log` (included in the image/dev Compose commands); `prompttune.access` already records paths without queries. Caddy filters callback code/state and drops response Location in both global runtime logs and site access logs using the official [log filter syntax](https://caddyserver.com/docs/caddyfile/directives/log). Any additional ingress or debug logging must also avoid callback query strings, Location, Authorization and request bodies for exchange.
@@ -70,9 +72,9 @@ Account publication uses a private recovery journal in session storage and a pub
 
 ### Startup, capacity and admission review fixes
 
-The background initializes account state before capturing the epoch for a context-menu selection or improve/hotkey request. A first launch after browser restart therefore belongs to the recovered guest context and is not deleted by the popup's subsequent initialization.
+The background initializes account state before capturing the epoch for a context-menu selection. Hotkey requests first prepare account state, then capture text and submit its account epoch; popup requests submit the editor’s stored epoch. The background validates that submitted epoch before loading credentials and again before returning success, including the transition marker. Content scripts also recheck custody before inserting a delivered result. A first launch after browser restart therefore belongs to the recovered guest context and is not deleted by the popup's subsequent initialization.
 
-All guest and account libraries share one 6 MiB byte budget, leaving capacity for drafts, handoffs, pending saves and settings within Chrome's shared local-storage quota. Successful saves evict the oldest eligible entries across libraries atomically with the new result. Before a remote save, capacity maintenance may prune old entries from inactive libraries; the active library remains intact until remote success. Failed remote saves retain the active library.
+All guest and account libraries share one 6 MiB byte budget, leaving capacity for drafts, handoffs, pending saves and settings within Chrome's shared local-storage quota. Successful saves evict the oldest eligible entries across libraries atomically with the new result. Before a remote save, only the pending reservation is written; if it cannot fit, the save fails before the remote request. No library is pruned until the successful result is committed. Failed remote saves preserve every library.
 
 The private account recovery journal includes transient drafts, handoffs and pending saves as well as credentials/custody metadata. A failed publication restores these local records together before unblocking the previous context.
 
@@ -80,4 +82,6 @@ Configured `/v1/auth/start` checks a fixed global admission bucket (1000 request
 
 ### Extension exchange deadline
 
-The extension allows 45 seconds for `/v1/auth/exchange`: the backend performs two sequential Portal calls with 10-second client timeouts before Redis/session and identity-link persistence complete. Ordinary auth requests retain their 15-second deadline. A hung exchange still times out and clears the pending attempt; no automatic code exchange retry is introduced. Virtual-clock regressions cover successful 16- and 25-second exchanges, bounded timeout cleanup and the shorter ordinary-auth deadline. Producer integration remains deferred.
+The extension allows 45 seconds for `/v1/auth/exchange`. The backend enforces a 35-second total deadline across attempt consumption, both Portal calls, Redis session creation and identity-link persistence, followed by at most two seconds of shielded session cleanup on failure or cancellation. A session that expires during the database commit returns 503 and is deleted without extending its deadline. Ordinary auth requests retain their 15-second deadline. A hung exchange still times out and clears the pending attempt; no automatic code exchange retry is introduced. Virtual-clock regressions cover successful 16- and 25-second exchanges, bounded timeout cleanup and the shorter ordinary-auth deadline. Producer integration remains deferred.
+
+Login admission uses the ASGI peer address resolved by Uvicorn, rather than reading raw forwarding headers. When running behind Caddy, configure Uvicorn’s `FORWARDED_ALLOW_IPS` with the actual trusted proxy addresses; never trust every peer. Direct callers cannot rotate `X-Forwarded-For` or `X-Real-IP` to bypass the login IP limit.

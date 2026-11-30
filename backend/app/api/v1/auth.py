@@ -1,9 +1,12 @@
+import asyncio
 import base64
 import hashlib
 import json
 import secrets
+import time
 from urllib.parse import urlencode
 
+import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
@@ -11,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import PortalIdentityLink
-from app.dependencies import get_client_ip, get_db, get_redis
+from app.dependencies import get_db, get_redis, get_resolved_client_ip
 from app.services import portal_auth
 from app.services.abuse_limiter import admit_login_start
 from app.services.portal_auth import (
@@ -27,6 +30,8 @@ from app.services.portal_auth import (
 )
 
 router = APIRouter(prefix="/auth")
+EXCHANGE_TIMEOUT_SECONDS = 35
+SESSION_CLEANUP_TIMEOUT_SECONDS = 2
 OPAQUE_PATTERN = r"^[A-Za-z0-9_-]{43,128}$"
 
 
@@ -58,7 +63,7 @@ async def start(
     req: StartRequest,
     response: Response,
     redis=Depends(get_redis),
-    ip: str = Depends(get_client_ip),
+    ip: str = Depends(get_resolved_client_ip),
 ):
     require_configured()
     if f"chrome-extension://{req.extension_id}" not in settings.allowed_origins_list:
@@ -135,34 +140,50 @@ async def exchange(
     db: AsyncSession = Depends(get_db),
 ):
     require_configured()
-    # Atomic consumption also prevents concurrent exchange/replay across API workers.
-    raw = await redis.getdel(attempt_key(req.state))
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(req.code_verifier.encode()).digest())
-        .decode()
-        .rstrip("=")
-    )
-    if raw is None or not secrets.compare_digest(json.loads(raw)["code_challenge"], challenge):
-        raise HTTPException(400, "Invalid or expired login attempt")
-    delegated = await portal_auth.portal_post(
-        "exchange",
-        {
-            "code": req.code,
-            "code_verifier": req.code_verifier,
-            "redirect_uri": settings.portal_callback_url,
-        },
-    )
-    token, identity, expires_at = await create_session(redis, delegated)
+    # Know the cleanup key before persistence can be cancelled after Redis SET.
+    token = secrets.token_urlsafe(32)
     try:
-        db.add(
-            PortalIdentityLink(
-                installation_id=req.installation_id,
-                **identity.as_dict(),
+        async with asyncio.timeout(EXCHANGE_TIMEOUT_SECONDS):
+            # Atomic consumption also prevents concurrent exchange/replay across API workers.
+            raw = await redis.getdel(attempt_key(req.state))
+            challenge = (
+                base64.urlsafe_b64encode(hashlib.sha256(req.code_verifier.encode()).digest())
+                .decode()
+                .rstrip("=")
             )
-        )
-        await db.commit()
-    except Exception:
-        await redis.delete(session_key(token))
+            if raw is None or not secrets.compare_digest(
+                json.loads(raw)["code_challenge"], challenge
+            ):
+                raise HTTPException(400, "Invalid or expired login attempt")
+            delegated = await portal_auth.portal_post(
+                "exchange",
+                {
+                    "code": req.code,
+                    "code_verifier": req.code_verifier,
+                    "redirect_uri": settings.portal_callback_url,
+                },
+            )
+            token, identity, expires_at = await create_session(redis, delegated, local_token=token)
+            db.add(
+                PortalIdentityLink(
+                    installation_id=req.installation_id,
+                    **identity.as_dict(),
+                )
+            )
+            await db.commit()
+            if time.time() >= expires_at:
+                raise HTTPException(503, "Login session expired; please try again")
+    except BaseException as exc:
+        # Starlette can cancel the request's AnyIO scope on disconnect. Shield
+        # cleanup from that scope, but give unavailable Redis only two seconds.
+        with anyio.CancelScope(shield=True):
+            try:
+                async with asyncio.timeout(SESSION_CLEANUP_TIMEOUT_SECONDS):
+                    await redis.delete(session_key(token))
+            except Exception:
+                pass
+        if isinstance(exc, TimeoutError):
+            raise HTTPException(503, "Portal authentication timed out; please try again") from exc
         raise
     response.headers["Cache-Control"] = "no-store"
     return {

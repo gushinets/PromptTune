@@ -220,6 +220,7 @@ it.each([0, 1])(
     field.value = "Original";
     document.body.append(field);
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
       if ((message as { type?: string }).type === "IMPROVE_REQUEST")
         return {
           request_id: "last",
@@ -252,6 +253,7 @@ it("routes an exhausted hotkey attempt to quota UI without changing the field", 
   field.value = "Existing result";
   document.body.append(field);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((message as { type?: string }).type === "IMPROVE_REQUEST")
       throw new Error("API 429: Monthly improvement quota exhausted");
     return { ok: true };
@@ -274,6 +276,7 @@ it.each([
   field.value = "Existing prompt";
   document.body.append(field);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((message as Message).type === "IMPROVE_REQUEST")
       return {
         type: "IMPROVE_ERROR",
@@ -296,3 +299,37 @@ it.each([
     );
   else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(showQuota);
 });
+
+it.each(["changed", "transitioning"])(
+  "does not insert a result delivered while the account is %s",
+  async (state) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "original";
+    document.body.append(field);
+    let epoch = "account-a";
+    let transitioning = false;
+    vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
+      portal_auth_epoch: epoch,
+      portal_auth_transition: transitioning ? { pending: true } : undefined,
+    }));
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: epoch };
+      if ((message as Message).type === "IMPROVE_REQUEST") {
+        if (state === "changed") epoch = "account-b";
+        else transitioning = true;
+        return {
+          type: "IMPROVE_RESULT",
+          payload: {
+            request_id: "result",
+            improved_text: "account-a private result",
+            account_epoch: "account-a",
+          },
+        };
+      }
+      return { ok: true };
+    });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+    expect(field.value).toBe("original");
+  },
+);

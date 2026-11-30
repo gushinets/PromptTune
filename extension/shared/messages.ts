@@ -18,6 +18,7 @@ export type Message =
       type: "IMPROVE_REQUEST";
       payload: {
         text: string;
+        account_epoch?: string;
         client_request_id?: string;
         owner_required?: boolean;
         audience_mode?: AudienceMode;
@@ -32,6 +33,7 @@ export type Message =
     }
   | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string } }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
+  | { type: "GET_ACCOUNT_EPOCH" }
   | { type: "GET_PROMPT_LIMIT" }
   | { type: "GET_LIMITS" }
   | {

@@ -390,29 +390,32 @@ async def test_ip_rejected_retries_do_not_exhaust_other_users_login_capacity(aut
     if not url:
         pytest.skip("ABUSE_TEST_REDIS_URL required for Redis integration test")
     monkeypatch.setattr(settings, "ip_salt", str(uuid.uuid4()))
-    client, _, _ = auth
-    states = [f"{uuid.uuid4().hex}{index:011d}" for index in range(11)]
+    from httpx import ASGITransport, AsyncClient
+
+    states = [f"{uuid.uuid4().hex}{index:011d}" for index in range(6)]
     shared_key = _key("portal-start-global", "all")
     first_ip_key = _key("portal-start-ip", "127.0.0.1")
     other_ip_key = _key("portal-start-ip", "192.0.2.2")
     async with aioredis.from_url(url) as redis:
         app.dependency_overrides[get_redis] = lambda: redis
         try:
-            for state in states[:10]:
-                assert (await start(client, state=state)).status_code == 200
-            for _ in range(1000):
-                assert (await start(client)).status_code == 429
+            # Keep both windows open throughout the test; rejected requests must
+            # leave shared capacity untouched regardless of retry volume.
+            await redis.set(shared_key, 10, ex=3600)
+            await redis.set(first_ip_key, 10, ex=3600)
+            async with AsyncClient(
+                transport=ASGITransport(app=app, client=("127.0.0.1", 1234)),
+                base_url="http://test",
+            ) as first_client:
+                for state in states[:-1]:
+                    assert (await start(first_client, state=state)).status_code == 429
             assert await redis.get(shared_key) == b"10"
-            response = await client.post(
-                "/v1/auth/start",
-                headers={"X-Real-IP": "192.0.2.2"},
-                json={
-                    "state": states[10],
-                    "code_challenge": CHALLENGE,
-                    "extension_id": EXTENSION,
-                },
-            )
-            assert response.status_code == 200
+            assert await redis.get(first_ip_key) == b"10"
+            async with AsyncClient(
+                transport=ASGITransport(app=app, client=("192.0.2.2", 1234)),
+                base_url="http://test",
+            ) as other_client:
+                assert (await start(other_client, state=states[-1])).status_code == 200
             assert await redis.get(shared_key) == b"11"
         finally:
             await redis.delete(
@@ -436,7 +439,8 @@ async def test_auth_admission_is_atomic_at_shared_capacity_and_does_not_allocate
     if not url:
         pytest.skip("ABUSE_TEST_REDIS_URL required for Redis integration test")
     monkeypatch.setattr(settings, "ip_salt", str(uuid.uuid4()))
-    client, _, _ = auth
+    from httpx import ASGITransport, AsyncClient
+
     states = [f"{uuid.uuid4().hex}{index:011d}" for index in range(20)]
     ips = [f"192.0.2.{index + 1}" for index in range(20)]
     shared_key = _key("portal-start-global", "all")
@@ -445,19 +449,16 @@ async def test_auth_admission_is_atomic_at_shared_capacity_and_does_not_allocate
         app.dependency_overrides[get_redis] = lambda: redis
         try:
             await redis.set(shared_key, 999, ex=900)
+
+            async def submit(state, ip):
+                async with AsyncClient(
+                    transport=ASGITransport(app=app, client=(ip, 1234)),
+                    base_url="http://test",
+                ) as client:
+                    return await start(client, state=state)
+
             replies = await asyncio.gather(
-                *(
-                    client.post(
-                        "/v1/auth/start",
-                        headers={"X-Real-IP": ip},
-                        json={
-                            "state": state,
-                            "code_challenge": CHALLENGE,
-                            "extension_id": EXTENSION,
-                        },
-                    )
-                    for state, ip in zip(states, ips, strict=True)
-                )
+                *(submit(state, ip) for state, ip in zip(states, ips, strict=True))
             )
             assert [reply.status_code for reply in replies].count(200) == 1
             assert [reply.status_code for reply in replies].count(429) == 19
@@ -465,3 +466,147 @@ async def test_auth_admission_is_atomic_at_shared_capacity_and_does_not_allocate
             assert sum(value is not None for value in await redis.mget(ip_keys)) == 1
         finally:
             await redis.delete(shared_key, *ip_keys, *(attempt_key(state) for state in states))
+
+
+async def test_auth_start_ignores_forged_forwarding_headers(auth):
+    import httpx
+
+    _, _, values = auth
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("192.0.2.10", 1234)),
+        base_url="http://test",
+    ) as client:
+        replies = [
+            await client.post(
+                "/v1/auth/start",
+                headers={
+                    "X-Forwarded-For": f"198.51.100.{index}",
+                    "X-Real-IP": f"203.0.113.{index}",
+                },
+                json={
+                    "state": f"{index:043d}",
+                    "code_challenge": CHALLENGE,
+                    "extension_id": EXTENSION,
+                },
+            )
+            for index in range(11)
+        ]
+    assert [reply.status_code for reply in replies] == [200] * 10 + [429]
+    assert sum(key.startswith("portal:attempt:") for key in values) == 10
+
+
+async def test_auth_start_accepts_forwarded_peers_only_from_trusted_proxy(auth):
+    import httpx
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    proxy_app = ProxyHeadersMiddleware(app, trusted_hosts=["192.0.2.1"])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app, client=("192.0.2.1", 1234)),
+        base_url="http://test",
+    ) as client:
+        for index in range(11):
+            response = await client.post(
+                "/v1/auth/start",
+                headers={"X-Forwarded-For": f"198.51.100.{index}"},
+                json={
+                    "state": f"{index:043d}",
+                    "code_challenge": CHALLENGE,
+                    "extension_id": EXTENSION,
+                },
+            )
+            assert response.status_code == 200
+
+
+async def test_exchange_expired_during_commit_cleans_session_and_requires_retry(
+    auth, mock_db, monkeypatch
+):
+    clock = [1000.0]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+
+    async def slow_commit():
+        clock[0] += 3600
+
+    mock_db.commit.side_effect = slow_commit
+    client, _, values = auth
+    await start(client)
+    response = await exchange(client)
+    assert response.status_code == 503
+    assert not any(key.startswith("portal:session:") for key in values)
+
+
+@pytest.mark.parametrize("stage", ["exchange", "introspect", "commit", "redis_set"])
+async def test_exchange_overall_timeout_cleans_local_session(auth, mock_db, monkeypatch, stage):
+    import asyncio
+
+    from app.api.v1 import auth as auth_routes
+
+    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", 0.02, raising=False)
+    client, portal, values = auth
+    redis = app.dependency_overrides[get_redis]()
+    if stage in ("exchange", "introspect"):
+
+        async def stalled_portal(operation, payload):
+            if operation == stage:
+                await asyncio.Event().wait()
+            return {"access_token": "delegated", "expires_in": 3600}
+
+        portal.side_effect = stalled_portal
+    elif stage == "commit":
+
+        async def stalled_commit():
+            await asyncio.Event().wait()
+
+        mock_db.commit.side_effect = stalled_commit
+    else:
+        put = redis.set.side_effect
+
+        async def stalled_put(key, value, **kwargs):
+            result = await put(key, value, **kwargs)
+            if key.startswith("portal:session:"):
+                await asyncio.Event().wait()
+            return result
+
+        redis.set.side_effect = stalled_put
+    await start(client)
+    response = await asyncio.wait_for(exchange(client), timeout=0.5)
+    assert response.status_code == 503
+    assert not any(key.startswith("portal:session:") for key in values)
+
+
+async def test_cancel_after_redis_write_waits_for_cleanup(auth, mock_db):
+    import asyncio
+
+    client, _, values = auth
+    redis = app.dependency_overrides[get_redis]()
+    written = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    put = redis.set.side_effect
+    delete = redis.delete.side_effect
+
+    async def interrupted_put(key, value, **kwargs):
+        result = await put(key, value, **kwargs)
+        if key.startswith("portal:session:"):
+            written.set()
+            await asyncio.Event().wait()
+        return result
+
+    async def delayed_delete(key):
+        cleanup_started.set()
+        await release_cleanup.wait()
+        return await delete(key)
+
+    redis.set.side_effect = interrupted_put
+    redis.delete.side_effect = delayed_delete
+    await start(client)
+    task = asyncio.create_task(exchange(client))
+    await asyncio.wait_for(written.wait(), 0.5)
+    task.cancel()
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), 0.5)
+        assert not task.done()
+    finally:
+        release_cleanup.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not any(key.startswith("portal:session:") for key in values)

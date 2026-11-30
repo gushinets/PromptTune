@@ -935,6 +935,7 @@ function OptimizerApp({
         type: "IMPROVE_REQUEST",
         payload: {
           text: trimmed,
+          account_epoch: accountEpoch ?? "",
           client_request_id: requestKey,
           owner_required: true,
           audience_mode: audienceMode,
@@ -1010,6 +1011,7 @@ function OptimizerApp({
     }
   }, [
     audienceMode,
+    accountEpoch,
     attemptN,
     goal,
     isExhausted,

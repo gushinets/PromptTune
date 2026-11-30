@@ -63,11 +63,26 @@ it("shares the library budget across guest and account keys before hitting Chrom
   expect(data.installation_id).toBe("stable-id");
 });
 
-it("leaves space for pending remote saves and commits their results within the shared budget", async () => {
+it("rejects before remote work when reserving would exceed Chrome's quota", async () => {
+  const original = structuredClone(data);
+  const incoming = entry("incoming", Math.floor(0.75 * MIB), Date.now());
+  const persist = vi.fn(async () => {});
+  await expect(
+    save({ original: incoming.original, improved: incoming.improved }, persist, "account-a"),
+  ).rejects.toThrow("Unable to persist the local prompt library.");
+  expect(persist).not.toHaveBeenCalled();
+  expect(data).toEqual(original);
+});
+
+it("preserves libraries during reservation and prunes them only when committing remote success", async () => {
+  (data.library as LibraryEntry[]).pop();
+  data["portal_library_account-b"] = [entry("other-account", Math.floor(0.1 * MIB), 20)];
+  const original = structuredClone(data);
   const incoming = entry("incoming", Math.floor(0.75 * MIB), Date.now());
   const persist = vi.fn(async () => {
     expect((data.pending_library_saves as LibraryEntry[]).length).toBe(1);
     expect(total(data)).toBeLessThanOrEqual(10 * MIB);
+    for (const [key, value] of Object.entries(original)) expect(data[key]).toEqual(value);
   });
   const saved = await save(
     { original: incoming.original, improved: incoming.improved },
@@ -77,10 +92,14 @@ it("leaves space for pending remote saves and commits their results within the s
   expect(persist).toHaveBeenCalledOnce();
   expect((await getAll()).some((item) => item.id === saved.id)).toBe(true);
   expect(libraryBytes()).toBeLessThanOrEqual(LIMITS.MAX_LIBRARY_BYTES);
+  expect(data.library).not.toEqual(original.library);
+  expect(data.pending_library_saves).toEqual([]);
 });
 
-it("preserves the active library if a remote save fails after capacity maintenance", async () => {
-  const original = data["portal_library_account-a"];
+it("preserves every guest and account library if a remote save fails", async () => {
+  (data.library as LibraryEntry[]).pop();
+  data["portal_library_account-b"] = [entry("other-account", Math.floor(0.1 * MIB), 20)];
+  const original = structuredClone(data);
   const incoming = entry("incoming", Math.floor(0.75 * MIB), Date.now());
   await expect(
     save(
@@ -91,6 +110,6 @@ it("preserves the active library if a remote save fails after capacity maintenan
       "account-a",
     ),
   ).rejects.toThrow("Remote failed");
-  expect(data["portal_library_account-a"]).toEqual(original);
+  for (const [key, value] of Object.entries(original)) expect(data[key]).toEqual(value);
   expect(data.pending_library_saves).toEqual([]);
 });

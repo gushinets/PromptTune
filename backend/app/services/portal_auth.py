@@ -90,7 +90,9 @@ def verified_identity(data: dict) -> PortalIdentity:
     return PortalIdentity(**{key: data[key] for key in PortalIdentity.__annotations__})
 
 
-async def create_session(redis, delegated: dict) -> tuple[str, PortalIdentity, int]:
+async def create_session(
+    redis, delegated: dict, *, local_token: str | None = None
+) -> tuple[str, PortalIdentity, int]:
     token = delegated.get("access_token")
     ttl = delegated.get("expires_in")
     if (
@@ -104,7 +106,7 @@ async def create_session(redis, delegated: dict) -> tuple[str, PortalIdentity, i
         raise HTTPException(502, "Invalid portal session response")
     identity = verified_identity(await portal_post("introspect", {"token": token}))
     ttl = min(int(ttl), SESSION_MAX_TTL)
-    local_token = secrets.token_urlsafe(32)
+    local_token = local_token or secrets.token_urlsafe(32)
     expires_at = int(time.time()) + ttl
     await redis.set(
         session_key(local_token),

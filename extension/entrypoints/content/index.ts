@@ -1,3 +1,4 @@
+import { assertAccountEpoch } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
@@ -88,6 +89,15 @@ export default defineContentScript({
             return;
           }
           if (!canInsertIntoField(field)) return;
+          if (!adapter.getText(field).trim()) return;
+          const account = (await browser.runtime.sendMessage({ type: "GET_ACCOUNT_EPOCH" })) as
+            | { account_epoch?: string }
+            | undefined;
+          throwIfBackgroundFailed(account);
+          if (typeof account?.account_epoch !== "string")
+            throw new Error("Account state unavailable");
+          const submittedEpoch = account.account_epoch;
+          if (!canInsertIntoField(field)) return;
           const text = adapter.getText(field);
           if (!text.trim()) return;
 
@@ -97,6 +107,7 @@ export default defineContentScript({
               type: "IMPROVE_REQUEST",
               payload: {
                 text,
+                account_epoch: submittedEpoch,
                 audience_mode: "ai",
                 goal: detectAiGoalFromHostname(location.hostname),
                 site: location.hostname,
@@ -117,7 +128,7 @@ export default defineContentScript({
                 type: "SHOW_QUOTA",
                 payload: {
                   original: text,
-                  account_epoch: backgroundAccountEpoch(response) ?? "",
+                  account_epoch: backgroundAccountEpoch(response) ?? submittedEpoch,
                   goal: detectAiGoalFromHostname(location.hostname),
                 },
               });
@@ -128,6 +139,11 @@ export default defineContentScript({
           const result = extractImproveResponse(response);
 
           if (result?.improved_text.trim()) {
+            try {
+              await assertAccountEpoch(result.account_epoch ?? submittedEpoch);
+            } catch {
+              return;
+            }
             adapter.setText(field, result.improved_text);
             void trackEvent(
               "result_displayed",

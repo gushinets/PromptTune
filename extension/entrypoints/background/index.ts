@@ -9,7 +9,7 @@ import {
   portalStatus,
   preparePortalView,
 } from "@shared/portal-auth";
-import { AUTH_EPOCH_KEY, assertAccountEpoch } from "@shared/portal-session";
+import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
@@ -563,6 +563,18 @@ export default defineBackground(() => {
         return { ok: true };
       }
 
+      case "GET_ACCOUNT_EPOCH": {
+        await preparePortalView();
+        return withPortalAccountLock(async () => {
+          const epoch =
+            ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as
+              | string
+              | undefined) ?? "";
+          await assertAccountEpoch(epoch);
+          return { account_epoch: epoch };
+        });
+      }
+
       case "GET_PROMPT_LIMIT": {
         return apiClient.promptInputLimit(true);
       }
@@ -584,13 +596,10 @@ export default defineBackground(() => {
         if (owner) owner.started = true;
         const controller = owner?.controller ?? new AbortController();
         pendingRequests.set(requestKey, controller);
-        let authEpoch: string | undefined;
+        const authEpoch = msg.payload.account_epoch ?? "";
         try {
           await preparePortalView();
-          authEpoch =
-            ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as
-              | string
-              | undefined) ?? "";
+          await assertAccountEpoch(authEpoch);
           if (BACKEND_MODE === "fastapi") {
             await apiClient.promptInputLimit(true);
             apiClient.validateImproveInput(msg.payload.text);
@@ -661,8 +670,7 @@ export default defineBackground(() => {
             );
 
             controller.signal.throwIfAborted();
-            const latestEpoch = (await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY];
-            if ((latestEpoch ?? "") !== authEpoch) throw new Error("Account changed");
+            await assertAccountEpoch(authEpoch);
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at = Date.now();
             if (typeof result.latency_ms !== "number") {
