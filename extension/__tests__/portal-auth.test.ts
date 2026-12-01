@@ -709,3 +709,75 @@ it.each(["transport", "publication lock"])(
     }
   },
 );
+
+it.each(["credentials", "nonce", "publication"])(
+  "rolls back a login expiring during the final %s write",
+  async (stage) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_999);
+    const draft = { original: "guest private draft", accountEpoch: "guest-epoch" };
+    local.portal_auth_epoch = "guest-epoch";
+    local.optimizer_draft_kept = draft;
+    stored.optimizer_browser_session = "previous-browser-session";
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    const sessionWrite = vi.mocked(browser.storage.session.set).getMockImplementation()!;
+    const localWrite = vi.mocked(browser.storage.local.set).getMockImplementation()!;
+    let expired = false;
+    const expire = () => {
+      if (!expired) {
+        expired = true;
+        clock.mockReturnValue(1_001_001);
+      }
+    };
+    vi.mocked(browser.storage.session.set).mockImplementation(async (values) => {
+      await sessionWrite(values);
+      if (
+        (stage === "credentials" && AUTH_SESSION_KEY in values) ||
+        (stage === "nonce" && "optimizer_browser_session" in values)
+      )
+        expire();
+    });
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      await localWrite(values);
+      if (
+        stage === "publication" &&
+        typeof values.portal_auth_owner === "string" &&
+        values.portal_auth_transition === false
+      )
+        expire();
+    });
+    request.mockImplementation(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url.endsWith("/exchange")
+              ? { session_token: "expiring-handle", identity, expires_at: 1001 }
+              : {},
+          ),
+          { status: 200 },
+        ),
+    );
+    try {
+      await expect(
+        finishPortalLogin(
+          `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+        ),
+      ).rejects.toThrow("expired");
+      expect(expired).toBe(true);
+      expect(local.optimizer_draft_kept).toEqual(draft);
+      expect(local.portal_auth_epoch).toBe("guest-epoch");
+      expect(local.portal_auth_owner).toBeNull();
+      expect(local.portal_auth_transition).toBe(false);
+      expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+      expect(stored.optimizer_browser_session).toBe("previous-browser-session");
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("/logout"),
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: "Bearer expiring-handle" }),
+        }),
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);

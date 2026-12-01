@@ -353,6 +353,8 @@ it.each(["queued", "pre-marker"])(
     vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
       for (const key of [keys].flat()) delete session[key];
     });
+    const logoutRequest = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", logoutRequest);
     const { logoutFromPortal } = await import("@shared/portal-auth");
     const logout = logoutFromPortal();
     if (stage === "pre-marker") await snapshotStarted;
@@ -366,6 +368,14 @@ it.each(["queued", "pre-marker"])(
     release();
     await logout;
     await delivery;
+    expect(logoutRequest).toHaveBeenCalledOnce();
+    expect(logoutRequest).toHaveBeenCalledWith(
+      expect.stringMatching(/\/v1\/auth\/logout$/),
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer token-a" }),
+      }),
+    );
     expect(browser.windows.create).not.toHaveBeenCalled();
     expect(Object.keys(local).filter((key) => key.startsWith("optimizer_selection_"))).toEqual([]);
   },

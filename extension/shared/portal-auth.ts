@@ -156,13 +156,18 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
             );
             assertLiveSession(session);
             await browser.storage.session.set({ [AUTH_SESSION_KEY]: session });
+            assertLiveSession(session);
           } else await browser.storage.session.remove(AUTH_SESSION_KEY);
           await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
+          assertLiveSession(session);
           await browser.storage.local.set({
             [AUTH_OWNER_KEY]: owner,
             [AUTH_EPOCH_KEY]: crypto.randomUUID(),
             [AUTH_TRANSITION_KEY]: false,
           });
+          // Storage acknowledgments can consume the last milliseconds of validity.
+          // Keep this inside rollback handling, including the final publication await.
+          assertLiveSession(session);
         } catch (error) {
           // If rollback also fails, retain the marker/journal for AUTH_INIT recovery.
           await restoreAccount(previous).catch(() => undefined);
