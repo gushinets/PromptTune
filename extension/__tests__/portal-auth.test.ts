@@ -624,3 +624,42 @@ it.each(["cancel", "expired callback"])(
     }
   },
 );
+
+it("reports a settled login when its native window closes during the config request", async () => {
+  let cancel!: (error: Error) => void;
+  launch.mockImplementationOnce(
+    () =>
+      new Promise<string>((_, reject) => {
+        cancel = reject;
+      }),
+  );
+  const login = loginToPortal().catch((error: Error) => error);
+  let releaseConfig!: () => void;
+  const configStarted = new Promise<void>((resolve) => {
+    request.mockImplementation(async (url: string) => {
+      if (url.endsWith("/config")) {
+        resolve();
+        await new Promise<void>((release) => {
+          releaseConfig = release;
+        });
+        return new Response(JSON.stringify({ enabled: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ authorization_url: "https://portal.test/authorize" }), {
+        status: 200,
+      });
+    });
+  });
+  try {
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
+    const status = portalStatus();
+    await configStarted;
+    cancel(new Error("Window closed"));
+    await login;
+    releaseConfig();
+    expect(await status).toMatchObject({ enabled: true, pending: false });
+  } finally {
+    cancel?.(new Error("Test cleanup"));
+    releaseConfig?.();
+    await login;
+  }
+});

@@ -3,7 +3,6 @@
 import hashlib
 import json
 import math
-import secrets
 import time
 from dataclasses import dataclass
 
@@ -90,9 +89,7 @@ def verified_identity(data: dict) -> PortalIdentity:
     return PortalIdentity(**{key: data[key] for key in PortalIdentity.__annotations__})
 
 
-async def create_session(
-    redis, delegated: dict, *, local_token: str | None = None
-) -> tuple[str, PortalIdentity, int]:
+async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
     token = delegated.get("access_token")
     ttl = delegated.get("expires_in")
     if (
@@ -100,25 +97,23 @@ async def create_session(
         or not token
         or isinstance(ttl, bool)
         or not isinstance(ttl, (int, float))
-        or not math.isfinite(ttl)
+        or (isinstance(ttl, float) and not math.isfinite(ttl))
         or ttl < 1
     ):
         raise HTTPException(502, "Invalid portal session response")
     identity = verified_identity(await portal_post("introspect", {"token": token}))
     ttl = min(int(ttl), SESSION_MAX_TTL)
-    local_token = local_token or secrets.token_urlsafe(32)
-    expires_at = int(time.time()) + ttl
+    return identity, int(time.time()) + ttl
+
+
+async def store_session(
+    redis, delegated: dict, identity: PortalIdentity, expires_at: int, local_token: str
+):
     await redis.set(
         session_key(local_token),
-        json.dumps(
-            {
-                "token": token,
-                "identity": identity.as_dict(),
-            }
-        ),
+        json.dumps({"token": delegated["access_token"], "identity": identity.as_dict()}),
         exat=expires_at,
     )
-    return local_token, identity, expires_at
 
 
 async def optional_portal_identity(

@@ -242,8 +242,6 @@ export async function portalStatus(): Promise<{
   userId?: string;
 }> {
   const session = await getPortalSession();
-  const attempt = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
-  const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
   let signedIn = false;
   if (session && session.expires_at * 1000 > Date.now()) {
     try {
@@ -256,6 +254,8 @@ export async function portalStatus(): Promise<{
   const config = await authRequest<{ enabled: boolean }>("config").catch(() => ({
     enabled: false,
   }));
+  const attempt = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
+  const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
   return {
     enabled: config.enabled,
     signedIn,

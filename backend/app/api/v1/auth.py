@@ -10,11 +10,11 @@ import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import PortalIdentityLink
-from app.dependencies import get_db, get_redis, get_resolved_client_ip
+from app.db.session import async_session_factory
+from app.dependencies import get_redis, get_resolved_client_ip
 from app.services import portal_auth
 from app.services.abuse_limiter import admit_login_start
 from app.services.portal_auth import (
@@ -22,11 +22,12 @@ from app.services.portal_auth import (
     PortalIdentity,
     bearer_token,
     configured,
-    create_session,
     digest,
+    prepare_session,
     require_configured,
     require_portal_identity,
     session_key,
+    store_session,
 )
 
 router = APIRouter(prefix="/auth")
@@ -133,19 +134,38 @@ async def callback(
     )
 
 
+# Retain operations until their owned DB session has finished unwinding.
+_exchange_tasks: set[asyncio.Task] = set()
+
+
+def _exchange_done(task: asyncio.Task) -> None:
+    _exchange_tasks.discard(task)
+    if not task.cancelled():
+        task.exception()  # Retrieve failures even if the request has already timed out.
+
+
+async def _delete_session(redis, token: str) -> None:
+    with anyio.CancelScope(shield=True):
+        try:
+            async with asyncio.timeout(SESSION_CLEANUP_TIMEOUT_SECONDS):
+                await redis.delete(session_key(token))
+        except Exception:
+            pass
+
+
 @router.post("/exchange")
-async def exchange(
-    req: ExchangeRequest,
-    response: Response,
-    redis=Depends(get_redis),
-    db: AsyncSession = Depends(get_db),
-):
+async def exchange(req: ExchangeRequest, response: Response, redis=Depends(get_redis)):
     require_configured()
-    # Know the cleanup key before persistence can be cancelled after Redis SET.
     token = secrets.token_urlsafe(32)
-    try:
-        async with asyncio.timeout(EXCHANGE_TIMEOUT_SECONDS):
-            # Atomic consumption also prevents concurrent exchange/replay across API workers.
+    abandoned = asyncio.Event()
+    deadline = asyncio.get_running_loop().time() + EXCHANGE_TIMEOUT_SECONDS
+
+    def check_deadline():
+        if abandoned.is_set() or asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError
+
+    async def operation():
+        try:
             raw = await redis.getdel(attempt_key(req.state))
             challenge = (
                 base64.urlsafe_b64encode(hashlib.sha256(req.code_verifier.encode()).digest())
@@ -164,34 +184,51 @@ async def exchange(
                     "redirect_uri": settings.portal_callback_url,
                 },
             )
-            token, identity, expires_at = await create_session(redis, delegated, local_token=token)
-            db.add(
-                PortalIdentityLink(
-                    installation_id=req.installation_id,
-                    **identity.as_dict(),
+            identity, expires_at = await prepare_session(delegated)
+            check_deadline()
+            # This task alone owns the session, including cancellation/close.
+            # A request timeout never closes a session still in use by commit.
+            async with async_session_factory() as db:
+                db.add(
+                    PortalIdentityLink(installation_id=req.installation_id, **identity.as_dict())
                 )
-            )
-            await db.commit()
+                await db.commit()
+            check_deadline()
             if time.time() >= expires_at:
                 raise HTTPException(503, "Login session expired; please try again")
+            # Never publish credentials before persistence and DB close complete.
+            await store_session(redis, delegated, identity, expires_at, token)
+            check_deadline()
+            if time.time() >= expires_at:
+                raise HTTPException(503, "Login session expired; please try again")
+            return {
+                "session_token": token,
+                "identity": identity.as_dict(),
+                "expires_at": expires_at,
+            }
+        finally:
+            # Also remove a Redis write that finishes after request-side cleanup.
+            if abandoned.is_set():
+                await _delete_session(redis, token)
+
+    task = asyncio.create_task(operation())
+    _exchange_tasks.add(task)
+    task.add_done_callback(_exchange_done)
+    try:
+        # Unlike wait_for/timeout, wait does not await cancellation unwind.
+        done, _ = await asyncio.wait({task}, timeout=EXCHANGE_TIMEOUT_SECONDS)
+        if not done:
+            raise TimeoutError
+        result = task.result()
     except BaseException as exc:
-        # Starlette can cancel the request's AnyIO scope on disconnect. Shield
-        # cleanup from that scope, but give unavailable Redis only two seconds.
-        with anyio.CancelScope(shield=True):
-            try:
-                async with asyncio.timeout(SESSION_CLEANUP_TIMEOUT_SECONDS):
-                    await redis.delete(session_key(token))
-            except Exception:
-                pass
+        abandoned.set()
+        task.cancel()
+        await _delete_session(redis, token)
         if isinstance(exc, TimeoutError):
             raise HTTPException(503, "Portal authentication timed out; please try again") from exc
         raise
     response.headers["Cache-Control"] = "no-store"
-    return {
-        "session_token": token,
-        "identity": identity.as_dict(),
-        "expires_at": expires_at,
-    }
+    return result
 
 
 @router.get("/session")
