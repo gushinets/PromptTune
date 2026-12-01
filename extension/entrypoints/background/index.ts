@@ -8,6 +8,7 @@ import {
   logoutFromPortal,
   portalStatus,
   preparePortalView,
+  preparePortalSelection,
 } from "@shared/portal-auth";
 import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import browser from "webextension-polyfill";
@@ -487,8 +488,8 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener(async (info, tab) => {
     if (info.menuItemId !== SELECTION_MENU_ID || !info.selectionText?.trim()) return;
     try {
-      await preparePortalView();
-      await openSelection(info.selectionText, tab?.id, tab?.incognito ?? false);
+      const accountEpoch = await preparePortalSelection();
+      await openSelection(info.selectionText, tab?.id, tab?.incognito ?? false, accountEpoch);
     } catch (error) {
       console.error("Could not open Prompt Optimizer", error);
     }

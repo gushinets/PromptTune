@@ -309,3 +309,64 @@ it("initializes the restarted account before publishing its first context-menu s
   );
   expect(local.portal_auth_owner).toBeNull();
 });
+
+it.each(["queued", "pre-marker"])(
+  "rejects native selection delivery during %s logout",
+  async (stage) => {
+    const local: Record<string, unknown> = {
+      portal_auth_owner: "account-a",
+      portal_auth_epoch: "epoch-a",
+      optimizer_draft_private: { improved: "private result A", accountEpoch: "epoch-a" },
+    };
+    const session: Record<string, unknown> = {
+      portal_auth_session: {
+        session_token: "token-a",
+        expires_at: Date.now() / 1000 + 3600,
+        identity: { tenant_id: "tenant", region: "test", user_id: "a", consumer_id: "optimizer" },
+      },
+    };
+    let release!: () => void;
+    let entered!: () => void;
+    const snapshotStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    vi.mocked(browser.storage.local.get).mockImplementation(async (keys) => {
+      const snapshot = { ...local };
+      if (keys === null && local.portal_auth_owner === "account-a") {
+        entered();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return snapshot;
+    });
+    vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+      Object.assign(local, data);
+    });
+    vi.mocked(browser.storage.local.remove).mockImplementation(async (keys) => {
+      for (const key of [keys].flat()) delete local[key];
+    });
+    vi.mocked(browser.storage.session.get).mockImplementation(async () => ({ ...session }));
+    vi.mocked(browser.storage.session.set).mockImplementation(async (data) => {
+      Object.assign(session, data);
+    });
+    vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+      for (const key of [keys].flat()) delete session[key];
+    });
+    const { logoutFromPortal } = await import("@shared/portal-auth");
+    const logout = logoutFromPortal();
+    if (stage === "pre-marker") await snapshotStarted;
+    const clicked = vi.mocked(browser.contextMenus.onClicked.addListener).mock.calls.at(-1)![0];
+    const delivery = clicked(
+      { menuItemId: "optimize-selection", selectionText: "private result A" } as never,
+      { id: 42 } as never,
+    );
+    if (stage === "queued") await snapshotStarted;
+    expect(local.portal_auth_transition).toBeFalsy();
+    release();
+    await logout;
+    await delivery;
+    expect(browser.windows.create).not.toHaveBeenCalled();
+    expect(Object.keys(local).filter((key) => key.startsWith("optimizer_selection_"))).toEqual([]);
+  },
+);

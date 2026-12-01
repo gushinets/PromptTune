@@ -35,6 +35,7 @@ export async function openSelection(
   text: string,
   sourceTabId?: number,
   incognito = false,
+  expectedAccountEpoch?: string,
 ): Promise<void> {
   // The optimizer persists drafts in shared local storage, so private selections cannot enter it.
   if (incognito) {
@@ -48,7 +49,9 @@ export async function openSelection(
     return;
   }
   const accountEpoch =
-    ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as string | undefined) ?? "";
+    expectedAccountEpoch ??
+    ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as string | undefined) ??
+    "";
   const sourceSessionId = sourceTabId !== undefined ? await ensureBrowserSessionId() : undefined;
   const draftSessionId = crypto.randomUUID();
   const draftCreatedAt = Date.now();

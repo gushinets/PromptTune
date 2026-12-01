@@ -14,6 +14,7 @@ import {
   AUTH_OWNER_KEY,
   AUTH_SESSION_KEY,
   getPortalSession,
+  assertAccountEpoch,
   withPortalAccountLock,
   type PortalSession,
 } from "./portal-session";
@@ -95,64 +96,84 @@ async function restoreAccount(previous: AccountRecovery): Promise<void> {
   await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
 }
 
-async function changeOwner(session: PortalSession | null): Promise<void> {
-  return withPortalAccountLock(() =>
-    withOptimizerStorageLock(async () => {
-      const data = await browser.storage.local.get(null);
-      if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
-      const sessionData = await browser.storage.session.get([
-        AUTH_SESSION_KEY,
-        "optimizer_browser_session",
-      ]);
-      const sensitive = Object.keys(data).filter(
-        (key) =>
-          key.startsWith(POPUP_DRAFT_PREFIX) ||
-          key.startsWith(POPUP_HANDOFF_KEY) ||
-          key.startsWith("optimizer_panel_") ||
-          key.startsWith("optimizer_selection_") ||
-          key === "popup_session_draft" ||
-          key === "pending_library_saves",
-      );
-      const previous: AccountRecovery = {
-        transient: Object.fromEntries(sensitive.map((key) => [key, data[key]])),
-        session: (sessionData[AUTH_SESSION_KEY] as PortalSession | undefined) ?? null,
-        owner: (data[AUTH_OWNER_KEY] as string | undefined) ?? null,
-        epoch: (data[AUTH_EPOCH_KEY] as string | undefined) ?? "",
-        browserSession:
-          (sessionData.optimizer_browser_session as string | undefined) ?? crypto.randomUUID(),
-      };
-      await browser.storage.session.set({ [AUTH_RECOVERY_KEY]: previous });
-      // A failed/crashed publication must block both credentials and library access.
-      await browser.storage.local.set({ [AUTH_TRANSITION_KEY]: true });
-      try {
-        if (sensitive.length) await browser.storage.local.remove(sensitive);
-        let owner: string | null = null;
-        if (session) {
-          const { tenant_id, region, user_id } = session.identity;
-          owner = base64url(
-            new Uint8Array(
-              await crypto.subtle.digest(
-                "SHA-256",
-                new TextEncoder().encode(JSON.stringify([tenant_id, region, user_id])),
+// Native context-menu text is already captured when the background receives it.
+// Track live publication before its first storage await, including the pre-marker gap.
+let liveAccountRevision = 0;
+let liveAccountPublications = 0;
+
+function assertLiveSession(session: PortalSession | null): void {
+  if (session && (!Number.isFinite(session.expires_at) || session.expires_at * 1000 <= Date.now()))
+    throw new Error("Login session expired; please try again");
+}
+
+async function changeOwner(session: PortalSession | null, recovery = false): Promise<void> {
+  if (!recovery) {
+    liveAccountRevision++;
+    liveAccountPublications++;
+  }
+  try {
+    return await withPortalAccountLock(() =>
+      withOptimizerStorageLock(async () => {
+        const data = await browser.storage.local.get(null);
+        if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
+        const sessionData = await browser.storage.session.get([
+          AUTH_SESSION_KEY,
+          "optimizer_browser_session",
+        ]);
+        assertLiveSession(session);
+        const sensitive = Object.keys(data).filter(
+          (key) =>
+            key.startsWith(POPUP_DRAFT_PREFIX) ||
+            key.startsWith(POPUP_HANDOFF_KEY) ||
+            key.startsWith("optimizer_panel_") ||
+            key.startsWith("optimizer_selection_") ||
+            key === "popup_session_draft" ||
+            key === "pending_library_saves",
+        );
+        const previous: AccountRecovery = {
+          transient: Object.fromEntries(sensitive.map((key) => [key, data[key]])),
+          session: (sessionData[AUTH_SESSION_KEY] as PortalSession | undefined) ?? null,
+          owner: (data[AUTH_OWNER_KEY] as string | undefined) ?? null,
+          epoch: (data[AUTH_EPOCH_KEY] as string | undefined) ?? "",
+          browserSession:
+            (sessionData.optimizer_browser_session as string | undefined) ?? crypto.randomUUID(),
+        };
+        await browser.storage.session.set({ [AUTH_RECOVERY_KEY]: previous });
+        // A failed/crashed publication must block both credentials and library access.
+        await browser.storage.local.set({ [AUTH_TRANSITION_KEY]: true });
+        try {
+          if (sensitive.length) await browser.storage.local.remove(sensitive);
+          let owner: string | null = null;
+          if (session) {
+            const { tenant_id, region, user_id } = session.identity;
+            owner = base64url(
+              new Uint8Array(
+                await crypto.subtle.digest(
+                  "SHA-256",
+                  new TextEncoder().encode(JSON.stringify([tenant_id, region, user_id])),
+                ),
               ),
-            ),
-          );
-          await browser.storage.session.set({ [AUTH_SESSION_KEY]: session });
-        } else await browser.storage.session.remove(AUTH_SESSION_KEY);
-        await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
-        await browser.storage.local.set({
-          [AUTH_OWNER_KEY]: owner,
-          [AUTH_EPOCH_KEY]: crypto.randomUUID(),
-          [AUTH_TRANSITION_KEY]: false,
-        });
-      } catch (error) {
-        // If rollback also fails, retain the marker/journal for AUTH_INIT recovery.
-        await restoreAccount(previous).catch(() => undefined);
-        throw error;
-      }
-      await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
-    }),
-  );
+            );
+            assertLiveSession(session);
+            await browser.storage.session.set({ [AUTH_SESSION_KEY]: session });
+          } else await browser.storage.session.remove(AUTH_SESSION_KEY);
+          await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
+          await browser.storage.local.set({
+            [AUTH_OWNER_KEY]: owner,
+            [AUTH_EPOCH_KEY]: crypto.randomUUID(),
+            [AUTH_TRANSITION_KEY]: false,
+          });
+        } catch (error) {
+          // If rollback also fails, retain the marker/journal for AUTH_INIT recovery.
+          await restoreAccount(previous).catch(() => undefined);
+          throw error;
+        }
+        await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
+      }),
+    );
+  } finally {
+    if (!recovery) liveAccountPublications--;
+  }
 }
 
 let loginInFlight: Promise<void> | null = null;
@@ -266,24 +287,45 @@ export async function portalStatus(): Promise<{
   };
 }
 
+async function initializePortalView(): Promise<void> {
+  await withPortalAccountLock(async () => {
+    const status = await browser.storage.local.get(AUTH_TRANSITION_KEY);
+    if (status[AUTH_TRANSITION_KEY]) {
+      const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
+      await restoreAccount(
+        (saved[AUTH_RECOVERY_KEY] as AccountRecovery | undefined) ?? {
+          session: null,
+          owner: null,
+          epoch: crypto.randomUUID(),
+          browserSession: crypto.randomUUID(),
+        },
+      );
+    }
+  });
+  const data = await browser.storage.local.get(AUTH_OWNER_KEY);
+  if (data[AUTH_OWNER_KEY] && !(await getPortalSession())) await changeOwner(null, true);
+}
+
 /** Called before mounting any extension view, including after a browser restart. */
 export async function preparePortalView(): Promise<void> {
-  await withAccountTransition(async () => {
-    await withPortalAccountLock(async () => {
-      const status = await browser.storage.local.get(AUTH_TRANSITION_KEY);
-      if (status[AUTH_TRANSITION_KEY]) {
-        const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
-        await restoreAccount(
-          (saved[AUTH_RECOVERY_KEY] as AccountRecovery | undefined) ?? {
-            session: null,
-            owner: null,
-            epoch: crypto.randomUUID(),
-            browserSession: crypto.randomUUID(),
-          },
-        );
-      }
-    });
-    const data = await browser.storage.local.get(AUTH_OWNER_KEY);
-    if (data[AUTH_OWNER_KEY] && !(await getPortalSession())) await changeOwner(null);
+  await withAccountTransition(initializePortalView);
+}
+
+/** Preserve native-click custody across queued initialization and live publication. */
+export function preparePortalSelection(): Promise<string> {
+  const revision = liveAccountRevision;
+  if (liveAccountPublications) return Promise.reject(new Error("Account changed"));
+  return withAccountTransition(async () => {
+    if (revision !== liveAccountRevision || liveAccountPublications)
+      throw new Error("Account changed");
+    // Recovery markers cannot establish the provenance of already captured text.
+    const status = await browser.storage.local.get(AUTH_TRANSITION_KEY);
+    if (status[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
+    // A cold browser can still recover stale ownership to guest inside this queue.
+    await initializePortalView();
+    const data = await browser.storage.local.get(AUTH_EPOCH_KEY);
+    const epoch = (data[AUTH_EPOCH_KEY] as string | undefined) ?? "";
+    await assertAccountEpoch(epoch);
+    return epoch;
   });
 }

@@ -663,3 +663,49 @@ it("reports a settled login when its native window closes during the config requ
     await login;
   }
 });
+
+it.each(["transport", "publication lock"])(
+  "preserves the current account when a login session expires during %s",
+  async (stage) => {
+    const clock = vi.spyOn(Date, "now");
+    const now = Date.now();
+    clock.mockReturnValue(now);
+    const draft = { original: "guest private draft", accountEpoch: "guest-epoch" };
+    local.portal_auth_epoch = "guest-epoch";
+    local.optimizer_draft_kept = draft;
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    const exchangeSession = { session_token: "short-lived", identity, expires_at: now / 1000 + 2 };
+    request.mockImplementation(async (url: string) => {
+      if (url.endsWith("/exchange")) {
+        if (stage === "transport") clock.mockReturnValue(now + 3000);
+        return new Response(JSON.stringify(exchangeSession), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    const get = vi.mocked(browser.storage.local.get).getMockImplementation()!;
+    vi.mocked(browser.storage.local.get).mockImplementation(async (keys) => {
+      if (stage === "publication lock" && keys === null) clock.mockReturnValue(now + 3000);
+      return get(keys);
+    });
+    try {
+      await expect(
+        finishPortalLogin(
+          `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+        ),
+      ).rejects.toThrow("expired");
+      expect(local.optimizer_draft_kept).toEqual(draft);
+      expect(local.portal_auth_epoch).toBe("guest-epoch");
+      expect(local.portal_auth_owner).toBeUndefined();
+      expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+      expect(request).toHaveBeenCalledWith(
+        expect.stringContaining("/logout"),
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: "Bearer short-lived" }),
+        }),
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
