@@ -34,6 +34,7 @@ export type Message =
   | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string } }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
   | { type: "GET_ACCOUNT_EPOCH" }
+  | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
   | { type: "GET_LIMITS" }
   | {

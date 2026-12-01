@@ -327,3 +327,21 @@ it("retains source custody across the new-tab load before paste delivery", async
     payload: { text: "private-a", account_epoch: "account-a" },
   });
 });
+
+it("rejects content custody validation while a private journal needs recovery", async () => {
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    portal_auth_epoch: "a",
+    portal_auth_transition: false,
+  });
+  vi.mocked(browser.storage.session.get).mockResolvedValue({
+    portal_auth_recovery: { phase: "pending" },
+  });
+  await expect(handle({ type: "ASSERT_ACCOUNT_EPOCH", account_epoch: "a" })).rejects.toThrow(
+    "recovery required",
+  );
+  expect(browser.storage.session.set).not.toHaveBeenCalled();
+  const writtenKeys = vi
+    .mocked(browser.storage.local.set)
+    .mock.calls.flatMap(([values]) => Object.keys(values));
+  expect(writtenKeys.filter((key) => key.startsWith("portal_auth_"))).toEqual([]);
+});

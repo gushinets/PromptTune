@@ -564,6 +564,14 @@ export default defineBackground(() => {
         return { ok: true };
       }
 
+      case "ASSERT_ACCOUNT_EPOCH": {
+        return withPortalAccountLock(async () => {
+          if (typeof msg.account_epoch !== "string") throw new Error("Account state unavailable");
+          await assertAccountEpoch(msg.account_epoch);
+          return { ok: true };
+        });
+      }
+
       case "GET_ACCOUNT_EPOCH": {
         await preparePortalView();
         return withPortalAccountLock(async () => {

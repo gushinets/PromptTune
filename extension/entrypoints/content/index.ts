@@ -1,4 +1,4 @@
-import { assertAccountEpoch } from "@shared/portal-session";
+import { AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
@@ -14,6 +14,19 @@ function detectAiGoalFromHostname(hostname: string): ImproveGoal {
   if (host === "claude.ai" || host.endsWith(".claude.ai")) return "claude";
   if (host === "perplexity.ai" || host.endsWith(".perplexity.ai")) return "perplexity";
   return "general";
+}
+
+async function assertContentAccountEpoch(epoch: string): Promise<void> {
+  // Private session journals are visible only to trusted extension contexts.
+  const response = (await browser.runtime.sendMessage({
+    type: "ASSERT_ACCOUNT_EPOCH",
+    account_epoch: epoch,
+  })) as { ok?: boolean } | undefined;
+  if (response?.ok !== true) throw new Error("Account state unavailable");
+  // Recheck public custody after the message hop, immediately before insertion.
+  const data = await browser.storage.local.get([AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY]);
+  if (data[AUTH_TRANSITION_KEY] || (data[AUTH_EPOCH_KEY] ?? "") !== epoch)
+    throw new Error("Account changed");
 }
 
 function canInsertIntoField(field: HTMLElement | null): field is HTMLElement {
@@ -65,7 +78,7 @@ export default defineContentScript({
           const field = adapter.findEditableField() ?? lastFocusedField;
           if (!canInsertIntoField(field)) return { success: false };
           try {
-            await assertAccountEpoch(msg.payload.account_epoch ?? "");
+            await assertContentAccountEpoch(msg.payload.account_epoch ?? "");
             if (!canInsertIntoField(field)) return { success: false };
             adapter.setText(field, msg.payload.text);
             // Allow controlled editors to reconcile before acknowledging the visible value.
@@ -142,7 +155,7 @@ export default defineContentScript({
 
           if (result?.improved_text.trim()) {
             try {
-              await assertAccountEpoch(result.account_epoch ?? submittedEpoch);
+              await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);
             } catch {
               return;
             }

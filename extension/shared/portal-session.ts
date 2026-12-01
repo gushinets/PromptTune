@@ -57,12 +57,16 @@ export async function withPortalAccountLock<T>(operation: () => Promise<T>): Pro
 }
 
 export async function assertAccountEpoch(expected: string): Promise<void> {
+  await assertAccountReady();
   const data = await browser.storage.local.get([AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY]);
   if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
   if ((data[AUTH_EPOCH_KEY] ?? "") !== expected) throw new Error("Account changed");
 }
 
 export async function assertAccountReady(): Promise<void> {
+  const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
+  const recovery = saved[AUTH_RECOVERY_KEY] as { phase?: unknown } | undefined;
+  if (recovery?.phase === "pending") throw new Error("Account recovery required");
   const data = await browser.storage.local.get(AUTH_TRANSITION_KEY);
   if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
 }

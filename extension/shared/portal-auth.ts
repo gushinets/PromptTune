@@ -15,6 +15,7 @@ import {
   AUTH_SESSION_KEY,
   getPortalSession,
   assertAccountEpoch,
+  assertAccountReady,
   withPortalAccountLock,
   type PortalSession,
 } from "./portal-session";
@@ -75,6 +76,7 @@ function withAccountTransition<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 interface AccountRecovery {
+  phase?: "pending" | "committed";
   session: PortalSession | null;
   owner: string | null;
   epoch: string;
@@ -118,8 +120,11 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
         if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
         const sessionData = await browser.storage.session.get([
           AUTH_SESSION_KEY,
+          AUTH_RECOVERY_KEY,
           "optimizer_browser_session",
         ]);
+        if ((sessionData[AUTH_RECOVERY_KEY] as AccountRecovery | undefined)?.phase === "pending")
+          throw new Error("Account recovery required");
         assertLiveSession(session);
         const sensitive = Object.keys(data).filter(
           (key) =>
@@ -138,7 +143,9 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
           browserSession:
             (sessionData.optimizer_browser_session as string | undefined) ?? crypto.randomUUID(),
         };
-        await browser.storage.session.set({ [AUTH_RECOVERY_KEY]: previous });
+        await browser.storage.session.set({
+          [AUTH_RECOVERY_KEY]: { ...previous, phase: "pending" },
+        });
         // A failed/crashed publication must block both credentials and library access.
         await browser.storage.local.set({ [AUTH_TRANSITION_KEY]: true });
         try {
@@ -168,6 +175,10 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
           // Storage acknowledgments can consume the last milliseconds of validity.
           // Keep this inside rollback handling, including the final publication await.
           assertLiveSession(session);
+          // Distinguish an unfinished transition from harmless failed journal cleanup.
+          await browser.storage.session.set({
+            [AUTH_RECOVERY_KEY]: { ...previous, phase: "committed" },
+          });
         } catch (error) {
           // If rollback also fails, retain the marker/journal for AUTH_INIT recovery.
           await restoreAccount(previous).catch(() => undefined);
@@ -295,10 +306,11 @@ export async function portalStatus(): Promise<{
 async function initializePortalView(): Promise<void> {
   await withPortalAccountLock(async () => {
     const status = await browser.storage.local.get(AUTH_TRANSITION_KEY);
-    if (status[AUTH_TRANSITION_KEY]) {
-      const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
+    const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
+    const recovery = saved[AUTH_RECOVERY_KEY] as AccountRecovery | undefined;
+    if (status[AUTH_TRANSITION_KEY] || recovery?.phase === "pending") {
       await restoreAccount(
-        (saved[AUTH_RECOVERY_KEY] as AccountRecovery | undefined) ?? {
+        recovery ?? {
           session: null,
           owner: null,
           epoch: crypto.randomUUID(),
@@ -307,6 +319,7 @@ async function initializePortalView(): Promise<void> {
       );
     }
   });
+  await assertAccountReady();
   const data = await browser.storage.local.get(AUTH_OWNER_KEY);
   if (data[AUTH_OWNER_KEY] && !(await getPortalSession())) await changeOwner(null, true);
 }
@@ -323,9 +336,9 @@ export function preparePortalSelection(): Promise<string> {
   return withAccountTransition(async () => {
     if (revision !== liveAccountRevision || liveAccountPublications)
       throw new Error("Account changed");
-    // Recovery markers cannot establish the provenance of already captured text.
-    const status = await browser.storage.local.get(AUTH_TRANSITION_KEY);
-    if (status[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
+    // Neither a marker nor a pending private journal can establish provenance
+    // for text captured before recovery, even when the public marker is false.
+    await assertAccountReady();
     // A cold browser can still recover stale ownership to guest inside this queue.
     await initializePortalView();
     const data = await browser.storage.local.get(AUTH_EPOCH_KEY);

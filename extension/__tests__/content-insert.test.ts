@@ -10,6 +10,9 @@ let focusListener: EventListener;
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.mocked(browser.storage.local.get).mockResolvedValue({});
+  vi.mocked(browser.storage.session.get).mockResolvedValue({});
+  vi.mocked(browser.runtime.sendMessage).mockResolvedValue({ ok: true });
   vi.stubGlobal("defineContentScript", (script: unknown) => script);
   const listeners = vi.spyOn(document, "addEventListener");
   const { default: script } = await import("../entrypoints/content/index");
@@ -240,6 +243,7 @@ it.each([0, 1])(
     field.value = "Original";
     document.body.append(field);
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
       if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
       if ((message as { type?: string }).type === "IMPROVE_REQUEST")
         return {
@@ -273,6 +277,7 @@ it("routes an exhausted hotkey attempt to quota UI without changing the field", 
   field.value = "Existing result";
   document.body.append(field);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
     if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((message as { type?: string }).type === "IMPROVE_REQUEST")
       throw new Error("API 429: Monthly improvement quota exhausted");
@@ -296,6 +301,7 @@ it.each([
   field.value = "Existing prompt";
   document.body.append(field);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
     if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((message as Message).type === "IMPROVE_REQUEST")
       return {
@@ -334,6 +340,7 @@ it.each(["changed", "transitioning"])(
       portal_auth_transition: transitioning ? { pending: true } : undefined,
     }));
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
       if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: epoch };
       if ((message as Message).type === "IMPROVE_REQUEST") {
         if (state === "changed") epoch = "account-b";
@@ -386,4 +393,34 @@ it("accepts manual paste belonging to the current account", async () => {
     }),
   ).toEqual({ success: true });
   expect(field.value).toBe("current result");
+});
+
+it("validates paste in background without reading private session storage in content", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  document.body.append(field);
+  vi.mocked(browser.storage.session.get).mockRejectedValue(
+    new Error("Access denied for this context"),
+  );
+  vi.mocked(browser.runtime.sendMessage).mockResolvedValue({ ok: true });
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "guest result", account_epoch: "" } }),
+  ).toEqual({ success: true });
+  expect(browser.storage.session.get).not.toHaveBeenCalled();
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+    type: "ASSERT_ACCOUNT_EPOCH",
+    account_epoch: "",
+  });
+});
+
+it("rejects paste when background blocks recovery despite a matching local epoch", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "keep composer";
+  document.body.append(field);
+  vi.mocked(browser.runtime.sendMessage).mockResolvedValue({ ok: false });
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "unresolved result", account_epoch: "" } }),
+  ).toEqual({ success: false });
+  expect(field.value).toBe("keep composer");
 });

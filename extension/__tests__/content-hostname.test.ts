@@ -63,6 +63,7 @@ const hosts: [string, ImproveGoal][] = [
 it.each(hosts)("hotkey on %s sends goal %s and inserts the result", async (hostname, goal) => {
   const { field, handle } = await startContentScript(hostname);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
     if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     return { request_id: "hostname-test", improved_text: "Improved prompt" };
   });
@@ -77,6 +78,7 @@ it.each(hosts)("hotkey on %s sends goal %s and inserts the result", async (hostn
 it.each(hosts)("quota handoff on %s preserves goal %s", async (hostname, goal) => {
   const { field, handle } = await startContentScript(hostname);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
     if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((raw as Message).type === "IMPROVE_REQUEST") {
       throw new Error("API 429: Monthly improvement quota exhausted");
