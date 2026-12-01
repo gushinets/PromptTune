@@ -259,7 +259,9 @@ export async function portalStatus(): Promise<{
   return {
     enabled: config.enabled,
     signedIn,
-    pending: !!pending && Date.now() - pending.createdAt < ATTEMPT_TTL_MS,
+    // The native window can outlive PKCE validity. Keep retry disabled until
+    // its promise (including cleanup) settles; the next click starts a fresh flow.
+    pending: !!loginInFlight || (!!pending && Date.now() - pending.createdAt < ATTEMPT_TTL_MS),
     ...(session ? { userId: session.identity.user_id } : {}),
   };
 }

@@ -7,6 +7,7 @@ import {
   finishPortalLogin,
   loginToPortal,
   logoutFromPortal,
+  portalStatus,
   AUTH_SESSION_KEY,
   AUTH_ATTEMPT_KEY,
 } from "@shared/portal-auth";
@@ -562,3 +563,64 @@ describe("authentication request deadlines", () => {
     expect((await result).enabled).toBe(false);
   });
 });
+
+it.each(["cancel", "expired callback"])(
+  "keeps an expired native flow pending until %s, then creates a fresh attempt",
+  async (completion) => {
+    const clock = vi.spyOn(Date, "now");
+    const initialTime = Date.now();
+    clock.mockReturnValue(initialTime);
+    let close!: (callback: string) => void;
+    let cancel!: (error: Error) => void;
+    launch.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve, reject) => {
+          close = resolve;
+          cancel = reject;
+        }),
+    );
+    request.mockImplementation(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url.endsWith("/config")
+              ? { enabled: true }
+              : { authorization_url: "https://portal.test/authorize" },
+          ),
+          { status: 200 },
+        ),
+    );
+    const first = loginToPortal();
+    const firstResult = first.catch((error: Error) => error);
+    try {
+      await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
+      const old = stored[AUTH_ATTEMPT_KEY] as { state: string; verifier: string };
+      clock.mockReturnValue(initialTime + 16 * 60 * 1000);
+      expect(await portalStatus()).toMatchObject({ enabled: true, pending: true });
+      expect(loginToPortal()).toBe(first);
+      expect(launch).toHaveBeenCalledTimes(1);
+      if (completion === "cancel") cancel(new Error("User canceled"));
+      else
+        close(
+          `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${old.state}`,
+        );
+      expect(await firstResult).toBeInstanceOf(Error);
+      expect(stored[AUTH_ATTEMPT_KEY]).toBeUndefined();
+      expect(await portalStatus()).toMatchObject({ pending: false });
+      expect(request.mock.calls.some(([url]) => String(url).endsWith("/exchange"))).toBe(false);
+      launch.mockImplementationOnce(async () => {
+        const fresh = stored[AUTH_ATTEMPT_KEY] as { state: string; verifier: string };
+        expect(fresh.state).not.toBe(old.state);
+        expect(fresh.verifier).not.toBe(old.verifier);
+        throw new Error("Second window closed");
+      });
+      await expect(loginToPortal()).rejects.toThrow("Second window closed");
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(request.mock.calls.filter(([url]) => String(url).endsWith("/start"))).toHaveLength(2);
+    } finally {
+      cancel?.(new Error("Test cleanup"));
+      await firstResult;
+      clock.mockRestore();
+    }
+  },
+);
