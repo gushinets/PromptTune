@@ -390,7 +390,7 @@ it.each(
     await act(async () => insert.click());
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(target, {
       type: "PASTE_TEXT",
-      payload: { text: "Toolbar result" },
+      payload: { text: "Toolbar result", account_epoch: "" },
     });
   },
 );

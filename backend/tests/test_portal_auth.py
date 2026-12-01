@@ -610,3 +610,30 @@ async def test_cancel_after_redis_write_waits_for_cleanup(auth, mock_db):
         with pytest.raises(asyncio.CancelledError):
             await task
     assert not any(key.startswith("portal:session:") for key in values)
+
+
+async def test_exchange_deadline_is_shared_by_portal_calls_and_persistence(
+    auth, mock_db, monkeypatch
+):
+    import asyncio
+
+    from app.api.v1 import auth as auth_routes
+
+    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", 0.05)
+    client, portal, values = auth
+
+    async def delayed_portal(operation, payload):
+        await asyncio.sleep(0.02)
+        if operation == "exchange":
+            return {"access_token": "delegated", "expires_in": 3600}
+        return {"active": True, **IDENTITY}
+
+    async def delayed_commit():
+        await asyncio.sleep(0.02)
+
+    portal.side_effect = delayed_portal
+    mock_db.commit.side_effect = delayed_commit
+    await start(client)
+    response = await exchange(client)
+    assert response.status_code == 503
+    assert not any(key.startswith("portal:session:") for key in values)

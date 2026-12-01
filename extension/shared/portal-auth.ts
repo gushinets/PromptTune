@@ -22,7 +22,9 @@ export { AUTH_ATTEMPT_KEY, AUTH_SESSION_KEY } from "./portal-session";
 const ATTEMPT_TTL_MS = 15 * 60 * 1000;
 const AUTH_REQUEST_TIMEOUT_MS = 15_000;
 // Exchange waits for two 10-second Portal calls and local Redis/DB persistence.
-const AUTH_EXCHANGE_TIMEOUT_MS = 45_000;
+// Backend: 24 seconds of work plus at most 2 seconds of cleanup.
+// Finish client cleanup before Chrome MV3’s 30-second fetch lifetime.
+const AUTH_EXCHANGE_TIMEOUT_MS = 28_000;
 interface PkceAttempt {
   state: string;
   verifier: string;

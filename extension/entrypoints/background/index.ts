@@ -764,13 +764,14 @@ export default defineBackground(() => {
       }
 
       case "OPEN_AND_PASTE": {
+        await assertAccountEpoch(msg.payload.account_epoch ?? "");
         const tab = await browser.tabs.create({ url: msg.payload.url });
         browser.tabs.onUpdated.addListener(function listener(tabId, info) {
           if (tabId === tab.id && info.status === "complete") {
             browser.tabs.onUpdated.removeListener(listener);
             browser.tabs.sendMessage(tabId, {
               type: "PASTE_TEXT",
-              payload: { text: msg.payload.text },
+              payload: { text: msg.payload.text, account_epoch: msg.payload.account_epoch ?? "" },
             });
           }
         });

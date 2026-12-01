@@ -30,7 +30,8 @@ from app.services.portal_auth import (
 )
 
 router = APIRouter(prefix="/auth")
-EXCHANGE_TIMEOUT_SECONDS = 35
+# Leave room for cleanup and transport within Chrome MV3’s 30-second fetch window.
+EXCHANGE_TIMEOUT_SECONDS = 24
 SESSION_CLEANUP_TIMEOUT_SECONDS = 2
 OPAQUE_PATTERN = r"^[A-Za-z0-9_-]{43,128}$"
 

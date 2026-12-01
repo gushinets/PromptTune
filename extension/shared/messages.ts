@@ -53,8 +53,8 @@ export type Message =
         rate_limit?: RateLimitInfo;
       };
     }
-  | { type: "PASTE_TEXT"; payload: { text: string } }
-  | { type: "OPEN_AND_PASTE"; payload: { url: string; text: string } }
+  | { type: "PASTE_TEXT"; payload: { text: string; account_epoch: string } }
+  | { type: "OPEN_AND_PASTE"; payload: { url: string; text: string; account_epoch: string } }
   | { type: "IMPROVE_ACTIVE_FIELD" }
   | { type: "TRACK_EVENT"; payload: AnalyticsTrackPayload }
   | { type: "TRACK_EVENTS"; payload: { events: AnalyticsTrackPayload[] } }

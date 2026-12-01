@@ -1417,6 +1417,7 @@ function OptimizerApp({
                     actions={
                       <>
                         <ActionBar
+                          accountEpoch={accountEpoch}
                           improved={improved}
                           targetTabId={targetTabId}
                           targetSessionId={targetSessionId}
@@ -1429,7 +1430,11 @@ function OptimizerApp({
                           latencyMs={lastLatencyMs}
                         />
                         {FEATURES.OPEN_AND_PASTE && (
-                          <SiteIcons improved={improved} disabled={!improved || layoutTransition} />
+                          <SiteIcons
+                            accountEpoch={accountEpoch}
+                            improved={improved}
+                            disabled={!improved || layoutTransition}
+                          />
                         )}
                       </>
                     }

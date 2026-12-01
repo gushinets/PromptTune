@@ -65,6 +65,8 @@ export default defineContentScript({
           const field = adapter.findEditableField() ?? lastFocusedField;
           if (!canInsertIntoField(field)) return { success: false };
           try {
+            await assertAccountEpoch(msg.payload.account_epoch ?? "");
+            if (!canInsertIntoField(field)) return { success: false };
             adapter.setText(field, msg.payload.text);
             // Allow controlled editors to reconcile before acknowledging the visible value.
             await new Promise((resolve) => setTimeout(resolve, 0));

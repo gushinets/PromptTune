@@ -309,3 +309,21 @@ it("rejects a completed result while account publication is in progress", async 
     }),
   ).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
 });
+
+it("retains source custody across the new-tab load before paste delivery", async () => {
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ portal_auth_epoch: "account-a" });
+  vi.mocked(browser.tabs.create).mockResolvedValue({ id: 77 } as never);
+  expect(
+    await handle({
+      type: "OPEN_AND_PASTE",
+      payload: { url: "https://chatgpt.com", text: "private-a", account_epoch: "account-a" },
+    }),
+  ).toEqual({ success: true });
+  const listener = vi.mocked(browser.tabs.onUpdated.addListener).mock.calls.at(-1)![0];
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ portal_auth_epoch: "account-b" });
+  listener(77, { status: "complete" }, {} as never);
+  expect(browser.tabs.sendMessage).toHaveBeenCalledWith(77, {
+    type: "PASTE_TEXT",
+    payload: { text: "private-a", account_epoch: "account-a" },
+  });
+});

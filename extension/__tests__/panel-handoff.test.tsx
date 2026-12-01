@@ -93,7 +93,7 @@ it("loads a handoff when a new panel starts and retains the source for Insert", 
   });
   expect(browser.tabs.sendMessage).toHaveBeenCalledWith(42, {
     type: "PASTE_TEXT",
-    payload: { text: "Improved selection" },
+    payload: { text: "Improved selection", account_epoch: "" },
   });
 });
 

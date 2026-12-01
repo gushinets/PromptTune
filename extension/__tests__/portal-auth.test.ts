@@ -520,7 +520,7 @@ describe("authentication request deadlines", () => {
     );
   }
 
-  it.each([16_000, 25_000])(
+  it.each([16_000, 24_000])(
     "completes login when exchange and persistence take %s ms",
     async (delay) => {
       const result = startDelayedLogin(delay);
@@ -542,9 +542,9 @@ describe("authentication request deadlines", () => {
     await vi.waitFor(() =>
       expect(request.mock.calls.some(([url]) => String(url).endsWith("/exchange"))).toBe(true),
     );
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(27_000);
     expect(stored[AUTH_ATTEMPT_KEY]).toBeDefined();
-    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(await result).toEqual({ ok: false, name: "TimeoutError" });
     expect(stored[AUTH_ATTEMPT_KEY]).toBeUndefined();
     expect(stored[AUTH_SESSION_KEY]).toBeUndefined();

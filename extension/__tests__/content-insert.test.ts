@@ -53,7 +53,9 @@ it.each(["textarea", "div"])("rejects a detached previously focused %s", async (
   document.body.append(field);
   field.focus();
   field.remove();
-  expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+  ).toEqual({
     success: false,
   });
   expect(field instanceof HTMLTextAreaElement ? field.value : field.innerText).not.toBe(
@@ -68,7 +70,9 @@ it.each(["readOnly", "disabled"] as const)(
     document.body.append(field);
     field.focus();
     field[property] = true;
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: false,
     });
     expect(field.value).toBe("");
@@ -83,7 +87,9 @@ it.each(["checkbox", "radio", "range", "number", "date", "file", "button"])(
     document.body.append(field);
     field.focus();
     const original = field.value;
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: false,
     });
     expect(field.value).toBe(original);
@@ -97,7 +103,9 @@ it.each(["text", "search"])(
     field.type = type;
     document.body.append(field);
     field.focus();
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: true,
     });
     expect(field.value).toBe("New prompt");
@@ -108,7 +116,9 @@ it("acknowledges insertion into a live editable composer", async () => {
   const field = document.createElement("textarea");
   document.body.append(field);
   field.focus();
-  expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+  ).toEqual({
     success: true,
   });
   expect(field.value).toBe("New prompt");
@@ -140,7 +150,10 @@ it.each(["textarea", "input"])(
       field.focus();
       let response;
       await act(async () => {
-        response = await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } });
+        response = await handle({
+          type: "PASTE_TEXT",
+          payload: { text: "New prompt", account_epoch: "" },
+        });
       });
       expect(response).toEqual({ success: true });
       expect(changed).toHaveBeenCalledWith("New prompt");
@@ -164,7 +177,9 @@ it("rejects insertion when the editor restores its previous text", async () => {
   });
   document.body.append(field);
   field.focus();
-  expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+  ).toEqual({
     success: false,
   });
 });
@@ -184,7 +199,10 @@ it("does not acknowledge a React-controlled composer that rejects the change", a
     field.focus();
     let response;
     await act(async () => {
-      response = await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } });
+      response = await handle({
+        type: "PASTE_TEXT",
+        payload: { text: "New prompt", account_epoch: "" },
+      });
     });
     expect(response).toEqual({ success: false });
     expect(field.value).toBe("Previous");
@@ -205,7 +223,9 @@ it.each(["password", "email", "tel", "url"])(
     field.value = "existing-value";
     document.body.append(field);
     field.focus();
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: false,
     });
     expect(field.value).toBe("existing-value");
@@ -333,3 +353,37 @@ it.each(["changed", "transitioning"])(
     expect(field.value).toBe("original");
   },
 );
+
+it.each(["changed", "transitioning"])(
+  "rejects manual paste delivered while account is %s",
+  async (state) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "next user's composer";
+    document.body.append(field);
+    vi.mocked(browser.storage.local.get).mockResolvedValue({
+      portal_auth_epoch: state === "changed" ? "account-b" : "account-a",
+      portal_auth_transition: state === "transitioning" ? { pending: true } : undefined,
+    });
+    const response = await handle({
+      type: "PASTE_TEXT",
+      payload: { text: "account-a private result", account_epoch: "account-a" },
+    } as Message);
+    expect(response).toEqual({ success: false });
+    expect(field.value).toBe("next user's composer");
+  },
+);
+
+it("accepts manual paste belonging to the current account", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  document.body.append(field);
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ portal_auth_epoch: "account-a" });
+  expect(
+    await handle({
+      type: "PASTE_TEXT",
+      payload: { text: "current result", account_epoch: "account-a" },
+    }),
+  ).toEqual({ success: true });
+  expect(field.value).toBe("current result");
+});
