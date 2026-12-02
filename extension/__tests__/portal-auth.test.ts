@@ -1133,3 +1133,82 @@ it("does not replay a committed durable guest backup after cleanup failure and b
   expect(local.optimizer_draft_kept).toBeUndefined();
   expect(local.portal_auth_owner).toBeNull();
 });
+
+it.each(["PKCE", "attempt persistence", "authorization request", "native callback"])(
+  "cancels a login started before logout during %s",
+  async (stage) => {
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const digest = webcrypto.subtle.digest.bind(webcrypto.subtle);
+    const spy = vi.spyOn(webcrypto.subtle, "digest").mockImplementation(async (...args) => {
+      if (stage === "PKCE") {
+        entered();
+        await paused;
+      }
+      return digest(...args);
+    });
+    const write = vi.mocked(browser.storage.session.set).getMockImplementation()!;
+    vi.mocked(browser.storage.session.set).mockImplementation(async (values) => {
+      if (stage === "attempt persistence" && AUTH_ATTEMPT_KEY in values) {
+        entered();
+        await paused;
+      }
+      await write(values);
+    });
+    request.mockImplementation(async (url: string) => {
+      if (url.endsWith("/start")) {
+        if (stage === "authorization request") {
+          entered();
+          await paused;
+        }
+        return new Response(
+          JSON.stringify({ authorization_url: "https://portal.test/authorize" }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          session_token: "late-login",
+          identity,
+          expires_at: Date.now() / 1000 + 3600,
+        }),
+        { status: 200 },
+      );
+    });
+    launch.mockImplementation(async () => {
+      const attempt = stored[AUTH_ATTEMPT_KEY] as { state: string };
+      if (stage === "native callback") {
+        entered();
+        await paused;
+      }
+      return `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`;
+    });
+    const login = loginToPortal().then(
+      () => null,
+      (error: Error) => error,
+    );
+    try {
+      await reached;
+      await logoutFromPortal();
+      release();
+      expect(await login).toMatchObject({ message: "Login canceled" });
+      expect(launch).toHaveBeenCalledTimes(stage === "native callback" ? 1 : 0);
+      expect(stored[AUTH_ATTEMPT_KEY]).toBeUndefined();
+      expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+      expect(local.portal_auth_owner).toBeNull();
+      expect(request.mock.calls.some(([url]) => (url as string).endsWith("/exchange"))).toBe(false);
+      await loginToPortal();
+      expect(stored[AUTH_SESSION_KEY]).toMatchObject({ session_token: "late-login" });
+    } finally {
+      release();
+      await login;
+      spy.mockRestore();
+    }
+  },
+);

@@ -263,18 +263,26 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
 }
 
 let loginInFlight: Promise<void> | null = null;
+let loginGeneration = 0;
 
 export function loginToPortal(): Promise<void> {
   if (loginInFlight) return loginInFlight;
+  const generation = loginGeneration;
+  const assertCurrent = () => {
+    if (generation !== loginGeneration) throw new Error("Login canceled");
+  };
   const operation = async () => {
     const attempt = await createPkceAttempt();
-    await browser.storage.session.set({ [AUTH_ATTEMPT_KEY]: attempt });
+    assertCurrent();
     try {
+      await browser.storage.session.set({ [AUTH_ATTEMPT_KEY]: attempt });
+      assertCurrent();
       const { authorization_url } = await authRequest<{ authorization_url: string }>("start", {
         state: attempt.state,
         code_challenge: attempt.challenge,
         extension_id: browser.runtime.id,
       });
+      assertCurrent();
       if (
         !isPortalAuthorizeUrlAllowed(
           authorization_url,
@@ -287,6 +295,7 @@ export function loginToPortal(): Promise<void> {
         url: authorization_url,
         interactive: true,
       });
+      assertCurrent();
       if (!callback) throw new Error("Login canceled");
       await finishPortalLogin(callback);
     } finally {
@@ -339,6 +348,9 @@ export async function finishPortalLogin(callback: string): Promise<void> {
 }
 
 export async function logoutFromPortal(): Promise<void> {
+  // Invalidate login starts synchronously, including PKCE/storage awaits before
+  // an attempt exists for the serialized logout to remove.
+  loginGeneration++;
   const session = await withAccountTransition(async () => {
     const current = await getPortalSession();
     await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
