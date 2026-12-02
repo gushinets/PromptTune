@@ -72,7 +72,8 @@ describe("portal authentication", () => {
       expect(stored[AUTH_ATTEMPT_KEY]).toBeDefined();
       throw new Error("User canceled");
     });
-    await expect(loginToPortal()).rejects.toThrow();
+    await expect(loginToPortal()).rejects.toThrow("User canceled");
+    expect(launch).toHaveBeenCalledTimes(1);
     expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
     expect(stored[AUTH_ATTEMPT_KEY]).toBeUndefined();
     expect(local.installation_id).toBe("installation");
@@ -560,7 +561,7 @@ describe("authentication request deadlines", () => {
     const result = portalStatus();
     await vi.waitFor(() => expect(request).toHaveBeenCalled());
     await vi.advanceTimersByTimeAsync(15_000);
-    expect((await result).enabled).toBe(false);
+    expect((await result).enabled).toBeNull();
   });
 });
 
@@ -1212,3 +1213,174 @@ it.each(["PKCE", "attempt persistence", "authorization request", "native callbac
     }
   },
 );
+
+it.each(["unpublished", "uncertain", "read failure"])(
+  "handles rejected transition marker writes: %s",
+  async (mode) => {
+    const { AUTH_RECOVERY_KEY, assertAccountReady } = await import("@shared/portal-session");
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    request.mockResolvedValue(
+      new Response(
+        JSON.stringify({ session_token: "live", identity, expires_at: Date.now() / 1000 + 3600 }),
+      ),
+    );
+    vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+      if (data.portal_auth_transition === true) {
+        if (mode === "uncertain") Object.assign(local, data);
+        if (mode === "read failure")
+          vi.mocked(browser.storage.local.get).mockRejectedValue(new Error("Read unavailable"));
+        throw new Error("Marker write rejected");
+      }
+      Object.assign(local, data);
+    });
+    await expect(
+      finishPortalLogin(
+        `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+      ),
+    ).rejects.toThrow("Marker write rejected");
+    if (mode === "unpublished") {
+      expect(stored[AUTH_RECOVERY_KEY]).toBeUndefined();
+      await expect(assertAccountReady()).resolves.toBeUndefined();
+    } else {
+      expect(stored[AUTH_RECOVERY_KEY]).toMatchObject({ phase: "pending" });
+      await expect(assertAccountReady()).rejects.toThrow("recovery required");
+    }
+  },
+);
+
+it.each(["callback", "native flow"])(
+  "keeps successful login terminal when attempt deletion fails: %s",
+  async (flow) => {
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    request.mockImplementation(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url.endsWith("/config")
+              ? { enabled: true }
+              : { session_token: "live", identity, expires_at: Date.now() / 1000 + 3600 },
+          ),
+        ),
+    );
+    vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+      for (const key of [keys].flat()) {
+        if (key === AUTH_ATTEMPT_KEY) throw new Error("Deletion unavailable");
+        delete stored[key];
+      }
+    });
+    const callback = `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`;
+    if (flow === "native flow") {
+      launch.mockImplementationOnce(async () => {
+        const current = stored[AUTH_ATTEMPT_KEY] as { state: string };
+        return `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${current.state}`;
+      });
+      const response = request.getMockImplementation()!;
+      request.mockImplementation(async (url: string, init?: RequestInit) =>
+        url.endsWith("/start")
+          ? new Response(JSON.stringify({ authorization_url: "https://portal.test/authorize" }))
+          : response(url, init),
+      );
+      await expect(loginToPortal()).resolves.toBeUndefined();
+    } else {
+      await expect(finishPortalLogin(callback)).resolves.toBeUndefined();
+    }
+    expect(await portalStatus()).toMatchObject({ signedIn: true, pending: false });
+    await expect(finishPortalLogin(callback)).rejects.toThrow("Invalid or canceled");
+  },
+);
+
+it("samples the refreshed same-owner credential after delayed config", async () => {
+  stored[AUTH_SESSION_KEY] = { session_token: "expired", identity, expires_at: 1 };
+  let release!: () => void;
+  let started!: () => void;
+  const configStarted = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  request.mockImplementation(async (url: string) => {
+    if (url.endsWith("/config")) {
+      started();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return new Response(JSON.stringify({ enabled: true }));
+    }
+    return new Response("{}");
+  });
+  const status = portalStatus();
+  await configStarted;
+  stored[AUTH_SESSION_KEY] = {
+    session_token: "refreshed",
+    identity,
+    expires_at: Date.now() / 1000 + 3600,
+  };
+  release();
+  expect(await status).toMatchObject({ signedIn: true, pending: false, userId: "user" });
+});
+
+it("distinguishes unavailable config from disabled authentication", async () => {
+  request.mockRejectedValue(new Error("Offline"));
+  expect(await portalStatus()).toMatchObject({ enabled: null, signedIn: false });
+});
+
+it("revokes the exchanged credential when consuming its attempt fails", async () => {
+  const attempt = await createPkceAttempt();
+  stored[AUTH_ATTEMPT_KEY] = attempt;
+  const set = vi.mocked(browser.storage.session.set).getMockImplementation()!;
+  vi.mocked(browser.storage.session.set).mockImplementation(async (data) => {
+    if ((data[AUTH_ATTEMPT_KEY] as { phase?: string } | undefined)?.phase === "completed")
+      throw new Error("Attempt consumption failed");
+    await set(data);
+  });
+  const revoked: string[] = [];
+  request.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/logout")) {
+      revoked.push((init?.headers as Record<string, string>).Authorization!);
+      return new Response("{}");
+    }
+    return new Response(
+      JSON.stringify({ session_token: "unused", identity, expires_at: Date.now() / 1000 + 3600 }),
+    );
+  });
+  await expect(
+    finishPortalLogin(
+      `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+    ),
+  ).rejects.toThrow("Attempt consumption failed");
+  expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+  expect(revoked).toEqual(["Bearer unused"]);
+});
+
+it("does not publish two queued callbacks when terminal attempt cleanup fails", async () => {
+  const attempt = await createPkceAttempt();
+  stored[AUTH_ATTEMPT_KEY] = attempt;
+  const remove = vi.mocked(browser.storage.session.remove).getMockImplementation()!;
+  vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+    if ([keys].flat().includes(AUTH_ATTEMPT_KEY)) throw new Error("Cleanup unavailable");
+    await remove(keys);
+  });
+  let handles = 0;
+  const revoked: string[] = [];
+  request.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/logout")) {
+      revoked.push((init?.headers as Record<string, string>).Authorization!);
+      return new Response("{}");
+    }
+    return new Response(
+      JSON.stringify({
+        session_token: `handle-${++handles}`,
+        identity,
+        expires_at: Date.now() / 1000 + 3600,
+      }),
+    );
+  });
+  const callback = `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`;
+  const results = await Promise.allSettled([
+    finishPortalLogin(callback),
+    finishPortalLogin(callback),
+  ]);
+  expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
+  expect(stored[AUTH_SESSION_KEY]).toMatchObject({ session_token: "handle-1" });
+  expect(revoked).toEqual(["Bearer handle-2"]);
+});

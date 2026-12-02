@@ -61,11 +61,12 @@ vi.mock("webextension-polyfill", async () => {
       runtime: {
         onStartup: { addListener: vi.fn() },
         onConnect: { addListener: vi.fn() },
-        connect: vi.fn(() => {
-          const { client, server } = createPortPair();
+        connect: vi.fn((options?: { name?: string }) => {
+          const { client, server } = createPortPair(options?.name);
           server.onMessage.addListener((message: unknown) => {
             server.postMessage({
               ready: true,
+              account_epoch: (message as { account_epoch?: string }).account_epoch,
               client_request_id: (message as { client_request_id: string }).client_request_id,
             });
           });

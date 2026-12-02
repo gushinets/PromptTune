@@ -200,7 +200,7 @@ class BotConfig:
             self.portal_callback_url,
         )
         if any(portal_values):
-            from urllib.parse import urlparse
+            from urllib.parse import urlsplit
 
             if not all(portal_values):
                 raise ValueError("All PORTAL_* authentication settings must be configured together")
@@ -209,7 +209,7 @@ class BotConfig:
             if self.portal_allow_loopback_http and self.app_env not in {"development", "test"}:
                 raise ValueError("Loopback Portal HTTP is restricted to development/test")
             for value in (self.portal_api_url, self.portal_authorize_url, self.portal_callback_url):
-                parsed = urlparse(value)
+                parsed = urlsplit(value)
                 try:
                     loopback = (
                         parsed.hostname == "localhost"
@@ -229,13 +229,15 @@ class BotConfig:
                     or not parsed.hostname
                     or parsed.username
                     or parsed.password
-                    or parsed.query
-                    or parsed.fragment
+                    or "?" in value
+                    or "#" in value
                 ):
                     raise ValueError(
                         "Portal URLs must be fixed HTTPS URLs without credentials or query"
                     )
-            if urlparse(self.portal_callback_url).path != "/v1/auth/callback":
+            if len(self.portal_region) > 64:
+                raise ValueError("PORTAL_REGION must not exceed 64 characters")
+            if urlsplit(self.portal_callback_url).path != "/v1/auth/callback":
                 raise ValueError("PORTAL_CALLBACK_URL must point to /v1/auth/callback")
         if self.llm_backend not in ("OPENAI", "OPENROUTER"):
             raise ValueError(

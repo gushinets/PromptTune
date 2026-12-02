@@ -13,12 +13,17 @@ vi.mock("@shared/i18n", () => ({
     accountSignInAgain: "Sign in again",
     accountSignIn: "Sign in",
     accountSignOut: "Sign out",
-    accountError: "Account error",
+    accountError: "Login failed",
+    accountLogoutError: "Sign out failed",
+    accountGuestContinue: "You can continue as a guest",
+    accountReauthRequired: "Sign in required",
+    accountUnavailable: "Account unavailable",
+    accountRetry: "Retry",
   }),
 }));
 
 interface Status {
-  enabled: boolean;
+  enabled: boolean | null;
   signedIn: boolean;
   pending: boolean;
   userId?: string;
@@ -27,10 +32,12 @@ const signedIn: Status = { enabled: true, signedIn: true, pending: false, userId
 const guest: Status = { enabled: true, signedIn: false, pending: false };
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 let host: HTMLDivElement;
 let root: Root;
@@ -128,4 +135,80 @@ it("accepts a slow pending poll without spawning requests that supersede it", as
   await act(async () => requests[1]!.resolve(guest));
   expect(host.textContent).toContain("Guest");
   expect(host.textContent).not.toContain("Pending");
+});
+
+it("shows reauthentication instead of guest for retained expired credentials", async () => {
+  await act(async () => root.render(<AccountControl />));
+  await act(async () => requests[0]!.resolve({ ...signedIn, signedIn: false }));
+  expect(host.textContent).toContain("Sign in required");
+  expect(host.textContent).not.toContain("Guest");
+});
+
+it("reports failed logout without promising guest access", async () => {
+  await mount();
+  await act(async () => signOut());
+  await act(async () => logout.resolve({ ok: false }));
+  await act(async () => requests[1]!.resolve(signedIn));
+  expect(host.textContent).toContain("Sign out failed");
+  expect(host.textContent).not.toContain("Login failed");
+  expect(host.textContent).not.toContain("continue as a guest");
+});
+
+it("recovers unavailable config with bounded retries and a manual Retry", async () => {
+  await act(async () => root.render(<AccountControl />));
+  await act(async () => requests[0]!.resolve({ ...guest, enabled: null }));
+  expect(host.textContent).toContain("Retry");
+  for (let retry = 1; retry <= 3; retry++) {
+    await act(async () => vi.advanceTimersByTime(1500));
+    await act(async () => requests[retry]!.resolve({ ...guest, enabled: null }));
+  }
+  await act(async () => vi.advanceTimersByTime(15000));
+  expect(requests).toHaveLength(4);
+  await act(async () =>
+    [...host.querySelectorAll("button")].find((button) => button.textContent === "Retry")!.click(),
+  );
+  await act(async () => requests[4]!.resolve(guest));
+  expect(host.textContent).toContain("Guest");
+  expect(host.textContent).not.toContain("Retry");
+});
+
+it("offers Retry after the initial status transport fails", async () => {
+  vi.mocked(browser.runtime.sendMessage).mockRejectedValueOnce(new Error("Disconnected"));
+  await act(async () => root.render(<AccountControl />));
+  expect(host.textContent).toContain("Account unavailable");
+  expect(host.textContent).toContain("Retry");
+  await act(async () => vi.advanceTimersByTime(1500));
+  await act(async () => requests[0]!.resolve(guest));
+  expect(host.textContent).toContain("Guest");
+});
+
+it.each([true, false])(
+  "limits guest continuation after login failure to actual guests: retained=%s",
+  async (retained) => {
+    await act(async () => root.render(<AccountControl />));
+    await act(async () =>
+      requests[0]!.resolve(retained ? { ...signedIn, signedIn: false } : guest),
+    );
+    vi.mocked(browser.runtime.sendMessage).mockResolvedValueOnce({ ok: false });
+    await act(async () =>
+      [...host.querySelectorAll("button")]
+        .find((button) => button.textContent === (retained ? "Sign in again" : "Sign in"))!
+        .click(),
+    );
+    await act(async () =>
+      requests[1]!.resolve(retained ? { ...signedIn, signedIn: false } : guest),
+    );
+    expect(host.textContent).toContain("Login failed");
+    expect(host.textContent?.includes("continue as a guest")).toBe(!retained);
+  },
+);
+
+it("ignores a stale failed status request after a newer success", async () => {
+  await act(async () => root.render(<AccountControl />));
+  await focus();
+  await act(async () => requests[1]!.resolve(signedIn));
+  await act(async () => requests[0]!.reject(new Error("Old request disconnected")));
+  expect(host.textContent).toContain("Signed in");
+  expect(host.textContent).not.toContain("Retry");
+  expect(host.querySelector("button")?.disabled).toBe(false);
 });

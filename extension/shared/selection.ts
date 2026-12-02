@@ -125,6 +125,7 @@ export async function loadSelectionSession(search: string): Promise<{
   initialSelection?: PromptSelection;
   initialDraft?: PopupSessionDraft;
   initialQuota?: RateLimitInfo;
+  initialQuotaAccountEpoch?: string;
   quotaOnly?: boolean;
   quotaReturnTarget?: { tabId: number; sessionId: string };
 }> {
@@ -161,18 +162,29 @@ export async function loadSelectionSession(search: string): Promise<{
           .get(key)
           .then(async (data) => {
             const payload = data[key] as
-              | { quota?: unknown; sourceSessionId?: string; quotaOnly?: boolean }
+              | {
+                  quota?: unknown;
+                  sourceSessionId?: string;
+                  quotaOnly?: boolean;
+                  accountEpoch?: string;
+                }
               | undefined;
             if (!isLiveHandoff(payload, Date.now())) return null;
             const info = extractRateLimitResponse(payload?.quota);
             return info && payload?.sourceSessionId === (await getBrowserSessionId())
-              ? { info, quotaOnly: payload?.quotaOnly === true }
+              ? {
+                  info,
+                  quotaOnly: payload?.quotaOnly === true,
+                  accountEpoch: payload?.accountEpoch ?? "",
+                }
               : null;
           })
           .catch(() => null)
       : null;
   const initialQuota = {
-    ...(quotaHandoff ? { initialQuota: quotaHandoff.info } : {}),
+    ...(quotaHandoff
+      ? { initialQuota: quotaHandoff.info, initialQuotaAccountEpoch: quotaHandoff.accountEpoch }
+      : {}),
     ...returnTargetProps,
   };
   if (quotaOnlyLaunch || quotaHandoff?.quotaOnly) {

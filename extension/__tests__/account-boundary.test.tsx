@@ -92,9 +92,9 @@ it("never restores or republishes an initial draft belonging to another account"
     ),
   );
   expect(host.textContent).not.toContain("private result");
-  expect(host.querySelector<HTMLTextAreaElement>(".original-textarea")?.value).not.toBe(
-    "private original",
-  );
+  const editor = host.querySelector<HTMLTextAreaElement>(".original-textarea");
+  expect(editor).not.toBeNull();
+  expect(editor!.value).toBe("");
   const writes = JSON.stringify(vi.mocked(browser.storage.local.set).mock.calls);
   expect(writes).not.toContain("private original");
   expect(writes).not.toContain("private result");

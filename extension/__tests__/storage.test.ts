@@ -11,6 +11,7 @@ import {
   getPopupSessionDraft,
   setPopupSessionDraft,
 } from "@shared/storage";
+import { withPortalAccountLock } from "@shared/portal-session";
 import { LIMITS, STORAGE_KEYS } from "@shared/constants";
 
 describe("storage", () => {
@@ -94,6 +95,39 @@ describe("storage", () => {
       vi.mocked(browser.storage.local.get).mockResolvedValue({});
       const entries = await getAll();
       expect(entries).toEqual([]);
+    });
+
+    it("finishes reading the current library before an account transition can start", async () => {
+      let releaseRead!: () => void;
+      let startedRead!: () => void;
+      const reading = new Promise<void>((resolve) => {
+        startedRead = resolve;
+      });
+      const heldRead = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+        if (key === "portal_auth_owner") return { portal_auth_owner: "account-a" };
+        if (key === "portal_library_account-a") {
+          startedRead();
+          await heldRead;
+          return { "portal_library_account-a": [{ id: "private-a" }] };
+        }
+        return {};
+      });
+      const entries = getAll();
+      await reading;
+      let transitioned = false;
+      const transition = withPortalAccountLock(async () => {
+        transitioned = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(transitioned).toBe(false);
+      releaseRead();
+      expect(await entries).toEqual([{ id: "private-a" }]);
+      await transition;
+      expect(transitioned).toBe(true);
     });
 
     it("saves an entry", async () => {

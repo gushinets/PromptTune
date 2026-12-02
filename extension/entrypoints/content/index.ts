@@ -1,3 +1,4 @@
+import { withContentAccountInsertion } from "@shared/account-insertion";
 import { AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { getAdapter } from "@adapters/registry";
@@ -79,8 +80,15 @@ export default defineContentScript({
           if (!canInsertIntoField(field)) return { success: false };
           try {
             await assertContentAccountEpoch(msg.payload.account_epoch ?? "");
-            if (!canInsertIntoField(field)) return { success: false };
-            adapter.setText(field, msg.payload.text);
+            const inserted = await withContentAccountInsertion(
+              msg.payload.account_epoch ?? "",
+              () => {
+                if (!canInsertIntoField(field)) return false;
+                adapter.setText(field, msg.payload.text);
+                return true;
+              },
+            );
+            if (!inserted) return { success: false };
             // Allow controlled editors to reconcile before acknowledging the visible value.
             await new Promise((resolve) => setTimeout(resolve, 0));
             return {
@@ -161,8 +169,15 @@ export default defineContentScript({
             } catch {
               return;
             }
-            if (!canInsertIntoField(field) || adapter.getText(field) !== text) return;
-            adapter.setText(field, result.improved_text);
+            const inserted = await withContentAccountInsertion(
+              result.account_epoch ?? submittedEpoch,
+              () => {
+                if (!canInsertIntoField(field) || adapter.getText(field) !== text) return false;
+                adapter.setText(field, result.improved_text);
+                return true;
+              },
+            ).catch(() => false);
+            if (!inserted) return;
             void trackEvent(
               "result_displayed",
               {

@@ -8,7 +8,12 @@ export const en = {
   accountSignedIn: "Portal account",
   accountPending: "Signing in…",
   accountSignInAgain: "Sign in again",
-  accountError: "Login was canceled or is unavailable. You can continue as a guest.",
+  accountError: "Login was canceled or is unavailable.",
+  accountLogoutError: "Could not sign out. Please try again.",
+  accountGuestContinue: "You can continue as a guest.",
+  accountReauthRequired: "Sign in required",
+  accountUnavailable: "Account temporarily unavailable",
+  accountRetry: "Retry",
 
   returnToResult: "Return to result",
   quotaPending: "Improvements are still processing. Your balance will refresh when they finish.",

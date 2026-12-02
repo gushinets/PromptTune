@@ -30,6 +30,7 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
 // Finish client cleanup before Chrome MV3’s 30-second fetch lifetime.
 const AUTH_EXCHANGE_TIMEOUT_MS = 28_000;
 interface PkceAttempt {
+  phase?: "completed";
   state: string;
   verifier: string;
   challenge: string;
@@ -184,19 +185,35 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
         });
         // Persist guest work before its first destructive write. The public marker
         // and backup are written together, so a browser restart can recover safely.
-        await browser.storage.local.set({
-          [AUTH_TRANSITION_KEY]: true,
-          ...(previous.guestRecoveryId
-            ? {
-                [AUTH_GUEST_RECOVERY_KEY]: {
-                  id: previous.guestRecoveryId,
-                  phase: "pending",
-                  epoch: previous.epoch,
-                  transient: previous.transient,
-                },
-              }
-            : {}),
-        });
+        try {
+          await browser.storage.local.set({
+            [AUTH_TRANSITION_KEY]: true,
+            ...(previous.guestRecoveryId
+              ? {
+                  [AUTH_GUEST_RECOVERY_KEY]: {
+                    id: previous.guestRecoveryId,
+                    phase: "pending",
+                    epoch: previous.epoch,
+                    transient: previous.transient,
+                  },
+                }
+              : {}),
+          });
+        } catch (error) {
+          // Rejected writes can publish. Discard recovery only when a read proves
+          // that neither the marker nor the durable backup was published.
+          try {
+            const published = await browser.storage.local.get([
+              AUTH_TRANSITION_KEY,
+              AUTH_GUEST_RECOVERY_KEY,
+            ]);
+            if (!published[AUTH_TRANSITION_KEY] && !published[AUTH_GUEST_RECOVERY_KEY])
+              await browser.storage.session.remove(AUTH_RECOVERY_KEY);
+          } catch {
+            // Preserve the journal when publication is uncertain.
+          }
+          throw error;
+        }
         try {
           if (!sameOwner && sensitive.length) await browser.storage.local.remove(sensitive);
           if (session) {
@@ -299,7 +316,7 @@ export function loginToPortal(): Promise<void> {
       if (!callback) throw new Error("Login canceled");
       await finishPortalLogin(callback);
     } finally {
-      await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
+      await browser.storage.session.remove(AUTH_ATTEMPT_KEY).catch(() => undefined);
     }
   };
   loginInFlight = operation().finally(() => {
@@ -316,6 +333,7 @@ export async function finishPortalLogin(callback: string): Promise<void> {
   const params = new URLSearchParams(url.hash.slice(1));
   if (
     !attempt ||
+    attempt.phase === "completed" ||
     Date.now() - attempt.createdAt > ATTEMPT_TTL_MS ||
     url.origin !== redirect.origin ||
     url.pathname !== redirect.pathname ||
@@ -333,17 +351,23 @@ export async function finishPortalLogin(callback: string): Promise<void> {
   });
   await withAccountTransition(async () => {
     const latest = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
-    if ((latest[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined)?.state !== attempt.state) {
+    const currentAttempt = latest[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
+    if (currentAttempt?.state !== attempt.state || currentAttempt.phase === "completed") {
       await authRequest("logout", {}, session.session_token).catch(() => undefined);
       throw new Error("Login canceled");
     }
+    // Consume the callback before publication so cleanup failure cannot replay
+    // a committed login or leave its attempt looking pending.
     try {
+      await browser.storage.session.set({
+        [AUTH_ATTEMPT_KEY]: { ...attempt, phase: "completed" },
+      });
       await changeOwner(session);
     } catch (error) {
       await authRequest("logout", {}, session.session_token).catch(() => undefined);
       throw error;
     }
-    await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
+    await browser.storage.session.remove(AUTH_ATTEMPT_KEY).catch(() => undefined);
   });
 }
 
@@ -362,34 +386,47 @@ export async function logoutFromPortal(): Promise<void> {
 }
 
 export async function portalStatus(): Promise<{
-  enabled: boolean;
+  enabled: boolean | null;
   signedIn: boolean;
   pending: boolean;
   userId?: string;
 }> {
-  const session = await getPortalSession();
-  let signedIn = false;
-  if (session && session.expires_at * 1000 > Date.now()) {
-    try {
-      await authRequest("session", undefined, session.session_token);
-      signedIn = true;
-    } catch {
-      /* Expired/revoked tokens remain until explicit login/logout; never fall back silently. */
-    }
-  }
   const config = await authRequest<{ enabled: boolean }>("config").catch(() => ({
-    enabled: false,
+    enabled: null,
   }));
-  const attempt = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
-  const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
-  return {
-    enabled: config.enabled,
-    signedIn,
-    // The native window can outlive PKCE validity. Keep retry disabled until
-    // its promise (including cleanup) settles; the next click starts a fresh flow.
-    pending: !!loginInFlight || (!!pending && Date.now() - pending.createdAt < ATTEMPT_TTL_MS),
-    ...(session ? { userId: session.identity.user_id } : {}),
-  };
+  // Config and validation can outlive a login/logout, including same-owner refresh.
+  // Retry changed samples; under continuous publication report a pending state.
+  for (let sample = 0; ; sample++) {
+    const revision = liveAccountRevision;
+    const session = await getPortalSession();
+    let signedIn = false;
+    if (session && session.expires_at * 1000 > Date.now()) {
+      try {
+        await authRequest("session", undefined, session.session_token);
+        signedIn = true;
+      } catch {
+        /* Retain credentials until explicit login/logout; never fall back silently. */
+      }
+    }
+    const attempt = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
+    const latest = await getPortalSession();
+    const changed =
+      revision !== liveAccountRevision || session?.session_token !== latest?.session_token;
+    if (changed && sample < 2) continue;
+    const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
+    return {
+      enabled: config.enabled,
+      signedIn: !changed && signedIn,
+      pending:
+        changed ||
+        !!liveAccountPublications ||
+        !!loginInFlight ||
+        (!!pending &&
+          pending.phase !== "completed" &&
+          Date.now() - pending.createdAt < ATTEMPT_TTL_MS),
+      ...(latest ? { userId: latest.identity.user_id } : {}),
+    };
+  }
 }
 
 async function initializePortalView(): Promise<void> {

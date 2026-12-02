@@ -132,6 +132,7 @@ interface AppProps {
   initialSelection?: PromptSelection;
   initialDraft?: PopupSessionDraft;
   initialQuota?: RateLimitInfo;
+  initialQuotaAccountEpoch?: string;
   quotaOnly?: boolean;
   quotaReturnTarget?: { tabId: number; sessionId: string };
 }
@@ -149,6 +150,13 @@ export function App(props: AppProps) {
       initialSelection: undefined,
       initialQuota: undefined,
     };
+  }
+  if (
+    epoch !== undefined &&
+    props.initialQuota &&
+    (props.initialQuotaAccountEpoch ?? "") !== epoch
+  ) {
+    props = { ...props, initialQuota: undefined, initialQuotaAccountEpoch: undefined };
   }
   if (props.quotaOnly)
     return (

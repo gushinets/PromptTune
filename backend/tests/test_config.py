@@ -154,3 +154,32 @@ def test_local_http_portal_cannot_weaken_production_or_public_urls(
 ):
     with pytest.raises(ValueError):
         _local_portal(monkeypatch, app_env, allow, host).validate()
+
+
+@pytest.mark.parametrize("field", ["portal_api_url", "portal_authorize_url", "portal_callback_url"])
+@pytest.mark.parametrize("delimiter", ["?", "#"])
+def test_portal_urls_reject_empty_query_and_fragment(monkeypatch, field, delimiter):
+    config = _local_portal(monkeypatch)
+    setattr(config, field, getattr(config, field) + delimiter)
+    with pytest.raises(ValueError, match="Portal URLs"):
+        config.validate()
+
+
+def test_portal_callback_rejects_path_parameters(monkeypatch):
+    config = _local_portal(monkeypatch)
+    config.portal_callback_url += ";legacy"
+    with pytest.raises(ValueError, match="PORTAL_CALLBACK_URL"):
+        config.validate()
+
+
+def test_portal_region_accepts_database_column_limit(monkeypatch):
+    config = _local_portal(monkeypatch)
+    config.portal_region = "r" * 64
+    config.validate()
+
+
+def test_portal_region_rejects_over_database_column_limit(monkeypatch):
+    config = _local_portal(monkeypatch)
+    config.portal_region = "r" * 65
+    with pytest.raises(ValueError, match="PORTAL_REGION"):
+        config.validate()

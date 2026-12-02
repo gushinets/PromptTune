@@ -1,3 +1,4 @@
+import { ACCOUNT_INSERTION_PORT, registerAccountInsertion } from "@shared/account-insertion";
 import {
   createInstallationRegistrar,
   INSTALLATION_REGISTRATION_ALARM,
@@ -77,6 +78,10 @@ export default defineBackground(() => {
   const requestOwners = new Map<string, { controller: AbortController; started: boolean }>();
 
   browser.runtime.onConnect.addListener((port) => {
+    if (port.name === ACCOUNT_INSERTION_PORT) {
+      registerAccountInsertion(port);
+      return;
+    }
     if (port.name !== IMPROVE_OWNER_PORT) return;
     let requestId: string | null = null;
     let disconnected = false;

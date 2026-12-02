@@ -40,13 +40,16 @@ export async function portalHeaders(expectedEpoch?: string): Promise<Record<stri
 }
 
 export async function activeLibraryKey(): Promise<string> {
-  return withPortalAccountLock(async () => {
-    await assertAccountReady();
-    const data = await browser.storage.local.get(AUTH_OWNER_KEY);
-    return typeof data[AUTH_OWNER_KEY] === "string"
-      ? `portal_library_${data[AUTH_OWNER_KEY]}`
-      : "library";
-  });
+  return withPortalAccountLock(activeLibraryKeyUnlocked);
+}
+
+/** Caller must hold the portal account lock through the library operation. */
+export async function activeLibraryKeyUnlocked(): Promise<string> {
+  await assertAccountReady();
+  const data = await browser.storage.local.get(AUTH_OWNER_KEY);
+  return typeof data[AUTH_OWNER_KEY] === "string"
+    ? `portal_library_${data[AUTH_OWNER_KEY]}`
+    : "library";
 }
 
 let accountQueue: Promise<unknown> = Promise.resolve();

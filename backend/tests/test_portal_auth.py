@@ -620,20 +620,35 @@ async def test_exchange_overall_timeout_cleans_local_session(auth, mock_db, monk
 
     from app.api.v1 import auth as auth_routes
 
-    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", 0.02, raising=False)
+    entered = asyncio.Event()
+    budget = 12345
+    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", budget)
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    timers = []
+
+    def controlled_timer(delay, callback, *args, **kwargs):
+        handle = call_later(delay, callback, *args, **kwargs)
+        if delay == budget:
+            timers.append((callback, args, handle))
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", controlled_timer)
     client, portal, values = auth
     redis = app.dependency_overrides[get_redis]()
     if stage in ("exchange", "introspect"):
 
         async def stalled_portal(operation, payload):
             if operation == stage:
+                entered.set()
                 await asyncio.Event().wait()
-            return delegated_response()
+            return delegated_response() if operation == "exchange" else introspection_response()
 
         portal.side_effect = stalled_portal
     elif stage == "commit":
 
         async def stalled_commit():
+            entered.set()
             await asyncio.Event().wait()
 
         mock_db.commit.side_effect = stalled_commit
@@ -643,14 +658,27 @@ async def test_exchange_overall_timeout_cleans_local_session(auth, mock_db, monk
         async def stalled_put(key, value, **kwargs):
             result = await put(key, value, **kwargs)
             if key.startswith("portal:session:"):
+                entered.set()
                 await asyncio.Event().wait()
             return result
 
         redis.set.side_effect = stalled_put
     await start(client)
-    response = await asyncio.wait_for(exchange(client), timeout=0.5)
-    assert response.status_code == 503
-    assert not any(key.startswith("portal:session:") for key in values)
+    request = asyncio.create_task(exchange(client))
+    try:
+        await asyncio.wait_for(entered.wait(), 0.5)
+        assert len(timers) == 1
+        callback, args, handle = timers[0]
+        handle.cancel()
+        callback(*args)
+        response = await asyncio.wait_for(request, 0.5)
+        assert response.status_code == 503
+        assert not any(key.startswith("portal:session:") for key in values)
+    finally:
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        for _, _, handle in timers:
+            handle.cancel()
 
 
 async def test_cancel_after_redis_write_waits_for_cleanup(auth, mock_db):
@@ -992,6 +1020,28 @@ async def test_protected_request_does_not_extend_saved_absolute_deadline(auth, m
     assert values[key] == saved
     monkeypatch.setattr(time, "time", lambda: data["expires_at"])
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 401
+
+
+async def test_protected_request_rechecks_saved_deadline_after_introspection(auth, monkeypatch):
+    from app.services.portal_auth import session_key
+
+    client, portal, values = auth
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    await start(client)
+    data = (await exchange(client)).json()
+    key = session_key(data["session_token"])
+
+    async def delayed_introspection(operation, payload):
+        clock[0] = data["expires_at"]
+        return introspection_response(valid_until="9999-12-31T23:59:59Z")
+
+    portal.side_effect = delayed_introspection
+    response = await client.get(
+        "/v1/auth/session", headers={"Authorization": f"Bearer {data['session_token']}"}
+    )
+    assert response.status_code == 401
+    assert key not in values
 
 
 @pytest.mark.parametrize(

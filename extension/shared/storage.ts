@@ -3,6 +3,7 @@ import {
   AUTH_EPOCH_KEY,
   AUTH_TRANSITION_KEY,
   activeLibraryKey,
+  activeLibraryKeyUnlocked,
   assertAccountEpoch,
   withPortalAccountLock,
 } from "./portal-session";
@@ -139,7 +140,7 @@ export function getInstallationId(): Promise<string> {
 }
 
 export async function getAll(): Promise<LibraryEntry[]> {
-  return getLibraryEntries(await activeLibraryKey());
+  return withPortalAccountLock(async () => getLibraryEntries(await activeLibraryKeyUnlocked()));
 }
 
 async function getLibraryEntries(key: string): Promise<LibraryEntry[]> {

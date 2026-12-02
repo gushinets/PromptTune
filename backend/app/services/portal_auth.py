@@ -238,6 +238,8 @@ async def optional_portal_identity(
         ):
             raise _invalid_session()
         introspected = await portal_post("introspect", {"access_token": saved["token"]})
+        if saved["expires_at"] <= time.time():
+            raise _invalid_session()
         identity, _ = introspection_authority(introspected)
         if identity.as_dict() != saved["identity"] or policy_revision(
             introspected

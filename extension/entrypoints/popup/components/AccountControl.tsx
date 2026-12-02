@@ -4,7 +4,7 @@ import { useT } from "@shared/i18n";
 import { BACKEND_MODE } from "@shared/constants";
 
 interface Status {
-  enabled: boolean;
+  enabled: boolean | null;
   signedIn: boolean;
   pending: boolean;
   userId?: string;
@@ -14,7 +14,7 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
   const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<"AUTH_LOGIN" | "AUTH_LOGOUT" | null>(null);
   const statusRequest = useRef(0);
   const mounted = useRef(false);
   const invalidateStatus = useCallback(() => {
@@ -22,16 +22,25 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
   }, []);
   const refresh = useCallback(async () => {
     const request = ++statusRequest.current;
-    const value = (await browser.runtime.sendMessage({ type: "AUTH_STATUS" })) as
-      | Status
-      | undefined;
-    if (
-      mounted.current &&
-      request === statusRequest.current &&
-      value &&
-      typeof value.enabled === "boolean"
-    ) {
-      setStatus(value);
+    try {
+      const value = (await browser.runtime.sendMessage({ type: "AUTH_STATUS" })) as
+        | Status
+        | undefined;
+      if (
+        mounted.current &&
+        request === statusRequest.current &&
+        value &&
+        (typeof value.enabled === "boolean" || value.enabled === null)
+      ) {
+        setStatus(value);
+      }
+    } catch (error) {
+      if (mounted.current && request === statusRequest.current)
+        setStatus((current) => ({
+          ...(current ?? { signedIn: false, pending: false }),
+          enabled: null,
+        }));
+      throw error;
     }
   }, []);
   useEffect(() => {
@@ -62,18 +71,34 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
       window.clearTimeout(timer);
     };
   }, [status?.pending, refresh]);
-  if (!status || (!status.enabled && !status.userId)) return null;
+  const unavailable = status?.enabled === null;
+  useEffect(() => {
+    if (!unavailable) return;
+    let canceled = false;
+    let retries = 0;
+    let timer: number;
+    const retry = async () => {
+      await refresh().catch(() => undefined);
+      if (!canceled && ++retries < 3) timer = window.setTimeout(() => void retry(), 1500);
+    };
+    timer = window.setTimeout(() => void retry(), 1500);
+    return () => {
+      canceled = true;
+      window.clearTimeout(timer);
+    };
+  }, [unavailable, refresh]);
+  if (!status || (status.enabled === false && !status.userId)) return null;
   const perform = async (type: "AUTH_LOGIN" | "AUTH_LOGOUT") => {
     invalidateStatus();
     setBusy(true);
-    setFailed(false);
+    setFailed(null);
     try {
       const result = (await browser.runtime.sendMessage({ type })) as { ok?: boolean } | undefined;
       if (!mounted.current) return;
-      if (!result?.ok) setFailed(true);
+      if (!result?.ok) setFailed(type);
       await refresh();
     } catch {
-      if (mounted.current) setFailed(true);
+      if (mounted.current) setFailed(type);
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -81,8 +106,25 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
   return (
     <div className="account-control">
       <div className="account-control-row">
-        <span>{status.signedIn ? t.accountSignedIn : t.accountGuest}</span>
+        <span>
+          {status.signedIn
+            ? t.accountSignedIn
+            : status.userId
+              ? t.accountReauthRequired
+              : unavailable
+                ? t.accountUnavailable
+                : t.accountGuest}
+        </span>
         <div>
+          {unavailable && (
+            <button
+              type="button"
+              disabled={disabled || busy}
+              onClick={() => void refresh().catch(() => undefined)}
+            >
+              {t.accountRetry}
+            </button>
+          )}
           <button
             type="button"
             disabled={disabled || busy || status.pending || !status.enabled}
@@ -105,7 +147,14 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
           )}
         </div>
       </div>
-      {failed && <p role="status">{t.accountError}</p>}
+      {failed && (
+        <p role="status">
+          {failed === "AUTH_LOGOUT" ? t.accountLogoutError : t.accountError}
+          {failed === "AUTH_LOGIN" && !status.userId && status.enabled !== null
+            ? ` ${t.accountGuestContinue}`
+            : ""}
+        </p>
+      )}
     </div>
   );
 }
