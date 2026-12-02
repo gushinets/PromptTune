@@ -53,8 +53,22 @@ async def portal_post(operation: str, payload: dict) -> dict:
                 headers={"Authorization": f"Bearer {settings.portal_service_key}"},
                 json=payload,
             )
-        if response.status_code in (400, 401, 403, 404, 410):
-            raise HTTPException(401, "Portal session is invalid; sign in again")
+        if response.status_code == 401:
+            # Only these operation-specific refusals prove user authority invalid.
+            # Service-key/permission errors and unknown failures are dependencies:
+            # returning 401 would delete an otherwise recoverable local handle.
+            refusals = {
+                "exchange": {"backend_session_code_invalid", "backend_parent_authority_invalid"},
+                "introspect": {"backend_delegation_expired", "backend_parent_authority_invalid"},
+            }
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            detail = body.get("detail") if isinstance(body, dict) else None
+            code = detail.get("code") if isinstance(detail, dict) else None
+            if isinstance(code, str) and code in refusals.get(operation, set()):
+                raise HTTPException(401, "Portal session is invalid; sign in again")
         response.raise_for_status()
         result = response.json()
         if not isinstance(result, dict):

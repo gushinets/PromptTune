@@ -10,7 +10,7 @@ import {
   preparePortalView,
   preparePortalSelection,
 } from "@shared/portal-auth";
-import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
+import { assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
@@ -573,12 +573,10 @@ export default defineBackground(() => {
       }
 
       case "GET_ACCOUNT_EPOCH": {
-        await preparePortalView();
+        // Text is already captured by the command. Do not relabel it across
+        // a live account change while preparing cold-start guest ownership.
+        const epoch = await preparePortalSelection();
         return withPortalAccountLock(async () => {
-          const epoch =
-            ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as
-              | string
-              | undefined) ?? "";
           await assertAccountEpoch(epoch);
           return { account_epoch: epoch };
         });

@@ -104,7 +104,8 @@ export default defineContentScript({
             return;
           }
           if (!canInsertIntoField(field)) return;
-          if (!adapter.getText(field).trim()) return;
+          const text = adapter.getText(field);
+          if (!text.trim()) return;
           const account = (await browser.runtime.sendMessage({ type: "GET_ACCOUNT_EPOCH" })) as
             | { account_epoch?: string }
             | undefined;
@@ -113,8 +114,6 @@ export default defineContentScript({
             throw new Error("Account state unavailable");
           const submittedEpoch = account.account_epoch;
           if (!canInsertIntoField(field)) return;
-          const text = adapter.getText(field);
-          if (!text.trim()) return;
 
           let response: unknown;
           try {
@@ -159,6 +158,7 @@ export default defineContentScript({
             } catch {
               return;
             }
+            if (!canInsertIntoField(field) || adapter.getText(field) !== text) return;
             adapter.setText(field, result.improved_text);
             void trackEvent(
               "result_displayed",

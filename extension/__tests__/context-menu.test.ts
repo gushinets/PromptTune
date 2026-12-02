@@ -365,9 +365,17 @@ it.each(["queued", "pre-marker"])(
     );
     if (stage === "queued") await snapshotStarted;
     expect(local.portal_auth_transition).toBeFalsy();
+    const handler = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+    const custody = Promise.resolve(
+      handler({ type: "GET_ACCOUNT_EPOCH" }, {} as never, vi.fn()),
+    ).then(
+      () => false,
+      () => true,
+    );
     release();
     await logout;
     await delivery;
+    expect(await custody).toBe(true);
     expect(logoutRequest).toHaveBeenCalledOnce();
     expect(logoutRequest).toHaveBeenCalledWith(
       expect.stringMatching(/\/v1\/auth\/logout$/),

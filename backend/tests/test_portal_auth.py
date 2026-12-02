@@ -339,7 +339,7 @@ async def test_portal_http_adapter_uses_server_auth_and_consumer_scope(auth, mon
 
 
 @pytest.mark.parametrize(
-    "status, expected", [(401, 401), (410, 401), (429, 503), (500, 503), (302, 503)]
+    "status, expected", [(401, 503), (410, 503), (429, 503), (500, 503), (302, 503)]
 )
 async def test_portal_http_adapter_fails_closed_without_exposing_response_secrets(
     auth, monkeypatch, status, expected
@@ -976,3 +976,106 @@ async def test_protected_request_does_not_extend_saved_absolute_deadline(auth, m
     assert values[key] == saved
     monkeypatch.setattr(time, "time", lambda: data["expires_at"])
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "status,code", [(401, "service_unauthorized"), (403, "backend_session_forbidden")]
+)
+async def test_service_auth_failure_preserves_handle_until_portal_recovers(
+    auth, monkeypatch, status, code
+):
+    import httpx
+
+    from app.services import portal_auth
+    from app.services.portal_auth import session_key
+
+    client, _, values = auth
+    await start(client)
+    handle = (await exchange(client)).json()["session_token"]
+    original_record = values[session_key(handle)]
+    original_client = httpx.AsyncClient
+    unavailable = True
+
+    def respond(request):
+        if unavailable:
+            return httpx.Response(
+                status, json={"detail": {"code": code, "private": "server-secret"}}
+            )
+        return httpx.Response(200, json=introspection_response())
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    monkeypatch.setattr(portal_auth, "portal_post", real_portal_post)
+    headers = {"Authorization": f"Bearer {handle}"}
+    response = await client.get("/v1/auth/session", headers=headers)
+    assert response.status_code == 503
+    assert "server-secret" not in response.text
+    assert values[session_key(handle)] == original_record
+    unavailable = False
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
+    assert values[session_key(handle)] == original_record
+
+
+@pytest.mark.parametrize("code", ["backend_parent_authority_invalid", "backend_delegation_expired"])
+async def test_definitive_portal_session_refusal_removes_handle(auth, monkeypatch, code):
+    import httpx
+
+    from app.services import portal_auth
+    from app.services.portal_auth import session_key
+
+    client, _, values = auth
+    await start(client)
+    handle = (await exchange(client)).json()["session_token"]
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(401, json={"detail": {"code": code}})
+            ),
+            **kwargs,
+        ),
+    )
+    monkeypatch.setattr(portal_auth, "portal_post", real_portal_post)
+    assert (
+        await client.get("/v1/auth/session", headers={"Authorization": f"Bearer {handle}"})
+    ).status_code == 401
+    assert session_key(handle) not in values
+
+
+@pytest.mark.parametrize(
+    "operation,status,body,expected",
+    [
+        ("exchange", 401, {"detail": {"code": "backend_session_code_invalid"}}, 401),
+        ("introspect", 401, {"detail": {"code": "backend_session_code_invalid"}}, 503),
+        ("introspect", 401, {"detail": {"code": "unknown_refusal"}}, 503),
+        ("introspect", 401, {"detail": "private"}, 503),
+        ("introspect", 401, {"detail": {"code": []}}, 503),
+        ("introspect", 401, [], 503),
+        ("introspect", 404, {"detail": {"code": "backend_parent_authority_invalid"}}, 503),
+        ("introspect", 403, {"detail": {"code": "backend_delegation_expired"}}, 503),
+    ],
+)
+async def test_portal_refusal_classification_uses_only_definitive_operation_codes(
+    auth, monkeypatch, operation, status, body, expected
+):
+    import httpx
+    from fastapi import HTTPException
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(status, json=body)),
+            **kwargs,
+        ),
+    )
+    with pytest.raises(HTTPException) as error:
+        await real_portal_post(operation, {})
+    assert error.value.status_code == expected
+    assert "private" not in error.value.detail

@@ -424,3 +424,40 @@ it("rejects paste when background blocks recovery despite a matching local epoch
   ).toEqual({ success: false });
   expect(field.value).toBe("keep composer");
 });
+
+it("submits the hotkey-time prompt and preserves later edits during account lookup", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "Draft A at command";
+  document.body.append(field);
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const message = raw as Message;
+    if (message.type === "GET_ACCOUNT_EPOCH") {
+      entered();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { account_epoch: "" };
+    }
+    if (message.type === "IMPROVE_REQUEST")
+      return { request_id: "command-a", improved_text: "Improved A", account_epoch: "" };
+    return { ok: true };
+  });
+  const improve = handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  await waiting;
+  field.value = "Draft B edited while waiting";
+  release();
+  await improve;
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "IMPROVE_REQUEST",
+      payload: expect.objectContaining({ text: "Draft A at command", account_epoch: "" }),
+    }),
+  );
+  expect(field.value).toBe("Draft B edited while waiting");
+});
