@@ -1,5 +1,6 @@
 import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
+import { isPortalAuthorizeUrlAllowed } from "./portal-url";
 import {
   getInstallationId,
   POPUP_DRAFT_PREFIX,
@@ -205,7 +206,14 @@ export function loginToPortal(): Promise<void> {
         code_challenge: attempt.challenge,
         extension_id: browser.runtime.id,
       });
-      if (new URL(authorization_url).protocol !== "https:") throw new Error("Invalid portal URL");
+      if (
+        !isPortalAuthorizeUrlAllowed(
+          authorization_url,
+          API_BASE_URL,
+          import.meta.env.VITE_PORTAL_ALLOW_LOOPBACK_HTTP === "true",
+        )
+      )
+        throw new Error("Invalid portal URL");
       const callback = await browser.identity.launchWebAuthFlow({
         url: authorization_url,
         interactive: true,

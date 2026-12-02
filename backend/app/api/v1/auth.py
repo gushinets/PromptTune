@@ -2,13 +2,14 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 import secrets
 import time
 from urllib.parse import urlencode
 
 import anyio
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -88,8 +89,6 @@ async def start(
     query = urlencode(
         {
             "consumer_id": settings.portal_consumer_id,
-            "redirect_uri": settings.portal_callback_url,
-            "response_type": "code",
             "state": req.state,
             "code_challenge": req.code_challenge,
             "code_challenge_method": "S256",
@@ -98,40 +97,131 @@ async def start(
     return {"authorization_url": f"{settings.portal_authorize_url}?{query}"}
 
 
+CALLBACK_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+}
+
+
+def _invalid_callback():
+    # Never echo validation input: it can contain a Portal code or private error.
+    return JSONResponse(
+        {"detail": "Invalid or expired login attempt"},
+        status_code=400,
+        headers=CALLBACK_HEADERS,
+    )
+
+
 @router.get("/callback")
-async def callback(
-    state: str = Query(min_length=1, max_length=128),
-    code: str | None = Query(default=None, min_length=1, max_length=2048),
-    error: str | None = Query(default=None, max_length=128),
-    redis=Depends(get_redis),
-):
+async def callback(request: Request):
+    if request.url.query:
+        return _invalid_callback()
     require_configured()
+    nonce = secrets.token_urlsafe(24)
+    # The fragment never reaches this handler. Remove it synchronously, before
+    # parsing or starting any asynchronous operation, including the resolver.
+    html = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="referrer" content="no-referrer"><title>Complete sign in</title></head>
+<body><p id="status">Completing sign in…</p><script nonce="NONCE">
+(() => {
+  const fragment = window.location.hash;
+  try {
+    window.history.replaceState(null, '', window.location.pathname);
+    const params = new URLSearchParams(fragment.slice(1));
+    if ([...params.keys()].some(key => !['state', 'code', 'error'].includes(key)) ||
+        ['state', 'code', 'error'].some(key => params.getAll(key).length > 1)) {
+      throw new Error();
+    }
+    const payload = {state: params.get('state'), code: params.get('code'), error: params.get('error')};
+    (async () => {
+      const response = await fetch('/v1/auth/callback/resolve', {
+        method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
+        referrerPolicy: 'no-referrer', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      window.location.replace(result.redirect_url);
+    })().catch(fail);
+  } catch (_) { fail(); }
+  function fail() {
+    document.getElementById('status').textContent = 'Sign in could not be completed. Please try again.';
+  }
+})();
+</script></body></html>""".replace("NONCE", nonce)
+    return HTMLResponse(
+        html,
+        headers={
+            **CALLBACK_HEADERS,
+            "Content-Security-Policy": (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            ),
+        },
+    )
+
+
+@router.post("/callback/resolve")
+async def resolve_callback(request: Request, redis=Depends(get_redis)):
+    require_configured()
+    # A browser POST from the relay always carries Origin. Accept only the
+    # callback's own origin; extension CORS permission does not authorize this API.
+    origin = f"{request.url.scheme}://{request.url.netloc}"
+    if request.headers.get("origin") != origin or request.url.query:
+        return _invalid_callback()
+    if request.headers.get("content-type", "").split(";", 1)[0].strip() != "application/json":
+        return _invalid_callback()
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 8192:
+            return _invalid_callback()
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return _invalid_callback()
+    if not isinstance(payload, dict) or set(payload) - {"state", "code", "error"}:
+        return _invalid_callback()
+    state, code, error = (payload.get(key) for key in ("state", "code", "error"))
+    if not isinstance(state, str) or re.fullmatch(OPAQUE_PATTERN, state) is None:
+        return _invalid_callback()
+    if code is not None and (not isinstance(code, str) or not 1 <= len(code) <= 2048):
+        return _invalid_callback()
+    if error is not None and (not isinstance(error, str) or not 1 <= len(error) <= 128):
+        return _invalid_callback()
+    if (code is None) == (error is None):
+        return _invalid_callback()
     raw = await redis.get(attempt_key(state))
-    if raw is None or (not code and not error):
-        raise HTTPException(400, "Invalid or expired login attempt")
-    attempt = json.loads(raw)
-    # Select a server-owned URL by exact configured origin; Redis/client text
-    # never becomes the redirect host, even if a saved attempt is malformed.
+    try:
+        attempt = json.loads(raw) if raw is not None else None
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return _invalid_callback()
+    if not isinstance(attempt, dict):
+        return _invalid_callback()
+    # Select a server-owned URL by exact configured origin; saved text never
+    # becomes the redirect host, even if a stored attempt is malformed.
     redirects = {
         origin.removeprefix(
             "chrome-extension://"
         ): f"https://{origin.removeprefix('chrome-extension://')}.chromiumapp.org/portal-callback"
         for origin in settings.allowed_origins_list
-        if origin.startswith("chrome-extension://")
-        and len(origin.removeprefix("chrome-extension://")) == 32
-        and all(char in "abcdefghijklmnop" for char in origin.removeprefix("chrome-extension://"))
+        if re.fullmatch(r"chrome-extension://[a-p]{32}", origin)
     }
-    target = redirects.get(attempt.get("extension_id"))
+    extension_id = attempt.get("extension_id")
+    target = redirects.get(extension_id) if isinstance(extension_id, str) else None
     if target is None:
-        raise HTTPException(400, "Extension is no longer registered")
+        return _invalid_callback()
     params = {"state": state}
-    # Forward only a generic cancellation marker, never arbitrary error descriptions.
     params.update({"error": "access_denied"} if error else {"code": code})
-    return RedirectResponse(
-        f"{target}#{urlencode(params)}",
-        status_code=303,
-        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
-    )
+    try:
+        fragment = urlencode(params)
+    except UnicodeEncodeError:
+        return _invalid_callback()
+    # Exchange alone atomically consumes the attempt and validates its PKCE proof.
+    return JSONResponse({"redirect_url": f"{target}#{fragment}"}, headers=CALLBACK_HEADERS)
 
 
 # Retain operations until their owned DB session has finished unwinding.
@@ -181,7 +271,6 @@ async def exchange(req: ExchangeRequest, response: Response, redis=Depends(get_r
                 {
                     "code": req.code,
                     "code_verifier": req.code_verifier,
-                    "redirect_uri": settings.portal_callback_url,
                 },
             )
             identity, expires_at = await prepare_session(delegated)

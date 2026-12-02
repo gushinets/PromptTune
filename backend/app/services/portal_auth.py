@@ -2,9 +2,10 @@
 
 import hashlib
 import json
-import math
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from uuid import UUID
 
 import httpx
 from fastapi import Depends, Header, HTTPException
@@ -50,7 +51,7 @@ async def portal_post(operation: str, payload: dict) -> dict:
             response = await client.post(
                 f"{settings.portal_api_url.rstrip('/')}/internal/v1/backend-sessions/{operation}",
                 headers={"Authorization": f"Bearer {settings.portal_service_key}"},
-                json={"consumer_id": settings.portal_consumer_id, **payload},
+                json=payload,
             )
         if response.status_code in (400, 401, 403, 404, 410):
             raise HTTPException(401, "Portal session is invalid; sign in again")
@@ -75,35 +76,79 @@ class PortalIdentity:
         return vars(self)
 
 
+def _invalid_session() -> HTTPException:
+    return HTTPException(401, "Portal session is invalid; sign in again")
+
+
+def policy_revision(data: dict) -> int:
+    revision = data.get("consumer_policy_revision")
+    if type(revision) is not int or not 1 <= revision <= 2**53 - 1:
+        raise _invalid_session()
+    return revision
+
+
 def verified_identity(data: dict) -> PortalIdentity:
     if (
-        data.get("active") is not True
+        type(data.get("schema_version")) is not int
+        or data["schema_version"] != 2
         or data.get("tenant_id") != settings.portal_tenant_id
         or data.get("region") != settings.portal_region
         or data.get("consumer_id") != settings.portal_consumer_id
         or not isinstance(data.get("user_id"), str)
-        or not data["user_id"].strip()
-        or len(data["user_id"]) > 128
     ):
-        raise HTTPException(401, "Portal session is invalid; sign in again")
+        raise _invalid_session()
+    try:
+        if str(UUID(data["user_id"])) != data["user_id"]:
+            raise ValueError
+    except ValueError:
+        raise _invalid_session() from None
+    policy_revision(data)
     return PortalIdentity(**{key: data[key] for key in PortalIdentity.__annotations__})
 
 
+def absolute_deadline(value: object) -> float:
+    try:
+        if not isinstance(value, str) or "T" not in value:
+            raise ValueError
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.utcoffset() != timedelta(0):
+            raise ValueError
+        deadline = parsed.timestamp()
+        if deadline <= time.time():
+            raise ValueError
+        return deadline
+    except (ValueError, OverflowError):
+        raise _invalid_session() from None
+
+
 async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
-    token = delegated.get("access_token")
-    ttl = delegated.get("expires_in")
-    if (
-        not isinstance(token, str)
-        or not token
-        or isinstance(ttl, bool)
-        or not isinstance(ttl, (int, float))
-        or (isinstance(ttl, float) and not math.isfinite(ttl))
-        or ttl < 1
-    ):
-        raise HTTPException(502, "Invalid portal session response")
-    identity = verified_identity(await portal_post("introspect", {"token": token}))
-    ttl = min(int(ttl), SESSION_MAX_TTL)
-    return identity, int(time.time()) + ttl
+    # Fix the cap before upstream I/O so time spent introspecting cannot extend it.
+    cap = time.time() + SESSION_MAX_TTL
+    try:
+        token = delegated.get("access_token")
+        if (
+            not isinstance(token, str)
+            or not token
+            or token != token.strip()
+            or len(token) > 512
+            or delegated.get("token_type") != "Bearer"
+        ):
+            raise _invalid_session()
+        identity = verified_identity(delegated)
+        exchange_deadline = absolute_deadline(delegated.get("expires_at"))
+    except HTTPException:
+        raise HTTPException(502, "Invalid portal session response") from None
+    introspected = await portal_post("introspect", {"access_token": token})
+    if verified_identity(introspected) != identity or policy_revision(
+        introspected
+    ) != policy_revision(delegated):
+        raise _invalid_session()
+    expires_at = int(
+        min(exchange_deadline, absolute_deadline(introspected.get("valid_until")), cap)
+    )
+    if expires_at <= time.time():
+        raise _invalid_session()
+    return identity, expires_at
 
 
 async def store_session(
@@ -111,7 +156,14 @@ async def store_session(
 ):
     await redis.set(
         session_key(local_token),
-        json.dumps({"token": delegated["access_token"], "identity": identity.as_dict()}),
+        json.dumps(
+            {
+                "token": delegated["access_token"],
+                "identity": identity.as_dict(),
+                "consumer_policy_revision": policy_revision(delegated),
+                "expires_at": expires_at,
+            }
+        ),
         exat=expires_at,
     )
 
@@ -127,11 +179,24 @@ async def optional_portal_identity(
     raw = await redis.get(session_key(token))
     if raw is None:
         raise HTTPException(401, "Session expired; sign in again")
-    saved = json.loads(raw)
     try:
-        identity = verified_identity(await portal_post("introspect", {"token": saved["token"]}))
-        if identity.as_dict() != saved["identity"]:
-            raise HTTPException(401, "Portal identity changed; sign in again")
+        saved = json.loads(raw)
+        if (
+            not isinstance(saved, dict)
+            or type(saved.get("expires_at")) is not int
+            or saved["expires_at"] <= time.time()
+        ):
+            raise _invalid_session()
+        introspected = await portal_post("introspect", {"access_token": saved["token"]})
+        identity = verified_identity(introspected)
+        absolute_deadline(introspected.get("valid_until"))
+        if identity.as_dict() != saved["identity"] or policy_revision(
+            introspected
+        ) != policy_revision(saved):
+            raise _invalid_session()
+    except (ValueError, KeyError, TypeError):
+        await redis.delete(session_key(token))
+        raise _invalid_session() from None
     except HTTPException as exc:
         if exc.status_code == 401:
             await redis.delete(session_key(token))

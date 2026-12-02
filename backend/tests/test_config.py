@@ -116,3 +116,41 @@ def test_ip_throttle_must_be_positive(monkeypatch, value):
     monkeypatch.setenv("FREE_REQ_PER_IP_MIN", str(value))
     with pytest.raises(ValueError, match="FREE_REQ_PER_IP_MIN must be positive"):
         BotConfig.from_env().validate()
+
+
+def _local_portal(monkeypatch, app_env="development", allow=True, host="127.0.0.1"):
+    for key, value in {
+        "APP_ENV": app_env,
+        "PORTAL_ALLOW_LOOPBACK_HTTP": str(allow).lower(),
+        "PORTAL_API_URL": f"http://{host}:39669",
+        "PORTAL_AUTHORIZE_URL": f"http://{host}:39669/ru/backend/authorize",
+        "PORTAL_CALLBACK_URL": f"http://{host}:8099/v1/auth/callback",
+        "PORTAL_SERVICE_KEY": "local-test-key",
+        "PORTAL_CONSUMER_ID": "prompt-optimizer",
+        "PORTAL_TENANT_ID": "anytoolai",
+        "PORTAL_REGION": "ru",
+    }.items():
+        monkeypatch.setenv(key, value)
+    return BotConfig.from_env()
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "127.0.0.2", "[::1]"])
+def test_explicit_local_portal_http_in_development(monkeypatch, host):
+    _local_portal(monkeypatch, host=host).validate()
+
+
+@pytest.mark.parametrize(
+    "app_env,allow,host",
+    [
+        ("production", True, "localhost"),
+        ("development", False, "localhost"),
+        ("development", True, "example.com"),
+        ("development", True, "localhost.example.com"),
+        ("development", True, "192.168.1.1"),
+    ],
+)
+def test_local_http_portal_cannot_weaken_production_or_public_urls(
+    monkeypatch, app_env, allow, host
+):
+    with pytest.raises(ValueError):
+        _local_portal(monkeypatch, app_env, allow, host).validate()

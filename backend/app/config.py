@@ -107,6 +107,8 @@ class BotConfig:
     analytics_retention_months: int
     analytics_ingest_req_per_min: int
 
+    app_env: str = "production"
+    portal_allow_loopback_http: bool = False
     portal_api_url: str | None = None
     portal_authorize_url: str | None = None
     portal_service_key: str | None = None
@@ -132,6 +134,8 @@ class BotConfig:
         llm_model = _get_env("LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini"
 
         return cls(
+            app_env=_get_env("APP_ENV", "production") or "production",
+            portal_allow_loopback_http=_get_bool_env("PORTAL_ALLOW_LOOPBACK_HTTP", False),
             portal_api_url=_get_env("PORTAL_API_URL"),
             portal_authorize_url=_get_env("PORTAL_AUTHORIZE_URL"),
             portal_service_key=_get_env("PORTAL_SERVICE_KEY"),
@@ -200,11 +204,29 @@ class BotConfig:
 
             if not all(portal_values):
                 raise ValueError("All PORTAL_* authentication settings must be configured together")
+            import ipaddress
+
+            if self.portal_allow_loopback_http and self.app_env not in {"development", "test"}:
+                raise ValueError("Loopback Portal HTTP is restricted to development/test")
             for value in (self.portal_api_url, self.portal_authorize_url, self.portal_callback_url):
                 parsed = urlparse(value)
+                try:
+                    loopback = (
+                        parsed.hostname == "localhost"
+                        or ipaddress.ip_address(parsed.hostname or "").is_loopback
+                    )
+                except ValueError:
+                    loopback = False
+                local_http = (
+                    self.portal_allow_loopback_http and parsed.scheme == "http" and loopback
+                )
+                try:
+                    _ = parsed.port
+                except ValueError as exc:
+                    raise ValueError("Invalid Portal URL port") from exc
                 if (
-                    parsed.scheme != "https"
-                    or not parsed.netloc
+                    (parsed.scheme != "https" and not local_http)
+                    or not parsed.hostname
                     or parsed.username
                     or parsed.password
                     or parsed.query
