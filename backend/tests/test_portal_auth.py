@@ -229,7 +229,8 @@ async def test_untrusted_portal_scope_cannot_create_session(auth, mock_db, scope
         introspection_response(**scope),
     ]
     await start(client)
-    assert (await exchange(client)).status_code == 401
+    expected = 503 if "schema_version" in scope or scope.get("user_id") == "" else 401
+    assert (await exchange(client)).status_code == expected
     assert not any(key.startswith("portal:session:") for key in values)
 
 
@@ -241,7 +242,9 @@ async def test_revocation_is_checked_each_request_and_logout_invalidates_session
     portal.side_effect = None
     portal.return_value = introspection_response()
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
-    portal.return_value = {"schema_version": 1}
+    from fastapi import HTTPException
+
+    portal.side_effect = HTTPException(401, "Portal session is invalid; sign in again")
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 401
     assert (await client.post("/v1/auth/logout", headers=headers)).status_code == 200
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 401
@@ -939,10 +942,12 @@ async def test_creation_rejects_introspection_identity_policy_and_deadline_chang
 @pytest.mark.parametrize(
     "change",
     [
+        {"tenant_id": "foreign"},
+        {"region": "foreign"},
+        {"consumer_id": "foreign"},
         {"consumer_policy_revision": 2},
         {"user_id": "00000000-0000-4000-8000-000000000002"},
         {"valid_until": "1970-01-01T00:00:00Z"},
-        {"schema_version": 1},
     ],
 )
 async def test_protected_request_rejects_changed_v2_authority_and_removes_session(auth, change):
@@ -1079,3 +1084,54 @@ async def test_portal_refusal_classification_uses_only_definitive_operation_code
         await real_portal_post(operation, {})
     assert error.value.status_code == expected
     assert "private" not in error.value.detail
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema_version": 1},
+        {"schema_version": True},
+        {"schema_version": None},
+        {"tenant_id": None},
+        {"region": []},
+        {"consumer_id": ""},
+        {"user_id": "invalid-private-user"},
+        {"consumer_policy_revision": True},
+        {"consumer_policy_revision": 0},
+        {"valid_until": None},
+        {"valid_until": "private-malformed-date"},
+        {"valid_until": "2099-01-01T00:00:00+01:00"},
+    ],
+)
+async def test_malformed_success_envelope_preserves_handle_until_recovery(
+    auth, monkeypatch, change
+):
+    import httpx
+
+    from app.services import portal_auth
+    from app.services.portal_auth import session_key
+
+    client, _, values = auth
+    await start(client)
+    handle = (await exchange(client)).json()["session_token"]
+    original_record = values[session_key(handle)]
+    original_client = httpx.AsyncClient
+    malformed = True
+
+    def respond(request):
+        return httpx.Response(200, json=introspection_response(**(change if malformed else {})))
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    monkeypatch.setattr(portal_auth, "portal_post", real_portal_post)
+    headers = {"Authorization": f"Bearer {handle}"}
+    response = await client.get("/v1/auth/session", headers=headers)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Portal authentication is unavailable"}
+    assert values[session_key(handle)] == original_record
+    malformed = False
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
+    assert values[session_key(handle)] == original_record

@@ -101,14 +101,15 @@ def policy_revision(data: dict) -> int:
     return revision
 
 
-def verified_identity(data: dict) -> PortalIdentity:
+def _response_identity(data: dict) -> PortalIdentity:
     if (
-        type(data.get("schema_version")) is not int
+        not isinstance(data, dict)
+        or type(data.get("schema_version")) is not int
         or data["schema_version"] != 2
-        or data.get("tenant_id") != settings.portal_tenant_id
-        or data.get("region") != settings.portal_region
-        or data.get("consumer_id") != settings.portal_consumer_id
-        or not isinstance(data.get("user_id"), str)
+        or any(
+            not isinstance(data.get(key), str) or not data[key]
+            for key in PortalIdentity.__annotations__
+        )
     ):
         raise _invalid_session()
     try:
@@ -120,19 +121,51 @@ def verified_identity(data: dict) -> PortalIdentity:
     return PortalIdentity(**{key: data[key] for key in PortalIdentity.__annotations__})
 
 
+def _verify_scope(identity: PortalIdentity) -> PortalIdentity:
+    if (
+        identity.tenant_id != settings.portal_tenant_id
+        or identity.region != settings.portal_region
+        or identity.consumer_id != settings.portal_consumer_id
+    ):
+        raise _invalid_session()
+    return identity
+
+
+def verified_identity(data: dict) -> PortalIdentity:
+    return _verify_scope(_response_identity(data))
+
+
+def _parse_deadline(value: object) -> float:
+    if not isinstance(value, str) or "T" not in value:
+        raise ValueError
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError
+    return parsed.timestamp()
+
+
 def absolute_deadline(value: object) -> float:
     try:
-        if not isinstance(value, str) or "T" not in value:
-            raise ValueError
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.utcoffset() != timedelta(0):
-            raise ValueError
-        deadline = parsed.timestamp()
-        if deadline <= time.time():
-            raise ValueError
-        return deadline
+        deadline = _parse_deadline(value)
     except (ValueError, OverflowError):
         raise _invalid_session() from None
+    if deadline <= time.time():
+        raise _invalid_session()
+    return deadline
+
+
+def introspection_authority(data: dict) -> tuple[PortalIdentity, float]:
+    # Validate the entire envelope before interpreting authority. Unsupported or
+    # malformed success responses cannot prove revocation of a saved handle.
+    try:
+        identity = _response_identity(data)
+        deadline = _parse_deadline(data.get("valid_until"))
+    except (HTTPException, ValueError, OverflowError):
+        raise HTTPException(503, "Portal authentication is unavailable") from None
+    _verify_scope(identity)
+    if deadline <= time.time():
+        raise _invalid_session()
+    return identity, deadline
 
 
 async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
@@ -153,13 +186,12 @@ async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
     except HTTPException:
         raise HTTPException(502, "Invalid portal session response") from None
     introspected = await portal_post("introspect", {"access_token": token})
-    if verified_identity(introspected) != identity or policy_revision(
-        introspected
-    ) != policy_revision(delegated):
+    introspected_identity, introspected_deadline = introspection_authority(introspected)
+    if introspected_identity != identity or policy_revision(introspected) != policy_revision(
+        delegated
+    ):
         raise _invalid_session()
-    expires_at = int(
-        min(exchange_deadline, absolute_deadline(introspected.get("valid_until")), cap)
-    )
+    expires_at = int(min(exchange_deadline, introspected_deadline, cap))
     if expires_at <= time.time():
         raise _invalid_session()
     return identity, expires_at
@@ -202,8 +234,7 @@ async def optional_portal_identity(
         ):
             raise _invalid_session()
         introspected = await portal_post("introspect", {"access_token": saved["token"]})
-        identity = verified_identity(introspected)
-        absolute_deadline(introspected.get("valid_until"))
+        identity, _ = introspection_authority(introspected)
         if identity.as_dict() != saved["identity"] or policy_revision(
             introspected
         ) != policy_revision(saved):
