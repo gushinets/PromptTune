@@ -554,3 +554,37 @@ it("keeps new-owner requests started while successful login cleanup is pending",
     payload: { account_epoch: fixture.local.portal_auth_epoch },
   });
 });
+
+it.each([false, true])(
+  "keeps command origin while account preparation waits (tab supplied: %s)",
+  async (supplied) => {
+    const local: Record<string, unknown> = { installation_id: "i", portal_auth_epoch: "guest" };
+    let release!: () => void;
+    let paused = false;
+    vi.mocked(browser.storage.local.get).mockImplementation(async () => {
+      if (!paused) {
+        paused = true;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return { ...local };
+    });
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      Object.assign(local, values);
+    });
+    let activeTab = 11;
+    vi.mocked(browser.tabs.query).mockImplementation(async () => [{ id: activeTab }] as never);
+    const command = vi.mocked(browser.commands.onCommand.addListener).mock.calls.at(-1)![0];
+    const pending = command("improve-active-field", supplied ? ({ id: 11 } as never) : undefined);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    activeTab = 22;
+    release();
+    await pending;
+    expect(browser.tabs.sendMessage).toHaveBeenCalledWith(11, {
+      type: "IMPROVE_ACTIVE_FIELD",
+      account_epoch: "guest",
+    });
+    if (supplied) expect(browser.tabs.query).not.toHaveBeenCalled();
+  },
+);

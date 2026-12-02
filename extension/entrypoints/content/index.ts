@@ -82,8 +82,9 @@ export default defineContentScript({
             await assertContentAccountEpoch(msg.payload.account_epoch ?? "");
             const inserted = await withContentAccountInsertion(
               msg.payload.account_epoch ?? "",
-              () => {
+              (assertLive) => {
                 if (!canInsertIntoField(field)) return false;
+                assertLive();
                 adapter.setText(field, msg.payload.text);
                 return true;
               },
@@ -171,8 +172,9 @@ export default defineContentScript({
             }
             const inserted = await withContentAccountInsertion(
               result.account_epoch ?? submittedEpoch,
-              () => {
+              (assertLive) => {
                 if (!canInsertIntoField(field) || adapter.getText(field) !== text) return false;
+                assertLive();
                 adapter.setText(field, result.improved_text);
                 return true;
               },

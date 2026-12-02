@@ -24,12 +24,24 @@ export function AccountBoundary({
   useEffect(() => {
     let active = true;
     let invalidated = false;
+    let mountedEpoch: string | undefined;
     setState("loading");
     const changed = (changes: Record<string, unknown>, area: string) => {
       if (area === "local" && AUTH_EPOCH_KEY in changes) {
-        invalidated = true;
-        setState("loading");
-        window.location.reload();
+        // Epoch writes are tentative until account publication (or rollback) settles.
+        void withPortalAccountLock(async () => {
+          if (!active || invalidated || mountedEpoch === undefined) return;
+          const data = await browser.storage.local.get(AUTH_EPOCH_KEY);
+          const committedEpoch = (data[AUTH_EPOCH_KEY] as string | undefined) ?? "";
+          await assertAccountEpoch(committedEpoch);
+          if (active && !invalidated && committedEpoch !== mountedEpoch) {
+            invalidated = true;
+            setState("loading");
+            window.location.reload();
+          }
+        }).catch(() => {
+          // Unsettled recovery cannot establish a committed account change.
+        });
       }
     };
     browser.storage.onChanged.addListener(changed);
@@ -45,6 +57,7 @@ export function AccountBoundary({
           const loaded = load ? await load(initialEpoch) : null;
           await assertAccountEpoch(initialEpoch);
           if (active && !invalidated) {
+            mountedEpoch = initialEpoch;
             setEpoch(initialEpoch);
             setContent(loaded);
             setState("ready");

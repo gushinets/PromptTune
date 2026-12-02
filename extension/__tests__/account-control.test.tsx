@@ -26,6 +26,7 @@ interface Status {
   enabled: boolean | null;
   signedIn: boolean;
   pending: boolean;
+  sessionUnavailable?: boolean;
   userId?: string;
 }
 const signedIn: Status = { enabled: true, signedIn: true, pending: false, userId: "user-a" };
@@ -142,6 +143,11 @@ it("shows reauthentication instead of guest for retained expired credentials", a
   await act(async () => requests[0]!.resolve({ ...signedIn, signedIn: false }));
   expect(host.textContent).toContain("Sign in required");
   expect(host.textContent).not.toContain("Guest");
+  expect(host.textContent).not.toContain("Retry");
+  expect(
+    [...host.querySelectorAll("button")].find((button) => button.textContent === "Sign in again")
+      ?.disabled,
+  ).toBe(false);
 });
 
 it("reports failed logout without promising guest access", async () => {
@@ -180,6 +186,32 @@ it("offers Retry after the initial status transport fails", async () => {
   await act(async () => vi.advanceTimersByTime(1500));
   await act(async () => requests[0]!.resolve(guest));
   expect(host.textContent).toContain("Guest");
+});
+
+it("retries temporary session outages without requiring reauthentication or offering guest access", async () => {
+  const unavailable: Status = { ...signedIn, signedIn: false, sessionUnavailable: true };
+  await act(async () => root.render(<AccountControl />));
+  await act(async () => requests[0]!.resolve(unavailable));
+  expect(host.textContent).toContain("Account unavailable");
+  expect(host.textContent).toContain("Retry");
+  expect(host.textContent).not.toContain("Sign in required");
+  expect(host.textContent).not.toContain("Guest");
+  expect(
+    [...host.querySelectorAll("button")].find((button) => button.textContent === "Sign in again")
+      ?.disabled,
+  ).toBe(true);
+  for (let retry = 1; retry <= 3; retry++) {
+    await act(async () => vi.advanceTimersByTime(1500));
+    await act(async () => requests[retry]!.resolve(unavailable));
+  }
+  await act(async () => vi.advanceTimersByTime(15000));
+  expect(requests).toHaveLength(4);
+  await act(async () =>
+    [...host.querySelectorAll("button")].find((button) => button.textContent === "Retry")!.click(),
+  );
+  await act(async () => requests[4]!.resolve(signedIn));
+  expect(host.textContent).toContain("Signed in");
+  expect(host.textContent).not.toContain("Retry");
 });
 
 it.each([true, false])(

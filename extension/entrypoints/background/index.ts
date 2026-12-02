@@ -807,12 +807,14 @@ export default defineBackground(() => {
     }
   });
 
-  browser.commands.onCommand.addListener(async (command) => {
+  browser.commands.onCommand.addListener(async (command, commandTab) => {
     if (command === "improve-active-field") {
       try {
+        // Capture the command origin before account preparation can yield to a tab switch.
+        const tab =
+          commandTab ?? (await browser.tabs.query({ active: true, currentWindow: true }))[0];
         // Recover cold-start guest ownership before content captures composer text.
         const epoch = await preparePortalSelection();
-        const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
         if (tab?.id) {
           await withPortalAccountLock(() => assertAccountEpoch(epoch));
           await browser.tabs.sendMessage(tab.id, {

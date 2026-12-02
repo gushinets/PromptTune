@@ -53,6 +53,12 @@ export async function createPkceAttempt(): Promise<PkceAttempt> {
   return { state, verifier, challenge, createdAt: Date.now() };
 }
 
+class AuthRequestError extends Error {
+  constructor(readonly status: number) {
+    super(status === 401 ? "Sign in again" : "Portal login unavailable");
+  }
+}
+
 async function authRequest<T>(path: string, body?: unknown, token?: string): Promise<T> {
   const response = await fetch(`${API_BASE_URL}/v1/auth/${path}`, {
     method: body === undefined ? "GET" : "POST",
@@ -66,8 +72,7 @@ async function authRequest<T>(path: string, body?: unknown, token?: string): Pro
     ),
     cache: "no-store",
   });
-  if (!response.ok)
-    throw new Error(response.status === 401 ? "Sign in again" : "Portal login unavailable");
+  if (!response.ok) throw new AuthRequestError(response.status);
   return response.json() as Promise<T>;
 }
 
@@ -388,6 +393,7 @@ export async function logoutFromPortal(): Promise<void> {
 export async function portalStatus(): Promise<{
   enabled: boolean | null;
   signedIn: boolean;
+  sessionUnavailable: boolean;
   pending: boolean;
   userId?: string;
 }> {
@@ -400,11 +406,13 @@ export async function portalStatus(): Promise<{
     const revision = liveAccountRevision;
     const session = await getPortalSession();
     let signedIn = false;
+    let sessionUnavailable = false;
     if (session && session.expires_at * 1000 > Date.now()) {
       try {
         await authRequest("session", undefined, session.session_token);
         signedIn = true;
-      } catch {
+      } catch (error) {
+        sessionUnavailable = !(error instanceof AuthRequestError && error.status === 401);
         /* Retain credentials until explicit login/logout; never fall back silently. */
       }
     }
@@ -417,6 +425,7 @@ export async function portalStatus(): Promise<{
     return {
       enabled: config.enabled,
       signedIn: !changed && signedIn,
+      sessionUnavailable: !changed && sessionUnavailable,
       pending:
         changed ||
         !!liveAccountPublications ||

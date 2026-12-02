@@ -6,6 +6,7 @@ import { BACKEND_MODE } from "@shared/constants";
 interface Status {
   enabled: boolean | null;
   signedIn: boolean;
+  sessionUnavailable?: boolean;
   pending: boolean;
   userId?: string;
 }
@@ -71,7 +72,7 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
       window.clearTimeout(timer);
     };
   }, [status?.pending, refresh]);
-  const unavailable = status?.enabled === null;
+  const unavailable = status?.enabled === null || status?.sessionUnavailable === true;
   useEffect(() => {
     if (!unavailable) return;
     let canceled = false;
@@ -107,12 +108,12 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
     <div className="account-control">
       <div className="account-control-row">
         <span>
-          {status.signedIn
-            ? t.accountSignedIn
-            : status.userId
-              ? t.accountReauthRequired
-              : unavailable
-                ? t.accountUnavailable
+          {unavailable
+            ? t.accountUnavailable
+            : status.signedIn
+              ? t.accountSignedIn
+              : status.userId
+                ? t.accountReauthRequired
                 : t.accountGuest}
         </span>
         <div>
@@ -127,7 +128,7 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
           )}
           <button
             type="button"
-            disabled={disabled || busy || status.pending || !status.enabled}
+            disabled={disabled || busy || status.pending || !status.enabled || unavailable}
             onClick={() => void perform("AUTH_LOGIN")}
           >
             {busy || status.pending

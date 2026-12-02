@@ -81,3 +81,93 @@ it("releases publication when a waiting content document disconnects", async () 
   });
   expect(insert).not.toHaveBeenCalled();
 });
+
+it("revokes a stalled still-connected renderer and releases account publication", async () => {
+  vi.useFakeTimers();
+  const { client, server } = createPortPair(ACCOUNT_INSERTION_PORT);
+  registerAccountInsertion(server);
+  const disconnected = vi.fn();
+  client.onDisconnect.addListener(disconnected);
+  client.postMessage({
+    type: "request",
+    id: "stalled",
+    account_epoch: "a",
+    expires_at: Date.now() + 2000,
+  });
+  for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+  let published = false;
+  const publication = withPortalAccountLock(async () => {
+    epoch = "b";
+    published = true;
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(published).toBe(true);
+    expect(disconnected).toHaveBeenCalledOnce();
+  } finally {
+    client.disconnect();
+    await publication;
+    vi.useRealTimers();
+  }
+});
+
+it.each(["offer", "commit", "cancel"])(
+  "never inserts after an expired or revoked %s",
+  async (stage) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    const { client } = createPortPair(ACCOUNT_INSERTION_PORT);
+    vi.mocked(browser.runtime.connect).mockReturnValue(client);
+    const insert = vi.fn(() => true);
+    const outcome = withContentAccountInsertion("a", insert).catch(() => false);
+    const request = vi.mocked(client.postMessage).mock.calls[0]![0] as {
+      id: string;
+      expires_at: number;
+    };
+    const deliver = vi.mocked(client.onMessage.addListener).mock.calls[0]![0];
+    const offer = {
+      type: "offer",
+      id: request.id,
+      account_epoch: "a",
+      expires_at: request.expires_at,
+    };
+    try {
+      if (stage === "commit") deliver(offer, client);
+      if (stage === "cancel") deliver({ type: "cancel", id: request.id }, client);
+      clock.mockReturnValue(request.expires_at + 1);
+      deliver({ ...offer, type: stage === "commit" ? "commit" : "offer" }, client);
+      expect(await outcome).toBe(false);
+      expect(insert).not.toHaveBeenCalled();
+    } finally {
+      client.disconnect();
+      clock.mockRestore();
+    }
+  },
+);
+
+it("rechecks grant validity after synchronous field preflight before writing", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+  const { client } = createPortPair(ACCOUNT_INSERTION_PORT);
+  vi.mocked(browser.runtime.connect).mockReturnValue(client);
+  let wrote = false;
+  const outcome = withContentAccountInsertion("a", (assertLive) => {
+    clock.mockReturnValue(4000); // A synchronous composer/layout read used the remaining lease.
+    assertLive();
+    wrote = true;
+    return true;
+  }).catch(() => false);
+  const request = vi.mocked(client.postMessage).mock.calls[0]![0] as {
+    id: string;
+    expires_at: number;
+  };
+  const deliver = vi.mocked(client.onMessage.addListener).mock.calls[0]![0];
+  const grant = { id: request.id, account_epoch: "a", expires_at: request.expires_at };
+  try {
+    deliver({ ...grant, type: "offer" }, client);
+    deliver({ ...grant, type: "commit" }, client);
+    expect(await outcome).toBe(false);
+    expect(wrote).toBe(false);
+  } finally {
+    client.disconnect();
+    clock.mockRestore();
+  }
+});

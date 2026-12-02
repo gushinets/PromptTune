@@ -1324,6 +1324,63 @@ it("distinguishes unavailable config from disabled authentication", async () => 
   expect(await portalStatus()).toMatchObject({ enabled: null, signedIn: false });
 });
 
+it.each([503, 429, "network"] as const)(
+  "retains the account and reports retryable session validation failure: %s",
+  async (failure) => {
+    const session = { session_token: "retained", identity, expires_at: Date.now() / 1000 + 3600 };
+    stored[AUTH_SESSION_KEY] = session;
+    let unavailable = true;
+    request.mockImplementation(async (url: string) => {
+      if (url.endsWith("/config")) return new Response(JSON.stringify({ enabled: true }));
+      if (unavailable) {
+        if (failure === "network") throw new TypeError("Failed to fetch");
+        return new Response("{}", { status: failure });
+      }
+      return new Response("{}");
+    });
+    expect(await portalStatus()).toMatchObject({
+      enabled: true,
+      signedIn: false,
+      pending: false,
+      userId: "user",
+      sessionUnavailable: true,
+    });
+    expect(stored[AUTH_SESSION_KEY]).toEqual(session);
+    unavailable = false;
+    expect(await portalStatus()).toMatchObject({
+      enabled: true,
+      signedIn: true,
+      userId: "user",
+      sessionUnavailable: false,
+    });
+    expect(stored[AUTH_SESSION_KEY]).toEqual(session);
+  },
+);
+
+it.each(["unauthorized", "expired"])(
+  "requires reauthentication for %s credentials without discarding them",
+  async (failure) => {
+    const session = {
+      session_token: "retained",
+      identity,
+      expires_at: failure === "expired" ? 1 : Date.now() / 1000 + 3600,
+    };
+    stored[AUTH_SESSION_KEY] = session;
+    request.mockImplementation(async (url: string) =>
+      url.endsWith("/config")
+        ? new Response(JSON.stringify({ enabled: true }))
+        : new Response("{}", { status: 401 }),
+    );
+    expect(await portalStatus()).toMatchObject({
+      enabled: true,
+      signedIn: false,
+      userId: "user",
+      sessionUnavailable: false,
+    });
+    expect(stored[AUTH_SESSION_KEY]).toEqual(session);
+  },
+);
+
 it("revokes the exchanged credential when consuming its attempt fails", async () => {
   const attempt = await createPkceAttempt();
   stored[AUTH_ATTEMPT_KEY] = attempt;
