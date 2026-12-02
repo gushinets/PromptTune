@@ -5,6 +5,7 @@ import {
   activeLibraryKey,
   activeLibraryKeyUnlocked,
   assertAccountEpoch,
+  assertAccountReady,
   withPortalAccountLock,
 } from "./portal-session";
 import { ensureBrowserSessionId, getBrowserSessionId } from "./browser-target";
@@ -375,7 +376,6 @@ export async function getPopupSessionDraft(
           | undefined;
         if (!handoff || handoff.windowId !== window.id) return null;
         const browserSessionId = await getBrowserSessionId();
-        await browser.storage.local.remove(key).catch(() => undefined);
         if (isPopupSessionDraft(handoff.draft)) {
           try {
             await assertAccountEpoch(handoff.draft.accountEpoch ?? "");
@@ -383,6 +383,7 @@ export async function getPopupSessionDraft(
             return null;
           }
         }
+        await browser.storage.local.remove(key).catch(() => undefined);
         return !!browserSessionId &&
           handoff.browserSessionId === browserSessionId &&
           typeof handoff.expiresAt === "number" &&
@@ -403,6 +404,11 @@ async function selectPopupSessionDraft(
   options: { independent?: boolean; resultOnly?: boolean },
   lockHeld = false,
 ): Promise<PopupSessionDraft | null> {
+  try {
+    await assertAccountReady();
+  } catch {
+    return null;
+  }
   const custody = await browser.storage.local.get([AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY]);
   if (custody[AUTH_TRANSITION_KEY]) return null;
   const currentEpoch = custody[AUTH_EPOCH_KEY] ?? "";

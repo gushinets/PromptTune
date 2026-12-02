@@ -244,3 +244,31 @@ it("ignores a stale failed status request after a newer success", async () => {
   expect(host.textContent).not.toContain("Retry");
   expect(host.querySelector("button")?.disabled).toBe(false);
 });
+
+it.each(["AUTH_LOGIN", "AUTH_LOGOUT"])(
+  "shows unavailable status without an action error after successful %s",
+  async (type) => {
+    await mount();
+    await act(async () =>
+      [...host.querySelectorAll("button")]
+        .find(
+          (button) => button.textContent === (type === "AUTH_LOGIN" ? "Sign in again" : "Sign out"),
+        )!
+        .click(),
+    );
+    if (type === "AUTH_LOGOUT") await act(async () => logout.resolve({ ok: true }));
+    await act(async () => requests[1]!.reject(new Error("Status disconnected")));
+    expect(host.textContent).toContain("Account unavailable");
+    expect(host.textContent).toContain("Retry");
+    expect(host.textContent).not.toContain("Login failed");
+    expect(host.textContent).not.toContain("Sign out failed");
+    await act(async () =>
+      [...host.querySelectorAll("button")]
+        .find((button) => button.textContent === "Retry")!
+        .click(),
+    );
+    await act(async () => requests[2]!.resolve(type === "AUTH_LOGIN" ? signedIn : guest));
+    expect(host.textContent).toContain(type === "AUTH_LOGIN" ? "Signed in" : "Guest");
+    expect(host.textContent).not.toContain("Retry");
+  },
+);

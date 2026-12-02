@@ -78,12 +78,14 @@ export default defineContentScript({
         case "PASTE_TEXT": {
           const field = adapter.findEditableField() ?? lastFocusedField;
           if (!canInsertIntoField(field)) return { success: false };
+          const capturedText = adapter.getText(field);
           try {
             await assertContentAccountEpoch(msg.payload.account_epoch ?? "");
             const inserted = await withContentAccountInsertion(
               msg.payload.account_epoch ?? "",
               (assertLive) => {
-                if (!canInsertIntoField(field)) return false;
+                if (!canInsertIntoField(field) || adapter.getText(field) !== capturedText)
+                  return false;
                 assertLive();
                 adapter.setText(field, msg.payload.text);
                 return true;
@@ -179,33 +181,40 @@ export default defineContentScript({
                 return true;
               },
             ).catch(() => false);
-            if (!inserted) return;
-            void trackEvent(
-              "result_displayed",
-              {
-                request_id: result.request_id,
-                model: result.model,
-                latency_ms: result.latency_ms,
-              },
-              "content",
-            );
-            void trackEvent(
-              "result_copied",
-              {
-                request_id: result.request_id,
-                copy_method: "hotkey_auto_insert",
-                model: result.model,
-                latency_ms: result.latency_ms,
-              },
-              "content",
-            );
+            if (inserted) {
+              void trackEvent(
+                "result_displayed",
+                {
+                  request_id: result.request_id,
+                  model: result.model,
+                  latency_ms: result.latency_ms,
+                },
+                "content",
+              );
+              void trackEvent(
+                "result_copied",
+                {
+                  request_id: result.request_id,
+                  copy_method: "hotkey_auto_insert",
+                  model: result.model,
+                  latency_ms: result.latency_ms,
+                },
+                "content",
+              );
+            }
             const quota = result.rate_limit;
             if (quota && isPeriodQuotaExhausted(quota)) {
+              try {
+                await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);
+              } catch {
+                return;
+              }
               await browser.runtime.sendMessage({
                 type: "SHOW_QUOTA",
                 payload: {
                   original: text,
                   result,
+                  account_epoch: result.account_epoch ?? submittedEpoch,
                   goal: detectAiGoalFromHostname(location.hostname),
                 },
               });

@@ -144,9 +144,10 @@ it.each(["journal", "expiry", "success"])(
       portal_auth_owner: null,
       audience_mode: "ai",
     };
+    const loginState = crypto.randomUUID();
     const session: Record<string, unknown> = {
       optimizer_browser_session: "browser",
-      portal_auth_attempt: { state: "state", verifier: "verifier", createdAt: Date.now() },
+      portal_auth_attempt: { state: loginState, verifier: "verifier", createdAt: Date.now() },
     };
     const expiresAt = Date.now() / 1000 + 3600;
     const now = vi.spyOn(Date, "now");
@@ -236,7 +237,7 @@ it.each(["journal", "expiry", "success"])(
       const { finishPortalLogin } = await import("@shared/portal-auth");
       await act(async () => {
         const login = finishPortalLogin(
-          "https://extension.test/portal-callback#state=state&code=valid",
+          `https://extension.test/portal-callback#state=${loginState}&code=valid`,
         );
         if (outcome === "success") await login;
         else await expect(login).rejects.toThrow();
@@ -270,5 +271,36 @@ it.each(["journal", "expiry", "success"])(
       await act(async () => root.unmount());
       vi.unstubAllGlobals();
     }
+  },
+);
+
+it.each(["epoch", "marker", "journal"])(
+  "blocks a mounted editor with Retry for unresolved %s recovery",
+  async (trigger) => {
+    let pending = false;
+    vi.mocked(browser.storage.session.get).mockImplementation(async () =>
+      pending ? { portal_auth_recovery: { phase: "pending" } } : {},
+    );
+    await act(async () =>
+      root.render(
+        <AccountBoundary>
+          <span data-editor>mounted editor</span>
+        </AccountBoundary>,
+      ),
+    );
+    expect(host.querySelector("[data-editor]")).not.toBeNull();
+    const changed = vi.mocked(browser.storage.onChanged.addListener).mock.calls.at(-1)![0];
+    pending = true;
+    await act(async () => {
+      if (trigger === "epoch") changed({ portal_auth_epoch: { newValue: epoch } }, "local");
+      else if (trigger === "marker")
+        changed({ portal_auth_transition: { newValue: true } }, "local");
+      else changed({ portal_auth_recovery: { newValue: { phase: "pending" } } }, "session");
+    });
+    expect(host.querySelector('[role="alert"]')).not.toBeNull();
+    expect(host.querySelector("[data-editor]")).toBeNull();
+    pending = false;
+    await act(async () => host.querySelector("button")!.click());
+    expect(host.querySelector("[data-editor]")).not.toBeNull();
   },
 );

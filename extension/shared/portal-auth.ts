@@ -101,6 +101,7 @@ interface GuestRecovery {
 }
 
 async function restoreAccount(previous: AccountRecovery): Promise<void> {
+  liveAccountRevision++;
   if (previous.session) await browser.storage.session.set({ [AUTH_SESSION_KEY]: previous.session });
   else await browser.storage.session.remove(AUTH_SESSION_KEY);
   await browser.storage.session.set({ optimizer_browser_session: previous.browserSession });
@@ -119,6 +120,8 @@ async function restoreAccount(previous: AccountRecovery): Promise<void> {
   await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
   if (previous.guestRecoveryId)
     await browser.storage.local.remove(AUTH_GUEST_RECOVERY_KEY).catch(() => undefined);
+  // Text captured after recovery began still belongs to the unresolved view.
+  liveAccountRevision++;
 }
 
 // Native context-menu text is already captured when the background receives it.
@@ -286,6 +289,15 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
 
 let loginInFlight: Promise<void> | null = null;
 let loginGeneration = 0;
+// Retain terminal states when storage cleanup is unavailable.
+const terminalAttempts = new Map<string, number>();
+let persistedAttemptInvalidated = false;
+
+function markAttemptTerminal(attempt: PkceAttempt): void {
+  for (const [state, expiresAt] of terminalAttempts)
+    if (expiresAt < Date.now()) terminalAttempts.delete(state);
+  terminalAttempts.set(attempt.state, attempt.createdAt + ATTEMPT_TTL_MS);
+}
 
 export function loginToPortal(): Promise<void> {
   if (loginInFlight) return loginInFlight;
@@ -299,6 +311,7 @@ export function loginToPortal(): Promise<void> {
     try {
       await browser.storage.session.set({ [AUTH_ATTEMPT_KEY]: attempt });
       assertCurrent();
+      persistedAttemptInvalidated = false;
       const { authorization_url } = await authRequest<{ authorization_url: string }>("start", {
         state: attempt.state,
         code_challenge: attempt.challenge,
@@ -331,6 +344,7 @@ export function loginToPortal(): Promise<void> {
 }
 
 export async function finishPortalLogin(callback: string): Promise<void> {
+  const generation = loginGeneration;
   const data = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
   const attempt = data[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
   const url = new URL(callback);
@@ -339,6 +353,9 @@ export async function finishPortalLogin(callback: string): Promise<void> {
   if (
     !attempt ||
     attempt.phase === "completed" ||
+    persistedAttemptInvalidated ||
+    terminalAttempts.has(attempt.state) ||
+    generation !== loginGeneration ||
     Date.now() - attempt.createdAt > ATTEMPT_TTL_MS ||
     url.origin !== redirect.origin ||
     url.pathname !== redirect.pathname ||
@@ -355,18 +372,23 @@ export async function finishPortalLogin(callback: string): Promise<void> {
     installation_id: await getInstallationId(),
   });
   await withAccountTransition(async () => {
-    const latest = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
-    const currentAttempt = latest[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
-    if (currentAttempt?.state !== attempt.state || currentAttempt.phase === "completed") {
-      await authRequest("logout", {}, session.session_token).catch(() => undefined);
-      throw new Error("Login canceled");
-    }
-    // Consume the callback before publication so cleanup failure cannot replay
-    // a committed login or leave its attempt looking pending.
+    // Every failure after exchange must revoke the unpublished handle, including
+    // failures while reading the attempt before it can be consumed.
     try {
+      const latest = await browser.storage.session.get(AUTH_ATTEMPT_KEY);
+      const currentAttempt = latest[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
+      if (
+        generation !== loginGeneration ||
+        currentAttempt?.state !== attempt.state ||
+        currentAttempt.phase === "completed" ||
+        terminalAttempts.has(attempt.state)
+      )
+        throw new Error("Login canceled");
+      markAttemptTerminal(attempt);
       await browser.storage.session.set({
         [AUTH_ATTEMPT_KEY]: { ...attempt, phase: "completed" },
       });
+      if (generation !== loginGeneration) throw new Error("Login canceled");
       await changeOwner(session);
     } catch (error) {
       await authRequest("logout", {}, session.session_token).catch(() => undefined);
@@ -382,7 +404,20 @@ export async function logoutFromPortal(): Promise<void> {
   loginGeneration++;
   const session = await withAccountTransition(async () => {
     const current = await getPortalSession();
-    await browser.storage.session.remove(AUTH_ATTEMPT_KEY);
+    const data = await browser.storage.session.get(AUTH_ATTEMPT_KEY).catch(() => {
+      // An unreadable attempt cannot establish custody after logout. Keep this
+      // worker fail-closed until a fresh native login persists a new attempt.
+      persistedAttemptInvalidated = true;
+      return {} as Record<string, unknown>;
+    });
+    const attempt = data[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
+    if (attempt) markAttemptTerminal(attempt);
+    // A terminal sentinel also invalidates an unreadable persisted attempt.
+    if (attempt || persistedAttemptInvalidated)
+      await browser.storage.session
+        .set({ [AUTH_ATTEMPT_KEY]: { ...attempt, phase: "completed" } })
+        .catch(() => undefined);
+    await browser.storage.session.remove(AUTH_ATTEMPT_KEY).catch(() => undefined);
     // Clear local access even if the network/portal is unavailable.
     await changeOwner(null);
     return current;
@@ -424,7 +459,7 @@ export async function portalStatus(): Promise<{
     const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
     return {
       enabled: config.enabled,
-      signedIn: !changed && signedIn,
+      signedIn: !changed && signedIn && !!session && session.expires_at * 1000 > Date.now(),
       sessionUnavailable: !changed && sessionUnavailable,
       pending:
         changed ||
@@ -479,7 +514,11 @@ async function initializePortalView(): Promise<void> {
   });
   await assertAccountReady();
   const data = await browser.storage.local.get(AUTH_OWNER_KEY);
-  if (data[AUTH_OWNER_KEY] && !(await getPortalSession())) await changeOwner(null, true);
+  if (data[AUTH_OWNER_KEY] && !(await getPortalSession())) {
+    liveAccountRevision++;
+    await changeOwner(null, true);
+    liveAccountRevision++;
+  }
 }
 
 /** Called before mounting any extension view, including after a browser restart. */

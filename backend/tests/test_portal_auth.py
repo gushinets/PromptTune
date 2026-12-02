@@ -809,7 +809,19 @@ async def test_exchange_responds_before_database_cancellation_unwinds(
 
     from app.api.v1 import auth as auth_routes
 
-    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", 0.02)
+    budget = 12345
+    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", budget)
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    timers = []
+
+    def controlled_timer(delay, callback, *args, **kwargs):
+        handle = call_later(delay, callback, *args, **kwargs)
+        if delay == budget:
+            timers.append((callback, args, handle))
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", controlled_timer)
     from contextlib import asynccontextmanager
 
     closed = asyncio.Event()
@@ -845,6 +857,9 @@ async def test_exchange_responds_before_database_cancellation_unwinds(
     request = asyncio.create_task(exchange(client))
     try:
         await asyncio.wait_for(entered.wait(), 0.5)
+        callback, args, handle = timers[0]
+        handle.cancel()
+        callback(*args)
         await asyncio.wait_for(cancelled.wait(), 0.5)
         done, _ = await asyncio.wait({request}, timeout=0.1)
         assert request in done, "HTTP response waited for database cancellation"
@@ -853,6 +868,8 @@ async def test_exchange_responds_before_database_cancellation_unwinds(
         assert not closed.is_set(), "Request must not close a session still in use"
         assert not any(key.startswith("portal:session:") for key in values)
     finally:
+        for _, _, handle in timers:
+            handle.cancel()
         release.set()
         await asyncio.wait_for(finished.wait(), 0.5)
         await request
@@ -871,7 +888,19 @@ async def test_late_redis_publication_is_removed_after_timeout_response(auth, mo
 
     from app.api.v1 import auth as auth_routes
 
-    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", 0.02)
+    budget = 12345
+    monkeypatch.setattr(auth_routes, "EXCHANGE_TIMEOUT_SECONDS", budget)
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    timers = []
+
+    def controlled_timer(delay, callback, *args, **kwargs):
+        handle = call_later(delay, callback, *args, **kwargs)
+        if delay == budget:
+            timers.append((callback, args, handle))
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", controlled_timer)
     client, _, values = auth
     redis = app.dependency_overrides[get_redis]()
     put = redis.set.side_effect
@@ -898,12 +927,17 @@ async def test_late_redis_publication_is_removed_after_timeout_response(auth, mo
     request = asyncio.create_task(exchange(client))
     try:
         await asyncio.wait_for(entered.wait(), 0.5)
+        callback, args, handle = timers[0]
+        handle.cancel()
+        callback(*args)
         response = await asyncio.wait_for(request, 0.5)
         assert response.status_code == 503
         await asyncio.wait_for(cancelled.wait(), 0.5)
         assert redis.delete.await_count >= 1
         assert not written.is_set()
     finally:
+        for _, _, handle in timers:
+            handle.cancel()
         release.set()
         await request
         await asyncio.wait_for(

@@ -235,6 +235,10 @@ class BotConfig:
                     raise ValueError(
                         "Portal URLs must be fixed HTTPS URLs without credentials or query"
                     )
+            if len(self.portal_tenant_id) > 128:
+                raise ValueError("PORTAL_TENANT_ID must not exceed 128 characters")
+            if len(self.portal_consumer_id) > 128:
+                raise ValueError("PORTAL_CONSUMER_ID must not exceed 128 characters")
             if len(self.portal_region) > 64:
                 raise ValueError("PORTAL_REGION must not exceed 64 characters")
             if urlsplit(self.portal_callback_url).path != "/v1/auth/callback":

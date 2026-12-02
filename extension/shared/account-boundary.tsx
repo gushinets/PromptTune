@@ -1,6 +1,13 @@
 import browser from "webextension-polyfill";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "./portal-session";
+import {
+  AUTH_EPOCH_KEY,
+  AUTH_TRANSITION_KEY,
+  AUTH_GUEST_RECOVERY_KEY,
+  AUTH_RECOVERY_KEY,
+  assertAccountEpoch,
+  withPortalAccountLock,
+} from "./portal-session";
 import { useT } from "./i18n";
 
 const AccountEpochContext = createContext<string | undefined>(undefined);
@@ -27,7 +34,13 @@ export function AccountBoundary({
     let mountedEpoch: string | undefined;
     setState("loading");
     const changed = (changes: Record<string, unknown>, area: string) => {
-      if (area === "local" && AUTH_EPOCH_KEY in changes) {
+      if (
+        (area === "local" &&
+          [AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY, AUTH_GUEST_RECOVERY_KEY].some(
+            (key) => key in changes,
+          )) ||
+        (area === "session" && AUTH_RECOVERY_KEY in changes)
+      ) {
         // Epoch writes are tentative until account publication (or rollback) settles.
         void withPortalAccountLock(async () => {
           if (!active || invalidated || mountedEpoch === undefined) return;
@@ -40,7 +53,9 @@ export function AccountBoundary({
             window.location.reload();
           }
         }).catch(() => {
-          // Unsettled recovery cannot establish a committed account change.
+          // Unresolved recovery must stop edits/autosave and expose AUTH_INIT retry.
+          // Settled same-epoch rollbacks pass validation and retain the editor.
+          if (active && !invalidated && mountedEpoch !== undefined) setState("error");
         });
       }
     };

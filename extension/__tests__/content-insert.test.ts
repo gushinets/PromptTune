@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import type { Message } from "@shared/messages";
+import * as analytics from "@shared/analytics";
 
 let handle: (message: Message) => Promise<unknown>;
 let focusListener: EventListener;
@@ -461,3 +462,75 @@ it("submits the hotkey-time prompt and preserves later edits during account look
   );
   expect(field.value).toBe("Draft B edited while waiting");
 });
+
+it("preserves text edited while a manual paste waits for its grant", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "original composer";
+  document.body.append(field);
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "ASSERT_ACCOUNT_EPOCH") {
+      entered();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    }
+    return { ok: true };
+  });
+  const paste = handle({ type: "PASTE_TEXT", payload: { text: "late paste", account_epoch: "" } });
+  await waiting;
+  field.value = "new user edit";
+  release();
+  expect(await paste).toEqual({ success: false });
+  expect(field.value).toBe("new user edit");
+});
+
+it.each(["current", "changed"])(
+  "handles exhausted quota for an edited composer with %s account",
+  async (account) => {
+    const track = vi.spyOn(analytics, "trackEvent").mockResolvedValue(undefined);
+    let assertions = 0;
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "command original";
+    document.body.append(field);
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const message = raw as Message;
+      if (message.type === "ASSERT_ACCOUNT_EPOCH") {
+        assertions++;
+        return { ok: account !== "changed" || assertions < 2 };
+      }
+      if (message.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (message.type === "IMPROVE_REQUEST") {
+        field.value = "new user edit";
+        return {
+          request_id: "last",
+          improved_text: "uninserted result",
+          account_epoch: "",
+          rate_limit: {
+            remaining: 0,
+            total: 50,
+            exhausted: true,
+            pending_improvements: 0,
+            per_day_remaining: 0,
+            per_day_total: 50,
+            per_minute_remaining: 9,
+            per_minute_total: 10,
+          },
+        };
+      }
+      return { ok: true };
+    });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    expect(field.value).toBe("new user edit");
+    const showQuota = expect.objectContaining({ type: "SHOW_QUOTA" });
+    if (account === "current") expect(browser.runtime.sendMessage).toHaveBeenCalledWith(showQuota);
+    else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(showQuota);
+    expect(track).not.toHaveBeenCalled();
+  },
+);

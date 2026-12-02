@@ -59,6 +59,7 @@ async def test_callback_serves_hardened_fragment_relay(callback_client):
     assert "connect-src 'self'" in policy
     assert "script-src 'nonce-" in policy
     assert "one-time-code" not in response.text
+    assert "Close this sign-in window, then try signing in again" in response.text
 
 
 async def test_callback_does_not_accept_legacy_query_secrets(callback_client):

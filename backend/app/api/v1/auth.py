@@ -148,7 +148,7 @@ async def callback(request: Request):
     })().catch(fail);
   } catch (_) { fail(); }
   function fail() {
-    document.getElementById('status').textContent = 'Sign in could not be completed. Please try again.';
+    document.getElementById('status').textContent = 'Sign in could not be completed. Close this sign-in window, then try signing in again.';
   }
 })();
 </script></body></html>""".replace("NONCE", nonce)

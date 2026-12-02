@@ -183,3 +183,18 @@ def test_portal_region_rejects_over_database_column_limit(monkeypatch):
     config.portal_region = "r" * 65
     with pytest.raises(ValueError, match="PORTAL_REGION"):
         config.validate()
+
+
+@pytest.mark.parametrize("field", ["portal_tenant_id", "portal_consumer_id"])
+def test_portal_identity_scope_accepts_database_column_limit(monkeypatch, field):
+    config = _local_portal(monkeypatch)
+    setattr(config, field, "s" * 128)
+    config.validate()
+
+
+@pytest.mark.parametrize("field", ["portal_tenant_id", "portal_consumer_id"])
+def test_portal_identity_scope_rejects_over_database_column_limit(monkeypatch, field):
+    config = _local_portal(monkeypatch)
+    setattr(config, field, "s" * 129)
+    with pytest.raises(ValueError, match=field.upper()):
+        config.validate()

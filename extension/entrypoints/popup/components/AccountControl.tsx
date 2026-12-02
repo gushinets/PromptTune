@@ -97,7 +97,7 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
       const result = (await browser.runtime.sendMessage({ type })) as { ok?: boolean } | undefined;
       if (!mounted.current) return;
       if (!result?.ok) setFailed(type);
-      await refresh();
+      await refresh().catch(() => undefined);
     } catch {
       if (mounted.current) setFailed(type);
     } finally {
