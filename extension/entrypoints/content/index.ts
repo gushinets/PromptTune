@@ -103,16 +103,19 @@ export default defineContentScript({
             }
             return;
           }
-          if (!canInsertIntoField(field)) return;
+          if (!canInsertIntoField(field) || typeof msg.account_epoch !== "string") return;
+          // The command binds custody before dispatch; never obtain a new owner
+          // for composer text already captured when this listener runs.
+          const submittedEpoch = msg.account_epoch;
           const text = adapter.getText(field);
           if (!text.trim()) return;
-          const account = (await browser.runtime.sendMessage({ type: "GET_ACCOUNT_EPOCH" })) as
-            | { account_epoch?: string }
-            | undefined;
+          const account = (await browser.runtime.sendMessage({
+            type: "GET_ACCOUNT_EPOCH",
+            account_epoch: submittedEpoch,
+          })) as { account_epoch?: string } | undefined;
           throwIfBackgroundFailed(account);
-          if (typeof account?.account_epoch !== "string")
+          if (account?.account_epoch !== submittedEpoch)
             throw new Error("Account state unavailable");
-          const submittedEpoch = account.account_epoch;
           if (!canInsertIntoField(field)) return;
 
           let response: unknown;

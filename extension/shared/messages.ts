@@ -33,7 +33,7 @@ export type Message =
     }
   | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string } }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
-  | { type: "GET_ACCOUNT_EPOCH" }
+  | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
   | { type: "GET_LIMITS" }
@@ -56,7 +56,7 @@ export type Message =
     }
   | { type: "PASTE_TEXT"; payload: { text: string; account_epoch: string } }
   | { type: "OPEN_AND_PASTE"; payload: { url: string; text: string; account_epoch: string } }
-  | { type: "IMPROVE_ACTIVE_FIELD" }
+  | { type: "IMPROVE_ACTIVE_FIELD"; account_epoch: string }
   | { type: "TRACK_EVENT"; payload: AnalyticsTrackPayload }
   | { type: "TRACK_EVENTS"; payload: { events: AnalyticsTrackPayload[] } }
   | { type: "FLUSH_ANALYTICS" };

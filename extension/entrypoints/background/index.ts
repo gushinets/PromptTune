@@ -586,12 +586,11 @@ export default defineBackground(() => {
       }
 
       case "GET_ACCOUNT_EPOCH": {
-        // Text is already captured by the command. Do not relabel it across
-        // a live account change while preparing cold-start guest ownership.
-        const epoch = await preparePortalSelection();
+        // Validate the command's original custody across the content/worker hop.
         return withPortalAccountLock(async () => {
-          await assertAccountEpoch(epoch);
-          return { account_epoch: epoch };
+          if (typeof msg.account_epoch !== "string") throw new Error("Account state unavailable");
+          await assertAccountEpoch(msg.account_epoch);
+          return { account_epoch: msg.account_epoch };
         });
       }
 
@@ -805,9 +804,19 @@ export default defineBackground(() => {
 
   browser.commands.onCommand.addListener(async (command) => {
     if (command === "improve-active-field") {
-      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-      if (tab?.id) {
-        browser.tabs.sendMessage(tab.id, { type: "IMPROVE_ACTIVE_FIELD" });
+      try {
+        // Recover cold-start guest ownership before content captures composer text.
+        const epoch = await preparePortalSelection();
+        const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+        if (tab?.id) {
+          await withPortalAccountLock(() => assertAccountEpoch(epoch));
+          await browser.tabs.sendMessage(tab.id, {
+            type: "IMPROVE_ACTIVE_FIELD",
+            account_epoch: epoch,
+          });
+        }
+      } catch {
+        // Account custody can change while dispatching or validating the command.
       }
     }
   });

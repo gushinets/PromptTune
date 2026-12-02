@@ -414,7 +414,7 @@ it.each(["queued", "pre-marker"])(
     expect(local.portal_auth_transition).toBeFalsy();
     const handler = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
     const custody = Promise.resolve(
-      handler({ type: "GET_ACCOUNT_EPOCH" }, {} as never, vi.fn()),
+      handler({ type: "GET_ACCOUNT_EPOCH", account_epoch: "epoch-a" }, {} as never, vi.fn()),
     ).then(
       () => false,
       () => true,

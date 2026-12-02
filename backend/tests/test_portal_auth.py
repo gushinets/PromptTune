@@ -306,11 +306,22 @@ async def test_rejected_portal_code_cannot_be_retried(auth, mock_db):
 
 
 @pytest.mark.parametrize(
-    "expiry", [0, -1, True, "3600", None, "2030-01-01T00:00:00", "2030-01-01T03:00:00+03:00"]
+    "expiry",
+    [
+        0,
+        -1,
+        True,
+        "3600",
+        None,
+        "2030-01-01T00:00:00",
+        "2030-01-01T03:00:00+03:00",
+        "20300101T000000Z",
+        "2030-01-01T00:00Z",
+    ],
 )
 async def test_invalid_portal_expiry_does_not_create_session(auth, mock_db, expiry):
     client, portal, values = auth
-    portal.side_effect = [delegated_response(expires_at=expiry)]
+    portal.side_effect = [delegated_response(expires_at=expiry), introspection_response()]
     await start(client)
     assert (await exchange(client)).status_code == 502
     assert not any(key.startswith("portal:session:") for key in values)
@@ -1101,6 +1112,13 @@ async def test_portal_refusal_classification_uses_only_definitive_operation_code
         {"valid_until": None},
         {"valid_until": "private-malformed-date"},
         {"valid_until": "2099-01-01T00:00:00+01:00"},
+        {"valid_until": "19700101T000000Z"},
+        {"valid_until": "20990101T000000Z"},
+        {"valid_until": "1970-01-01T00:00Z"},
+        {"valid_until": "2099-01-01T000000Z"},
+        {"valid_until": "1970-01-01T00:00:00,123Z"},
+        {"valid_until": "2099-01-01T00:00:00-00:00"},
+        {"valid_until": "2099-01-01T00:00:00+00:00:00"},
     ],
 )
 async def test_malformed_success_envelope_preserves_handle_until_recovery(
@@ -1135,3 +1153,26 @@ async def test_malformed_success_envelope_preserves_handle_until_recovery(
     malformed = False
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
     assert values[session_key(handle)] == original_record
+
+
+@pytest.mark.parametrize(
+    "deadline",
+    [
+        "2099-01-01T00:00:00Z",
+        "2099-01-01T00:00:00.123Z",
+        "2099-01-01T00:00:00+00:00",
+        "2099-01-01T00:00:00.123+00:00",
+    ],
+)
+async def test_valid_utc_timestamp_forms_create_and_validate_session(auth, deadline):
+    client, portal, _ = auth
+    portal.side_effect = [
+        delegated_response(expires_at=deadline),
+        introspection_response(valid_until=deadline),
+        introspection_response(valid_until=deadline),
+    ]
+    await start(client)
+    response = await exchange(client)
+    assert response.status_code == 200
+    headers = {"Authorization": f"Bearer {response.json()['session_token']}"}
+    assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200

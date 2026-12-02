@@ -262,7 +262,11 @@ it("starts the first hotkey request as guest after browser session storage was r
       text: async () => JSON.stringify({ detail: "Monthly improvement quota exhausted" }),
     };
   });
-  const prepared = (await handle({ type: "GET_ACCOUNT_EPOCH" })) as { account_epoch: string };
+  const { preparePortalSelection } = await import("@shared/portal-auth");
+  const epoch = await preparePortalSelection();
+  const prepared = (await handle({ type: "GET_ACCOUNT_EPOCH", account_epoch: epoch })) as {
+    account_epoch: string;
+  };
   const response = (await handle({
     type: "IMPROVE_REQUEST",
     payload: { text: "first hotkey after restart", account_epoch: prepared.account_epoch },

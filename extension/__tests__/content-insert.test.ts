@@ -43,7 +43,7 @@ it.each(["password", "email"])(
         throw new Error("Monthly improvement quota exhausted");
       return { ok: true };
     });
-    await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
     expect(browser.runtime.sendMessage).not.toHaveBeenCalled();
     expect(field.value).toBe("fake-sensitive-value@example.com");
   },
@@ -263,7 +263,7 @@ it.each([0, 1])(
         };
       return { ok: true };
     });
-    await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
     expect(field.value).toBe("Inserted last result");
     const call = expect.objectContaining({ type: "SHOW_QUOTA" });
     if (pending === 0) expect(browser.runtime.sendMessage).toHaveBeenCalledWith(call);
@@ -283,7 +283,7 @@ it("routes an exhausted hotkey attempt to quota UI without changing the field", 
       throw new Error("API 429: Monthly improvement quota exhausted");
     return { ok: true };
   });
-  await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   expect(field.value).toBe("Existing result");
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
     expect.objectContaining({ type: "SHOW_QUOTA" }),
@@ -311,7 +311,7 @@ it.each([
       };
     return { ok: true };
   });
-  const work = handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  const work = handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   if (status === 502) await expect(work).rejects.toMatchObject({ status: 502 });
   else await work;
   expect(field.value).toBe("Existing prompt");
@@ -356,7 +356,7 @@ it.each(["changed", "transitioning"])(
       }
       return { ok: true };
     });
-    await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "account-a" });
     expect(field.value).toBe("original");
   },
 );
@@ -448,7 +448,7 @@ it("submits the hotkey-time prompt and preserves later edits during account look
       return { request_id: "command-a", improved_text: "Improved A", account_epoch: "" };
     return { ok: true };
   });
-  const improve = handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  const improve = handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   await waiting;
   field.value = "Draft B edited while waiting";
   release();

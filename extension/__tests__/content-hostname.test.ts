@@ -67,7 +67,7 @@ it.each(hosts)("hotkey on %s sends goal %s and inserts the result", async (hostn
     if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     return { request_id: "hostname-test", improved_text: "Improved prompt" };
   });
-  await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
     type: "IMPROVE_REQUEST",
     payload: expect.objectContaining({ text: "Original prompt", goal, site: location.hostname }),
@@ -85,7 +85,7 @@ it.each(hosts)("quota handoff on %s preserves goal %s", async (hostname, goal) =
     }
     return undefined;
   });
-  await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
     type: "SHOW_QUOTA",
     payload: { original: "Original prompt", goal, account_epoch: "" },
