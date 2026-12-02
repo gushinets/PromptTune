@@ -5,6 +5,7 @@ export const AUTH_OWNER_KEY = "portal_auth_owner";
 export const AUTH_EPOCH_KEY = "portal_auth_epoch";
 export const AUTH_TRANSITION_KEY = "portal_auth_transition";
 export const AUTH_RECOVERY_KEY = "portal_auth_recovery";
+export const AUTH_GUEST_RECOVERY_KEY = "portal_auth_guest_recovery";
 export const AUTH_ATTEMPT_KEY = "portal_auth_attempt";
 
 export interface PortalIdentity {
@@ -67,6 +68,8 @@ export async function assertAccountReady(): Promise<void> {
   const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
   const recovery = saved[AUTH_RECOVERY_KEY] as { phase?: unknown } | undefined;
   if (recovery?.phase === "pending") throw new Error("Account recovery required");
-  const data = await browser.storage.local.get(AUTH_TRANSITION_KEY);
-  if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
+  const data = await browser.storage.local.get([AUTH_TRANSITION_KEY, AUTH_GUEST_RECOVERY_KEY]);
+  const guest = data[AUTH_GUEST_RECOVERY_KEY] as { phase?: unknown } | undefined;
+  if (data[AUTH_TRANSITION_KEY] || guest?.phase === "pending")
+    throw new Error("Account recovery required");
 }

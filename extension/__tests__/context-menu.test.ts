@@ -162,6 +162,53 @@ it("rejects private selections without persisting or opening their text", async 
   );
 });
 
+it.each(["marker", "pending recovery"])(
+  "opens the private-selection explanation during %s without changing account recovery",
+  async (stage) => {
+    vi.mocked(browser.storage.local.get).mockResolvedValue({
+      portal_auth_owner: "account-a",
+      portal_auth_epoch: "epoch-a",
+      portal_auth_transition: stage === "marker",
+    });
+    vi.mocked(browser.storage.session.get).mockResolvedValue({
+      portal_auth_recovery:
+        stage === "pending recovery"
+          ? {
+              phase: "pending",
+              session: null,
+              owner: "account-a",
+              epoch: "epoch-a",
+              browserSession: "session-a",
+              transient: { optimizer_draft_private: { original: "Previous private draft" } },
+            }
+          : undefined,
+    });
+    const clicked = vi.mocked(browser.contextMenus.onClicked.addListener).mock.calls.at(-1)![0];
+    vi.mocked(browser.storage.local.set).mockClear();
+    vi.mocked(browser.storage.local.remove).mockClear();
+    vi.mocked(browser.storage.session.set).mockClear();
+    vi.mocked(browser.storage.session.remove).mockClear();
+
+    await clicked(
+      { menuItemId: "optimize-selection", selectionText: "Confidential private prompt" } as never,
+      { id: 88, incognito: true } as never,
+    );
+
+    expect(browser.windows.create).toHaveBeenCalledExactlyOnceWith({
+      url: "popup.html?privateSelectionBlocked=1",
+      incognito: false,
+      type: "popup",
+      width: 380,
+      height: 320,
+    });
+    expect(browser.storage.local.set).not.toHaveBeenCalled();
+    expect(browser.storage.local.remove).not.toHaveBeenCalled();
+    expect(browser.storage.session.set).not.toHaveBeenCalled();
+    expect(browser.storage.session.remove).not.toHaveBeenCalled();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalled();
+  },
+);
+
 it("refuses an expired selection and deletes the abandoned payload", async () => {
   const { readSelection } = await import("../shared/selection");
   vi.mocked(browser.storage.local.get).mockResolvedValueOnce({

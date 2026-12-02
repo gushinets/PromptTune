@@ -710,7 +710,7 @@ it.each(["transport", "publication lock"])(
   },
 );
 
-it.each(["credentials", "nonce", "publication"])(
+it.each(["credentials", "nonce", "publication", "commit", "durable commit"])(
   "rolls back a login expiring during the final %s write",
   async (stage) => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_999);
@@ -733,16 +733,21 @@ it.each(["credentials", "nonce", "publication"])(
       await sessionWrite(values);
       if (
         (stage === "credentials" && AUTH_SESSION_KEY in values) ||
-        (stage === "nonce" && "optimizer_browser_session" in values)
+        (stage === "nonce" && "optimizer_browser_session" in values) ||
+        (stage === "commit" &&
+          (values.portal_auth_recovery as { phase?: string } | undefined)?.phase === "committed")
       )
         expire();
     });
     vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
       await localWrite(values);
       if (
-        stage === "publication" &&
-        typeof values.portal_auth_owner === "string" &&
-        values.portal_auth_transition === false
+        (stage === "publication" &&
+          typeof values.portal_auth_owner === "string" &&
+          values.portal_auth_transition === false) ||
+        (stage === "durable commit" &&
+          (values.portal_auth_guest_recovery as { phase?: string } | undefined)?.phase ===
+            "committed")
       )
         expire();
     });
@@ -782,64 +787,82 @@ it.each(["credentials", "nonce", "publication"])(
   },
 );
 
-it("recovers a failed expiry rollback even after publication cleared its marker", async () => {
-  const { preparePortalView } = await import("@shared/portal-auth");
-  const { assertAccountEpoch, AUTH_RECOVERY_KEY } = await import("@shared/portal-session");
-  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_999);
-  const draft = { original: "guest private draft", accountEpoch: "guest-epoch" };
-  local.portal_auth_epoch = "guest-epoch";
-  local.optimizer_draft_kept = draft;
-  stored.optimizer_browser_session = "previous-browser-session";
-  const attempt = await createPkceAttempt();
-  stored[AUTH_ATTEMPT_KEY] = attempt;
-  const write = vi.mocked(browser.storage.local.set).getMockImplementation()!;
-  let published = false;
-  let failedRestore = false;
-  vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
-    if (published && !failedRestore && values.optimizer_draft_kept) {
-      failedRestore = true;
-      throw new Error("Temporary storage failure during rollback");
-    }
-    await write(values);
-    if (typeof values.portal_auth_owner === "string" && values.portal_auth_transition === false) {
-      published = true;
-      clock.mockReturnValue(1_001_001);
-    }
-  });
-  request.mockImplementation(
-    async (url: string) =>
-      new Response(
-        JSON.stringify(
-          url.endsWith("/exchange")
-            ? { session_token: "expired-handle", identity, expires_at: 1001 }
-            : {},
+it.each(["publication", "commit", "durable commit"])(
+  "recovers a failed expiry rollback after %s cleared its marker",
+  async (stage) => {
+    const { preparePortalView } = await import("@shared/portal-auth");
+    const { assertAccountEpoch, AUTH_RECOVERY_KEY } = await import("@shared/portal-session");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_999);
+    const draft = { original: "guest private draft", accountEpoch: "guest-epoch" };
+    local.portal_auth_epoch = "guest-epoch";
+    local.optimizer_draft_kept = draft;
+    stored.optimizer_browser_session = "previous-browser-session";
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    const write = vi.mocked(browser.storage.local.set).getMockImplementation()!;
+    let published = false;
+    let failedRestore = false;
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      if (published && !failedRestore && values.optimizer_draft_kept) {
+        failedRestore = true;
+        throw new Error("Temporary storage failure during rollback");
+      }
+      await write(values);
+      if (typeof values.portal_auth_owner === "string" && values.portal_auth_transition === false) {
+        published = true;
+        if (stage === "publication") clock.mockReturnValue(1_001_001);
+      }
+      if (
+        stage === "durable commit" &&
+        (values.portal_auth_guest_recovery as { phase?: string } | undefined)?.phase === "committed"
+      )
+        clock.mockReturnValue(1_001_001);
+    });
+    const writeSession = vi.mocked(browser.storage.session.set).getMockImplementation()!;
+    vi.mocked(browser.storage.session.set).mockImplementation(async (values) => {
+      await writeSession(values);
+      if (
+        stage === "commit" &&
+        (values[AUTH_RECOVERY_KEY] as { phase?: string } | undefined)?.phase === "committed"
+      )
+        clock.mockReturnValue(1_001_001);
+    });
+    request.mockImplementation(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url.endsWith("/exchange")
+              ? { session_token: "expired-handle", identity, expires_at: 1001 }
+              : {},
+          ),
+          { status: 200 },
         ),
-        { status: 200 },
-      ),
-  );
-  try {
-    await expect(
-      finishPortalLogin(
-        `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
-      ),
-    ).rejects.toThrow("expired");
-    expect(failedRestore).toBe(true);
-    expect(stored[AUTH_RECOVERY_KEY]).toBeDefined();
-    const blocked = await assertAccountEpoch(String(local.portal_auth_epoch)).then(
-      () => false,
-      () => true,
     );
-    await preparePortalView();
-    expect(local.optimizer_draft_kept).toEqual(draft);
-    expect(local.portal_auth_epoch).toBe("guest-epoch");
-    expect(local.portal_auth_owner).toBeNull();
-    expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
-    expect(stored[AUTH_RECOVERY_KEY]).toBeUndefined();
-    expect(blocked).toBe(true);
-  } finally {
-    clock.mockRestore();
-  }
-});
+    try {
+      await expect(
+        finishPortalLogin(
+          `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+        ),
+      ).rejects.toThrow("expired");
+      expect(failedRestore).toBe(true);
+      expect(stored[AUTH_RECOVERY_KEY]).toBeDefined();
+      const blocked = await assertAccountEpoch(String(local.portal_auth_epoch)).then(
+        () => false,
+        () => true,
+      );
+      if (stage === "durable commit") stored = {};
+      await preparePortalView();
+      expect(local.optimizer_draft_kept).toEqual(draft);
+      expect(local.portal_auth_epoch).toBe("guest-epoch");
+      expect(local.portal_auth_owner).toBeNull();
+      expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+      expect(stored[AUTH_RECOVERY_KEY]).toBeUndefined();
+      expect(blocked).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
 
 it("does not replay the previous account after successful publication journal cleanup fails", async () => {
   const { preparePortalView } = await import("@shared/portal-auth");
@@ -983,3 +1006,130 @@ it.each(["success", "expires during credentials"])(
     }
   },
 );
+
+it.each(["credentials", "commit"])(
+  "recovers guest work after browser restart during %s publication",
+  async (stage) => {
+    const { preparePortalView } = await import("@shared/portal-auth");
+    const { AUTH_RECOVERY_KEY } = await import("@shared/portal-session");
+    const draft = { original: "guest work before restart", accountEpoch: "guest-epoch" };
+    local.portal_auth_epoch = "guest-epoch";
+    local.optimizer_draft_kept = draft;
+    stored.optimizer_browser_session = "old-browser-nonce";
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    const write = vi.mocked(browser.storage.session.set).getMockImplementation()!;
+    let crashState: Record<string, unknown> | undefined;
+    vi.mocked(browser.storage.session.set).mockImplementation(async (values) => {
+      if (
+        !crashState &&
+        ((stage === "credentials" && AUTH_SESSION_KEY in values) ||
+          (stage === "commit" &&
+            (values[AUTH_RECOVERY_KEY] as { phase?: string } | undefined)?.phase === "committed"))
+      ) {
+        crashState = structuredClone(local);
+        throw new Error("Simulated browser shutdown");
+      }
+      await write(values);
+    });
+    request.mockImplementation(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url.endsWith("/exchange")
+              ? {
+                  session_token: "new-secret-handle",
+                  identity,
+                  expires_at: Date.now() / 1000 + 3600,
+                }
+              : {},
+          ),
+          { status: 200 },
+        ),
+    );
+    await expect(
+      finishPortalLogin(
+        `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+      ),
+    ).rejects.toThrow("Simulated browser shutdown");
+    expect(crashState).toBeDefined();
+    local = crashState!;
+    stored = {}; // Chrome browser restart clears storage.session, unlike worker suspension.
+    const durable = Object.entries(local).find(
+      ([key]) => key === "portal_auth_guest_recovery",
+    )?.[1];
+    expect(durable).toBeDefined();
+    expect(JSON.stringify(durable)).not.toContain("session_token");
+    expect(JSON.stringify(durable)).not.toContain("new-secret-handle");
+    await preparePortalView();
+    expect(local.optimizer_draft_kept).toEqual(draft);
+    expect(local.portal_auth_epoch).toBe("guest-epoch");
+    expect(local.portal_auth_owner).toBeNull();
+    expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+    expect(stored.optimizer_browser_session).not.toBe("old-browser-nonce");
+  },
+);
+
+it("does not block or replay a completed restoration when journal deletion fails", async () => {
+  const { preparePortalView } = await import("@shared/portal-auth");
+  const { assertAccountEpoch, AUTH_RECOVERY_KEY } = await import("@shared/portal-session");
+  stored[AUTH_RECOVERY_KEY] = {
+    phase: "pending",
+    session: null,
+    owner: null,
+    epoch: "guest-epoch",
+    browserSession: "browser",
+    transient: {
+      optimizer_draft_kept: { original: "old guest draft", accountEpoch: "guest-epoch" },
+    },
+  };
+  local.portal_auth_transition = true;
+  const remove = vi.mocked(browser.storage.session.remove).getMockImplementation()!;
+  vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+    if ([keys].flat().includes(AUTH_RECOVERY_KEY)) throw new Error("Cleanup unavailable");
+    await remove(keys);
+  });
+  await preparePortalView();
+  await expect(assertAccountEpoch("guest-epoch")).resolves.toBeUndefined();
+  expect(stored[AUTH_RECOVERY_KEY]).toMatchObject({ phase: "restored" });
+  local.optimizer_draft_kept = {
+    original: "newer edit after recovery",
+    accountEpoch: "guest-epoch",
+  };
+  await preparePortalView();
+  expect(local.optimizer_draft_kept).toMatchObject({ original: "newer edit after recovery" });
+});
+
+it("does not replay a committed durable guest backup after cleanup failure and browser restart", async () => {
+  const { preparePortalView } = await import("@shared/portal-auth");
+  const { AUTH_GUEST_RECOVERY_KEY } = await import("@shared/portal-session");
+  local.portal_auth_epoch = "guest-epoch";
+  local.optimizer_draft_kept = { original: "obsolete guest draft", accountEpoch: "guest-epoch" };
+  const attempt = await createPkceAttempt();
+  stored[AUTH_ATTEMPT_KEY] = attempt;
+  const remove = vi.mocked(browser.storage.local.remove).getMockImplementation()!;
+  vi.mocked(browser.storage.local.remove).mockImplementation(async (keys) => {
+    if ([keys].flat().includes(AUTH_GUEST_RECOVERY_KEY)) throw new Error("Cleanup unavailable");
+    await remove(keys);
+  });
+  request.mockImplementation(
+    async (url: string) =>
+      new Response(
+        JSON.stringify(
+          url.endsWith("/exchange")
+            ? { session_token: "accepted-handle", identity, expires_at: Date.now() / 1000 + 3600 }
+            : {},
+        ),
+        { status: 200 },
+      ),
+  );
+  await finishPortalLogin(
+    `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+  );
+  expect(local[AUTH_GUEST_RECOVERY_KEY]).toMatchObject({ phase: "committed" });
+  expect(JSON.stringify(local[AUTH_GUEST_RECOVERY_KEY])).not.toContain("obsolete guest draft");
+  stored = {};
+  await preparePortalView();
+  expect(local.optimizer_draft_kept).toBeUndefined();
+  expect(local.portal_auth_owner).toBeNull();
+});

@@ -489,7 +489,8 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener(async (info, tab) => {
     if (info.menuItemId !== SELECTION_MENU_ID || !info.selectionText?.trim()) return;
     try {
-      const accountEpoch = await preparePortalSelection();
+      // Private clicks only open an explanation and never hand text to account storage.
+      const accountEpoch = tab?.incognito ? undefined : await preparePortalSelection();
       await openSelection(info.selectionText, tab?.id, tab?.incognito ?? false, accountEpoch);
     } catch (error) {
       console.error("Could not open Prompt Optimizer", error);

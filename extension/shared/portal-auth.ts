@@ -10,6 +10,7 @@ import {
 import {
   AUTH_ATTEMPT_KEY,
   AUTH_RECOVERY_KEY,
+  AUTH_GUEST_RECOVERY_KEY,
   AUTH_TRANSITION_KEY,
   AUTH_EPOCH_KEY,
   AUTH_OWNER_KEY,
@@ -77,11 +78,19 @@ function withAccountTransition<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 interface AccountRecovery {
-  phase?: "pending" | "committed";
+  phase?: "pending" | "committed" | "restored";
+  guestRecoveryId?: string;
   session: PortalSession | null;
   owner: string | null;
   epoch: string;
   browserSession: string;
+  transient?: Record<string, unknown>;
+}
+
+interface GuestRecovery {
+  id: string;
+  phase: "pending" | "committed" | "restored";
+  epoch?: string;
   transient?: Record<string, unknown>;
 }
 
@@ -95,8 +104,15 @@ async function restoreAccount(previous: AccountRecovery): Promise<void> {
     [AUTH_OWNER_KEY]: previous.owner,
     [AUTH_EPOCH_KEY]: previous.epoch,
     [AUTH_TRANSITION_KEY]: false,
+    ...(previous.guestRecoveryId
+      ? { [AUTH_GUEST_RECOVERY_KEY]: { id: previous.guestRecoveryId, phase: "restored" } }
+      : {}),
   });
+  // Restoration is complete even if best-effort journal deletion later fails.
+  await browser.storage.session.set({ [AUTH_RECOVERY_KEY]: { ...previous, phase: "restored" } });
   await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
+  if (previous.guestRecoveryId)
+    await browser.storage.local.remove(AUTH_GUEST_RECOVERY_KEY).catch(() => undefined);
 }
 
 // Native context-menu text is already captured when the background receives it.
@@ -118,7 +134,9 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
     return await withPortalAccountLock(() =>
       withOptimizerStorageLock(async () => {
         const data = await browser.storage.local.get(null);
-        if (data[AUTH_TRANSITION_KEY]) throw new Error("Account recovery required");
+        const guestPending = data[AUTH_GUEST_RECOVERY_KEY] as GuestRecovery | undefined;
+        if (data[AUTH_TRANSITION_KEY] || guestPending?.phase === "pending")
+          throw new Error("Account recovery required");
         const sessionData = await browser.storage.session.get([
           AUTH_SESSION_KEY,
           AUTH_RECOVERY_KEY,
@@ -158,11 +176,27 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
           browserSession:
             (sessionData.optimizer_browser_session as string | undefined) ?? crypto.randomUUID(),
         };
+        // Only anonymous guest work needs a durable backup; never copy credentials
+        // or authenticated-account recovery records into storage.local.
+        if (session && previous.owner === null) previous.guestRecoveryId = crypto.randomUUID();
         await browser.storage.session.set({
           [AUTH_RECOVERY_KEY]: { ...previous, phase: "pending" },
         });
-        // A failed/crashed publication must block both credentials and library access.
-        await browser.storage.local.set({ [AUTH_TRANSITION_KEY]: true });
+        // Persist guest work before its first destructive write. The public marker
+        // and backup are written together, so a browser restart can recover safely.
+        await browser.storage.local.set({
+          [AUTH_TRANSITION_KEY]: true,
+          ...(previous.guestRecoveryId
+            ? {
+                [AUTH_GUEST_RECOVERY_KEY]: {
+                  id: previous.guestRecoveryId,
+                  phase: "pending",
+                  epoch: previous.epoch,
+                  transient: previous.transient,
+                },
+              }
+            : {}),
+        });
         try {
           if (!sameOwner && sensitive.length) await browser.storage.local.remove(sensitive);
           if (session) {
@@ -186,12 +220,41 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
           await browser.storage.session.set({
             [AUTH_RECOVERY_KEY]: { ...previous, phase: "committed" },
           });
+          assertLiveSession(session);
+          // Guest publication also requires a durable commit. Drop the payload
+          // atomically; committed leftovers must never replay old work.
+          if (previous.guestRecoveryId)
+            await browser.storage.local.set({
+              [AUTH_GUEST_RECOVERY_KEY]: { id: previous.guestRecoveryId, phase: "committed" },
+            });
+          assertLiveSession(session);
         } catch (error) {
-          // If rollback also fails, retain the marker/journal for AUTH_INIT recovery.
+          // An expiry check can fail after a commit acknowledgment. Re-arm recovery
+          // before compensating writes so a failed rollback remains discoverable.
+          await browser.storage.local
+            .set({
+              [AUTH_TRANSITION_KEY]: true,
+              ...(previous.guestRecoveryId
+                ? {
+                    [AUTH_GUEST_RECOVERY_KEY]: {
+                      id: previous.guestRecoveryId,
+                      phase: "pending",
+                      epoch: previous.epoch,
+                      transient: previous.transient,
+                    },
+                  }
+                : {}),
+            })
+            .catch(() => undefined);
+          await browser.storage.session
+            .set({ [AUTH_RECOVERY_KEY]: { ...previous, phase: "pending" } })
+            .catch(() => undefined);
           await restoreAccount(previous).catch(() => undefined);
           throw error;
         }
         await browser.storage.session.remove(AUTH_RECOVERY_KEY).catch(() => undefined);
+        if (previous.guestRecoveryId)
+          await browser.storage.local.remove(AUTH_GUEST_RECOVERY_KEY).catch(() => undefined);
       }),
     );
   } finally {
@@ -322,7 +385,30 @@ async function initializePortalView(): Promise<void> {
     const status = await browser.storage.local.get(AUTH_TRANSITION_KEY);
     const saved = await browser.storage.session.get(AUTH_RECOVERY_KEY);
     const recovery = saved[AUTH_RECOVERY_KEY] as AccountRecovery | undefined;
-    if (status[AUTH_TRANSITION_KEY] || recovery?.phase === "pending") {
+    const guestData = await browser.storage.local.get(AUTH_GUEST_RECOVERY_KEY);
+    const guest = guestData[AUTH_GUEST_RECOVERY_KEY] as GuestRecovery | undefined;
+    if (guest?.phase === "pending") {
+      if (
+        typeof guest.id !== "string" ||
+        typeof guest.epoch !== "string" ||
+        !guest.transient ||
+        typeof guest.transient !== "object" ||
+        Array.isArray(guest.transient)
+      )
+        throw new Error("Account recovery required");
+      await restoreAccount(
+        recovery?.guestRecoveryId === guest.id
+          ? recovery
+          : {
+              session: null,
+              owner: null,
+              epoch: guest.epoch,
+              browserSession: crypto.randomUUID(),
+              transient: guest.transient,
+              guestRecoveryId: guest.id,
+            },
+      );
+    } else if (status[AUTH_TRANSITION_KEY] || recovery?.phase === "pending") {
       await restoreAccount(
         recovery ?? {
           session: null,
