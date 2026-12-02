@@ -10,7 +10,7 @@ import {
   preparePortalView,
   preparePortalSelection,
 } from "@shared/portal-auth";
-import { assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
+import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
@@ -73,6 +73,7 @@ export default defineBackground(() => {
   const registerInstallation = createInstallationRegistrar();
   const retryInstallationRegistration = () => registerInstallation().catch(() => undefined);
   const pendingRequests = new Map<string, AbortController>();
+  const pendingRequestEpochs = new Map<string, string>();
   const requestOwners = new Map<string, { controller: AbortController; started: boolean }>();
 
   browser.runtime.onConnect.addListener((port) => {
@@ -517,9 +518,20 @@ export default defineBackground(() => {
             return { ok: true };
           }
           if (msg.type === "AUTH_STATUS") return await portalStatus();
-          for (const request of pendingRequests.values()) request.abort();
-          if (msg.type === "AUTH_LOGIN") await loginToPortal();
-          else await logoutFromPortal();
+          if (msg.type === "AUTH_LOGIN") {
+            await loginToPortal();
+            await withPortalAccountLock(async () => {
+              const data = await browser.storage.local.get(AUTH_EPOCH_KEY);
+              const epoch = data[AUTH_EPOCH_KEY] ?? "";
+              // Requests begun under the newly published owner remain live.
+              for (const [id, request] of pendingRequests) {
+                if (pendingRequestEpochs.get(id) !== epoch) request.abort();
+              }
+            });
+          } else {
+            for (const request of pendingRequests.values()) request.abort();
+            await logoutFromPortal();
+          }
           return { ok: true };
         } catch {
           return { ok: false };
@@ -604,6 +616,7 @@ export default defineBackground(() => {
         const controller = owner?.controller ?? new AbortController();
         pendingRequests.set(requestKey, controller);
         const authEpoch = msg.payload.account_epoch ?? "";
+        pendingRequestEpochs.set(requestKey, authEpoch);
         try {
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
@@ -677,7 +690,8 @@ export default defineBackground(() => {
             );
 
             controller.signal.throwIfAborted();
-            await assertAccountEpoch(authEpoch);
+            await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
+            controller.signal.throwIfAborted();
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at = Date.now();
             if (typeof result.latency_ms !== "number") {
@@ -718,7 +732,7 @@ export default defineBackground(() => {
         } catch (error) {
           if (authEpoch !== undefined) {
             try {
-              await assertAccountEpoch(authEpoch);
+              await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
             } catch {
               return serializeBackgroundError(new DOMException("Account changed", "AbortError"));
             }
@@ -729,6 +743,7 @@ export default defineBackground(() => {
             : response;
         } finally {
           pendingRequests.delete(requestKey);
+          pendingRequestEpochs.delete(requestKey);
         }
       }
 

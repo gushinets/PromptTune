@@ -127,6 +127,20 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
         if ((sessionData[AUTH_RECOVERY_KEY] as AccountRecovery | undefined)?.phase === "pending")
           throw new Error("Account recovery required");
         assertLiveSession(session);
+        let owner: string | null = null;
+        if (session) {
+          const { tenant_id, region, user_id } = session.identity;
+          owner = base64url(
+            new Uint8Array(
+              await crypto.subtle.digest(
+                "SHA-256",
+                new TextEncoder().encode(JSON.stringify([tenant_id, region, user_id])),
+              ),
+            ),
+          );
+          assertLiveSession(session);
+        }
+        const sameOwner = session !== null && owner === data[AUTH_OWNER_KEY];
         const sensitive = Object.keys(data).filter(
           (key) =>
             key.startsWith(POPUP_DRAFT_PREFIX) ||
@@ -150,27 +164,19 @@ async function changeOwner(session: PortalSession | null, recovery = false): Pro
         // A failed/crashed publication must block both credentials and library access.
         await browser.storage.local.set({ [AUTH_TRANSITION_KEY]: true });
         try {
-          if (sensitive.length) await browser.storage.local.remove(sensitive);
-          let owner: string | null = null;
+          if (!sameOwner && sensitive.length) await browser.storage.local.remove(sensitive);
           if (session) {
-            const { tenant_id, region, user_id } = session.identity;
-            owner = base64url(
-              new Uint8Array(
-                await crypto.subtle.digest(
-                  "SHA-256",
-                  new TextEncoder().encode(JSON.stringify([tenant_id, region, user_id])),
-                ),
-              ),
-            );
             assertLiveSession(session);
             await browser.storage.session.set({ [AUTH_SESSION_KEY]: session });
             assertLiveSession(session);
           } else await browser.storage.session.remove(AUTH_SESSION_KEY);
-          await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
+          if (!sameOwner)
+            await browser.storage.session.set({ optimizer_browser_session: crypto.randomUUID() });
           assertLiveSession(session);
           await browser.storage.local.set({
-            [AUTH_OWNER_KEY]: owner,
-            [AUTH_EPOCH_KEY]: crypto.randomUUID(),
+            ...(!sameOwner
+              ? { [AUTH_OWNER_KEY]: owner, [AUTH_EPOCH_KEY]: crypto.randomUUID() }
+              : {}),
             [AUTH_TRANSITION_KEY]: false,
           });
           // Storage acknowledgments can consume the last milliseconds of validity.

@@ -898,3 +898,88 @@ it("rejects captured selection custody while a journal still needs recovery", as
   expect(local.optimizer_draft_kept).toEqual(draft);
   expect(local.portal_auth_epoch).toBe("guest-epoch");
 });
+
+it.each(["success", "expires during credentials"])(
+  "keeps same-owner work and custody on reauthentication: %s",
+  async (outcome) => {
+    const owner = Buffer.from(
+      await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(
+          JSON.stringify([identity.tenant_id, identity.region, identity.user_id]),
+        ),
+      ),
+    ).toString("base64url");
+    const oldSession = {
+      session_token: "previous-expired",
+      identity,
+      expires_at: Date.now() / 1000 - 10,
+    };
+    stored[AUTH_SESSION_KEY] = oldSession;
+    stored.optimizer_browser_session = "same-browser-session";
+    local.portal_auth_owner = owner;
+    local.portal_auth_epoch = "same-owner-epoch";
+    local.optimizer_draft_kept = {
+      original: "unfinished prompt",
+      improved: "unsaved result",
+      accountEpoch: "same-owner-epoch",
+    };
+    local.optimizer_selection_kept = {
+      text: "selected prompt",
+      accountEpoch: "same-owner-epoch",
+      sourceSessionId: "same-browser-session",
+    };
+    local.pending_library_saves = [{ id: "pending-save" }];
+    const before = structuredClone(local);
+    const attempt = await createPkceAttempt();
+    stored[AUTH_ATTEMPT_KEY] = attempt;
+    const fresh = {
+      session_token: "renewed-handle",
+      identity,
+      expires_at: Date.now() / 1000 + 3600,
+    };
+    const clock = vi.spyOn(Date, "now");
+    const write = vi.mocked(browser.storage.session.set).getMockImplementation()!;
+    vi.mocked(browser.storage.session.set).mockImplementation(async (values) => {
+      await write(values);
+      if (
+        outcome !== "success" &&
+        (values[AUTH_SESSION_KEY] as { session_token?: string } | undefined)?.session_token ===
+          fresh.session_token
+      )
+        clock.mockReturnValue((fresh.expires_at + 1) * 1000);
+    });
+    request.mockImplementation(
+      async (url: string) =>
+        new Response(JSON.stringify(url.endsWith("/exchange") ? fresh : {}), { status: 200 }),
+    );
+    try {
+      const login = finishPortalLogin(
+        `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+      );
+      if (outcome === "success") {
+        await login;
+        expect(stored[AUTH_SESSION_KEY]).toEqual(fresh);
+        expect(browser.storage.local.remove).not.toHaveBeenCalled();
+        expect(
+          vi
+            .mocked(browser.storage.local.set)
+            .mock.calls.some(([values]) => "portal_auth_epoch" in values),
+        ).toBe(false);
+      } else {
+        await expect(login).rejects.toThrow("expired");
+        expect(stored[AUTH_SESSION_KEY]).toEqual(oldSession);
+        expect(request).toHaveBeenCalledWith(
+          expect.stringContaining("/logout"),
+          expect.objectContaining({
+            headers: expect.objectContaining({ Authorization: "Bearer renewed-handle" }),
+          }),
+        );
+      }
+      expect(local).toMatchObject(before);
+      expect(stored.optimizer_browser_session).toBe("same-browser-session");
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);

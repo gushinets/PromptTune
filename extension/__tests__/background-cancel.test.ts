@@ -1,3 +1,5 @@
+import { withPortalAccountLock } from "@shared/portal-session";
+import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { createPortPair } from "./port-mock";
@@ -5,9 +7,15 @@ vi.mock("@shared/constants", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@shared/constants")>()),
   ANALYTICS_ENABLED: false,
 }));
-let handle: (message: unknown) => Promise<unknown>;
+let handle: (message: unknown, sender?: { url: string }) => Promise<unknown>;
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.stubGlobal("crypto", webcrypto);
+  vi.mocked(browser.storage.session.get).mockResolvedValue({
+    optimizer_browser_session: "test-session",
+  });
+  vi.mocked(browser.storage.session.set).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.session.remove).mockResolvedValue(undefined);
   vi.stubGlobal("defineBackground", (main: () => void) => main);
   Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
   Object.assign(browser.runtime, {
@@ -344,4 +352,201 @@ it("rejects content custody validation while a private journal needs recovery", 
     .mocked(browser.storage.local.set)
     .mock.calls.flatMap(([values]) => Object.keys(values));
   expect(writtenKeys.filter((key) => key.startsWith("portal_auth_"))).toEqual([]);
+});
+
+function authFixture() {
+  const local: Record<string, unknown> = { installation_id: "i", portal_auth_epoch: "guest" };
+  const session: Record<string, unknown> = { optimizer_browser_session: "browser" };
+  for (const [area, values] of [
+    [browser.storage.local, local],
+    [browser.storage.session, session],
+  ] as const) {
+    vi.mocked(area.get).mockImplementation(async () => ({ ...values }));
+    vi.mocked(area.set).mockImplementation(async (data) => {
+      Object.assign(values, data);
+    });
+    vi.mocked(area.remove).mockImplementation(async (keys) => {
+      for (const key of [keys].flat()) delete values[key];
+    });
+  }
+  const redirect = "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback";
+  const launch = vi.fn(async () => {
+    const state = (session.portal_auth_attempt as { state: string }).state;
+    return `${redirect}#state=${state}&code=valid`;
+  });
+  Object.assign(browser, {
+    identity: { launchWebAuthFlow: launch, getRedirectURL: () => redirect },
+  });
+  const requests = new Map<
+    string,
+    { signal: AbortSignal; finish: (response?: Response) => void }
+  >();
+  const start = vi.fn(
+    async () =>
+      new Response(JSON.stringify({ authorization_url: "https://portal.test/authorize" })),
+  );
+  global.fetch = vi.fn().mockImplementation(async (url, options?: RequestInit) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/v1/config")
+      return new Response(JSON.stringify({ prompt_input_max_chars: 30000 }));
+    if (path === "/v1/auth/start") return start();
+    if (path === "/v1/auth/exchange")
+      return new Response(
+        JSON.stringify({
+          session_token: "token",
+          expires_at: Date.now() / 1000 + 3600,
+          identity: {
+            tenant_id: "tenant",
+            region: "test",
+            user_id: "user",
+            consumer_id: "optimizer",
+          },
+        }),
+      );
+    if (path === "/v1/auth/logout") return new Response("{}");
+    if (path !== "/v1/improve") throw new Error(`Unexpected request: ${path}`);
+    return new Promise((resolve, reject) => {
+      const signal = options!.signal!;
+      requests.set(JSON.parse(String(options!.body)).text, {
+        signal,
+        finish: (response) =>
+          resolve(
+            response ??
+              new Response(JSON.stringify({ request_id: "result", improved_text: "improved" })),
+          ),
+      });
+      signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+    });
+  });
+  const improve = (text: string) =>
+    handle({
+      type: "IMPROVE_REQUEST",
+      payload: { text, client_request_id: text, account_epoch: local.portal_auth_epoch },
+    });
+  const auth = (type: "AUTH_LOGIN" | "AUTH_LOGOUT") =>
+    handle({ type }, { url: browser.runtime.getURL("popup.html") });
+  return { local, session, launch, start, requests, improve, auth };
+}
+
+it.each(["canceled", "start failure"])(
+  "keeps pending guest improvement alive after login %s",
+  async (failure) => {
+    const fixture = authFixture();
+    const work = fixture.improve("guest work");
+    await vi.waitFor(() => expect(fixture.requests.has("guest work")).toBe(true));
+    if (failure === "canceled") fixture.launch.mockRejectedValueOnce(new Error("Canceled"));
+    else fixture.start.mockRejectedValueOnce(new Error("Unavailable"));
+    expect(await fixture.auth("AUTH_LOGIN")).toEqual({ ok: false });
+    expect(fixture.requests.get("guest work")!.signal.aborted).toBe(false);
+    fixture.requests.get("guest work")!.finish();
+    expect(await work).toMatchObject({
+      type: "IMPROVE_RESULT",
+      payload: { account_epoch: "guest" },
+    });
+  },
+);
+
+it("cancels the previous owner's requests after successful login", async () => {
+  const fixture = authFixture();
+  let finishLogin!: (value: string) => void;
+  fixture.launch.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finishLogin = resolve;
+      }),
+  );
+  const work = fixture.improve("guest work");
+  await vi.waitFor(() => expect(fixture.requests.has("guest work")).toBe(true));
+  const login = fixture.auth("AUTH_LOGIN");
+  await vi.waitFor(() => expect(finishLogin).toBeTypeOf("function"));
+  expect(fixture.requests.get("guest work")!.signal.aborted).toBe(false);
+  const state = (fixture.session.portal_auth_attempt as { state: string }).state;
+  finishLogin(`${browser.identity.getRedirectURL("portal-callback")}#state=${state}&code=valid`);
+  expect(await login).toEqual({ ok: true });
+  expect(fixture.requests.get("guest work")!.signal.aborted).toBe(true);
+  expect(await work).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+});
+
+it("still cancels pending improvements immediately on logout", async () => {
+  const fixture = authFixture();
+  const work = fixture.improve("guest work");
+  await vi.waitFor(() => expect(fixture.requests.has("guest work")).toBe(true));
+  expect(await fixture.auth("AUTH_LOGOUT")).toEqual({ ok: true });
+  expect(fixture.requests.get("guest work")!.signal.aborted).toBe(true);
+  expect(await work).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+});
+
+it.each(["success", "quota"])(
+  "waits for same-owner credential publication before returning %s",
+  async (kind) => {
+    const fixture = authFixture();
+    let settled = false;
+    const work = fixture.improve("live work").then((response) => {
+      settled = true;
+      return response;
+    });
+    await vi.waitFor(() => expect(fixture.requests.has("live work")).toBe(true));
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const publication = withPortalAccountLock(async () => {
+      fixture.local.portal_auth_transition = true;
+      fixture.session.portal_auth_recovery = { phase: "pending" };
+      entered();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      fixture.local.portal_auth_transition = false;
+      delete fixture.session.portal_auth_recovery;
+    });
+    await started;
+    fixture.requests.get("live work")!.finish(
+      kind === "quota"
+        ? new Response(JSON.stringify({ detail: "Monthly improvement quota exhausted" }), {
+            status: 429,
+          })
+        : undefined,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled).toBe(false);
+    release();
+    await publication;
+    expect(await work).toMatchObject(
+      kind === "quota"
+        ? { type: "IMPROVE_ERROR", account_epoch: "guest", error: { kind: "api", status: 429 } }
+        : { type: "IMPROVE_RESULT", payload: { account_epoch: "guest" } },
+    );
+  },
+);
+
+it("keeps new-owner requests started while successful login cleanup is pending", async () => {
+  const fixture = authFixture();
+  let releaseCleanup!: () => void;
+  let attemptRemovals = 0;
+  vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+    if (
+      [keys].flat().includes("portal_auth_attempt") &&
+      fixture.session.portal_auth_session &&
+      ++attemptRemovals === 2
+    ) {
+      await new Promise<void>((resolve) => {
+        releaseCleanup = resolve;
+      });
+    }
+    for (const key of [keys].flat()) delete fixture.session[key];
+  });
+  const login = fixture.auth("AUTH_LOGIN");
+  await vi.waitFor(() => expect(releaseCleanup).toBeTypeOf("function"));
+  const work = fixture.improve("new owner work");
+  await vi.waitFor(() => expect(fixture.requests.has("new owner work")).toBe(true));
+  releaseCleanup();
+  expect(await login).toEqual({ ok: true });
+  expect(fixture.requests.get("new owner work")!.signal.aborted).toBe(false);
+  fixture.requests.get("new owner work")!.finish();
+  expect(await work).toMatchObject({
+    type: "IMPROVE_RESULT",
+    payload: { account_epoch: fixture.local.portal_auth_epoch },
+  });
 });
