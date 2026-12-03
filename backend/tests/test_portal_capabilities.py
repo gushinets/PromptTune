@@ -315,3 +315,63 @@ async def test_internal_credentials_reject_multiple_authorization_headers(
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
     assert response.headers["cache-control"] == "no-store"
+
+
+async def test_reverse_key_rotation_preserves_delivery_and_shared_permissions(
+    client, reverse_portal, quota_sessions, monkeypatch
+):
+    from sqlalchemy import select
+
+    from app.db.models import PortalAccessState
+    from app.dependencies import get_db
+    from app.main import app
+
+    async def database():
+        async with quota_sessions() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = database
+    previous, current = "p" * 64, "c" * 64
+    body = {
+        "schema_version": 1,
+        "tenant_id": "anytoolai",
+        "region": "ru",
+        "user_id": "11111111-1111-4111-8111-111111111111",
+        "access_revision": 8,
+    }
+
+    async def check_key(key, discovery_status, delivery_status):
+        headers = {"Authorization": f"Bearer {key}"}
+        discovery = await client.get(PATH, headers=headers)
+        assert discovery.status_code == discovery_status
+        delivery = await client.post(
+            "/internal/v1/access-invalidations", json=body, headers=headers
+        )
+        assert delivery.status_code == delivery_status
+        if discovery_status == 401:
+            assert discovery.headers["www-authenticate"] == "Bearer"
+            assert delivery.headers["www-authenticate"] == "Bearer"
+        return discovery
+
+    monkeypatch.setattr(settings, "portal_backend_service_key", previous)
+    monkeypatch.setattr(settings, "portal_backend_previous_service_key", None, raising=False)
+    initial = await check_key(previous, 200, 204)
+    monkeypatch.setattr(settings, "portal_backend_service_key", current)
+    monkeypatch.setattr(settings, "portal_backend_previous_service_key", previous, raising=False)
+    for key in (current, previous):
+        discovery = await check_key(key, 200, 204)
+        assert discovery.json()["manifest_version"] == initial.json()["manifest_version"]
+        denied_scope = await client.get(
+            PATH.replace("tenant_id=anytoolai", "tenant_id=foreign"),
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert denied_scope.status_code == 403
+    monkeypatch.setattr(settings, "portal_backend_permissions", "access:invalidate")
+    for key in (current, previous):
+        await check_key(key, 403, 204)
+    monkeypatch.setattr(settings, "portal_backend_permissions", "manifest:read,access:invalidate")
+    monkeypatch.setattr(settings, "portal_backend_previous_service_key", None, raising=False)
+    await check_key(previous, 401, 401)
+    await check_key(current, 200, 204)
+    async with quota_sessions() as db:
+        assert (await db.execute(select(PortalAccessState.access_floor))).scalar_one() == 8

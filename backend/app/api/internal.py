@@ -30,13 +30,15 @@ def require_portal_service(request: Request, permission: str) -> None:
             401, "Invalid service credentials", headers={"WWW-Authenticate": "Bearer"}
         )
     scheme, _, token = authorization[0].partition(" ")
-    expected = settings.portal_backend_service_key
-    if (
-        not expected
-        or scheme.lower() != "bearer"
-        or not token.isascii()
-        or not secrets.compare_digest(token, expected)
-    ):
+    authenticated = False
+    if settings.portal_backend_service_key and scheme.lower() == "bearer" and token.isascii():
+        for expected in (
+            settings.portal_backend_service_key,
+            settings.portal_backend_previous_service_key,
+        ):
+            if expected:
+                authenticated |= secrets.compare_digest(token, expected)
+    if not authenticated:
         raise HTTPException(
             401, "Invalid service credentials", headers={"WWW-Authenticate": "Bearer"}
         )

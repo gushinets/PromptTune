@@ -117,6 +117,7 @@ class BotConfig:
     portal_region: str | None = None
     portal_callback_url: str | None = None
     portal_backend_service_key: str | None = None
+    portal_backend_previous_service_key: str | None = None
     portal_backend_permissions: str = ""
     portal_paid_access_enabled: bool = False
     llm_reasoning_effort: str | None = None
@@ -147,6 +148,7 @@ class BotConfig:
             portal_region=_get_env("PORTAL_REGION"),
             portal_callback_url=_get_env("PORTAL_CALLBACK_URL"),
             portal_backend_service_key=_get_env("PORTAL_BACKEND_SERVICE_KEY"),
+            portal_backend_previous_service_key=_get_env("PORTAL_BACKEND_PREVIOUS_SERVICE_KEY"),
             portal_backend_permissions=_get_env("PORTAL_BACKEND_PERMISSIONS", "") or "",
             portal_paid_access_enabled=_get_bool_env("PORTAL_PAID_ACCESS_ENABLED", False),
             database_url=_get_env(
@@ -209,20 +211,38 @@ class BotConfig:
         if permissions - {"manifest:read", "access:invalidate"}:
             raise ValueError("Unknown PORTAL_BACKEND_PERMISSIONS")
         if (
-            self.portal_backend_service_key or permissions or self.portal_paid_access_enabled
+            self.portal_backend_service_key
+            or self.portal_backend_previous_service_key
+            or permissions
+            or self.portal_paid_access_enabled
         ) and not all(portal_values):
             raise ValueError("Portal backend integration requires configured Portal identity")
         if self.portal_paid_access_enabled and "access:invalidate" not in permissions:
             raise ValueError("Paid access requires access:invalidate permission")
-        if self.portal_backend_service_key:
+        if self.portal_backend_previous_service_key and not self.portal_backend_service_key:
+            raise ValueError(
+                "PORTAL_BACKEND_PREVIOUS_SERVICE_KEY requires PORTAL_BACKEND_SERVICE_KEY"
+            )
+        if self.portal_backend_service_key or self.portal_backend_previous_service_key:
             import re
 
-            if not re.fullmatch(
-                r"[A-Za-z0-9._~+/-]{32,256}={0,2}", self.portal_backend_service_key
+            for name, value in (
+                ("PORTAL_BACKEND_SERVICE_KEY", self.portal_backend_service_key),
+                ("PORTAL_BACKEND_PREVIOUS_SERVICE_KEY", self.portal_backend_previous_service_key),
             ):
-                raise ValueError("Invalid PORTAL_BACKEND_SERVICE_KEY")
-            if self.portal_backend_service_key == self.portal_service_key:
-                raise ValueError("Portal directional service keys must differ")
+                if value and not re.fullmatch(r"[A-Za-z0-9._~+/-]{32,256}={0,2}", value):
+                    raise ValueError(f"Invalid {name}")
+            keys = [
+                key
+                for key in (
+                    self.portal_service_key,
+                    self.portal_backend_service_key,
+                    self.portal_backend_previous_service_key,
+                )
+                if key
+            ]
+            if len(keys) != len(set(keys)):
+                raise ValueError("Portal directional and rotation service keys must differ")
         if permissions and not self.portal_backend_service_key:
             raise ValueError("PORTAL_BACKEND_PERMISSIONS requires a reverse service key")
         if any(portal_values):

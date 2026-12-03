@@ -16,6 +16,8 @@ Add the reverse direction separately from the seven login values:
 
 ```dotenv
 PORTAL_BACKEND_SERVICE_KEY=<Portal-to-PromptTune service key>
+# Optional during rotation only:
+# PORTAL_BACKEND_PREVIOUS_SERVICE_KEY=<previous Portal-to-PromptTune service key>
 PORTAL_BACKEND_PERMISSIONS=manifest:read,access:invalidate
 PORTAL_PAID_ACCESS_ENABLED=true
 ```
@@ -30,6 +32,17 @@ continues to work with paid access disabled (the default). Manifest publication
 can be enabled with the reverse key and `manifest:read` before enabling snapshot
 reads. Enabling paid checks requires `access:invalidate` so revocations have a
 configured receiver. Both directions use the same configured consumer/tenant/region.
+
+For reverse-key rotation, first deploy PromptTune with the new current key and
+the old key in `PORTAL_BACKEND_PREVIOUS_SERVICE_KEY`. Both keys use the same
+permissions and scope on manifest and invalidation routes. Then switch Portal's
+outbound current key. Keep the overlap until all senders have switched and
+pending deliveries have drained; remove the previous slot afterwards. The
+previous slot is optional, requires a current slot and has the same format rules.
+Current reverse, previous reverse and forward keys must all differ. Rotation
+alone changes neither consumer policy nor access revisions. A delivery already
+parked by an earlier invalid credential requires Portal's operator retry after
+configuration repair; merely switching keys does not revive parked work.
 
 Apply `alembic upgrade head` (migration `010`) before enabling paid checks.
 In Portal's registry, add `prompt_optimizer` to this consumer's `allowed_products`

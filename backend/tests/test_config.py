@@ -82,6 +82,51 @@ def test_reverse_key_matches_portal_registry_contract(key, valid):
             config.validate()
 
 
+@pytest.fixture
+def portal_rotation_environment(monkeypatch):
+    for name, value in {
+        "PORTAL_API_URL": "https://portal.test",
+        "PORTAL_AUTHORIZE_URL": "https://portal.test/authorize",
+        "PORTAL_CALLBACK_URL": "https://api.test/v1/auth/callback",
+        "PORTAL_CONSUMER_ID": "prompt-optimizer",
+        "PORTAL_TENANT_ID": "anytoolai",
+        "PORTAL_REGION": "ru",
+        "PORTAL_SERVICE_KEY": "f" * 64,
+        "PORTAL_BACKEND_SERVICE_KEY": "c" * 64,
+        "PORTAL_BACKEND_PREVIOUS_SERVICE_KEY": "p" * 64,
+        "PORTAL_BACKEND_PERMISSIONS": "manifest:read,access:invalidate",
+        "PORTAL_PAID_ACCESS_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_reverse_rotation_loads_both_slots(portal_rotation_environment):
+    config = BotConfig.from_env()
+    config.validate()
+    assert config.portal_backend_service_key == "c" * 64
+    assert config.portal_backend_previous_service_key == "p" * 64
+
+
+@pytest.mark.parametrize(
+    "previous",
+    ["p" * 31, "p" * 257, "p" * 32 + "===", "invalid key", "p" * 32 + "é", "c" * 64, "f" * 64],
+)
+def test_reverse_rotation_rejects_bad_or_reused_previous_key(
+    portal_rotation_environment, monkeypatch, previous
+):
+    monkeypatch.setenv("PORTAL_BACKEND_PREVIOUS_SERVICE_KEY", previous)
+    with pytest.raises(ValueError):
+        BotConfig.from_env().validate()
+
+
+def test_reverse_previous_slot_requires_current_key(portal_rotation_environment, monkeypatch):
+    monkeypatch.setenv("PORTAL_BACKEND_SERVICE_KEY", "")
+    monkeypatch.setenv("PORTAL_BACKEND_PERMISSIONS", "")
+    monkeypatch.setenv("PORTAL_PAID_ACCESS_ENABLED", "false")
+    with pytest.raises(ValueError):
+        BotConfig.from_env().validate()
+
+
 def test_from_env_reads_openai_backend(monkeypatch):
     monkeypatch.setenv("LLM_BACKEND", "OPENAI")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
