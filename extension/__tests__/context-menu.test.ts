@@ -65,6 +65,7 @@ it("opens the optimizer with an isolated, exact selection payload", async () => 
   expect(key).toBeTruthy();
   expect(browser.storage.local.set).toHaveBeenCalledWith({
     [key!]: {
+      accountEpoch: "",
       text: "  Привет 👋\nworld  ",
       sourceTabId: 42,
       sourceSessionId: "test-session",
@@ -160,6 +161,53 @@ it("rejects private selections without persisting or opening their text", async 
     }),
   );
 });
+
+it.each(["marker", "pending recovery"])(
+  "opens the private-selection explanation during %s without changing account recovery",
+  async (stage) => {
+    vi.mocked(browser.storage.local.get).mockResolvedValue({
+      portal_auth_owner: "account-a",
+      portal_auth_epoch: "epoch-a",
+      portal_auth_transition: stage === "marker",
+    });
+    vi.mocked(browser.storage.session.get).mockResolvedValue({
+      portal_auth_recovery:
+        stage === "pending recovery"
+          ? {
+              phase: "pending",
+              session: null,
+              owner: "account-a",
+              epoch: "epoch-a",
+              browserSession: "session-a",
+              transient: { optimizer_draft_private: { original: "Previous private draft" } },
+            }
+          : undefined,
+    });
+    const clicked = vi.mocked(browser.contextMenus.onClicked.addListener).mock.calls.at(-1)![0];
+    vi.mocked(browser.storage.local.set).mockClear();
+    vi.mocked(browser.storage.local.remove).mockClear();
+    vi.mocked(browser.storage.session.set).mockClear();
+    vi.mocked(browser.storage.session.remove).mockClear();
+
+    await clicked(
+      { menuItemId: "optimize-selection", selectionText: "Confidential private prompt" } as never,
+      { id: 88, incognito: true } as never,
+    );
+
+    expect(browser.windows.create).toHaveBeenCalledExactlyOnceWith({
+      url: "popup.html?privateSelectionBlocked=1",
+      incognito: false,
+      type: "popup",
+      width: 380,
+      height: 320,
+    });
+    expect(browser.storage.local.set).not.toHaveBeenCalled();
+    expect(browser.storage.local.remove).not.toHaveBeenCalled();
+    expect(browser.storage.session.set).not.toHaveBeenCalled();
+    expect(browser.storage.session.remove).not.toHaveBeenCalled();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalled();
+  },
+);
 
 it("refuses an expired selection and deletes the abandoned payload", async () => {
   const { readSelection } = await import("../shared/selection");
@@ -270,3 +318,120 @@ it("opens a hotkey quota window with a saved result and its original target", as
     optimizer_screen: "result",
   });
 });
+
+it("initializes the restarted account before publishing its first context-menu selection", async () => {
+  const local: Record<string, unknown> = {
+    portal_auth_owner: "previous",
+    portal_auth_epoch: "previous-epoch",
+  };
+  const session: Record<string, unknown> = {};
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...local }));
+  vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+    Object.assign(local, data);
+  });
+  vi.mocked(browser.storage.local.remove).mockImplementation(async (keys) => {
+    for (const key of [keys].flat()) delete local[key];
+  });
+  vi.mocked(browser.storage.session.get).mockImplementation(async () => ({ ...session }));
+  vi.mocked(browser.storage.session.set).mockImplementation(async (data) => {
+    Object.assign(session, data);
+  });
+  vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+    for (const key of [keys].flat()) delete session[key];
+  });
+  const clicked = vi.mocked(browser.contextMenus.onClicked.addListener).mock.calls.at(-1)![0];
+  await clicked(
+    { menuItemId: "optimize-selection", selectionText: "first selection after restart" } as never,
+    { id: 42 } as never,
+  );
+  const { preparePortalView } = await import("@shared/portal-auth");
+  const { loadSelectionSession } = await import("@shared/selection");
+  await preparePortalView();
+  const options = vi.mocked(browser.windows.create).mock.calls.at(-1)![0]!;
+  const restored = await loadSelectionSession(
+    new URL(String(options.url), "https://extension.test").search,
+  );
+  expect(restored.initialSelection?.text ?? restored.initialDraft?.original).toBe(
+    "first selection after restart",
+  );
+  expect(local.portal_auth_owner).toBeNull();
+});
+
+it.each(["queued", "pre-marker"])(
+  "rejects native selection delivery during %s logout",
+  async (stage) => {
+    const local: Record<string, unknown> = {
+      portal_auth_owner: "account-a",
+      portal_auth_epoch: "epoch-a",
+      optimizer_draft_private: { improved: "private result A", accountEpoch: "epoch-a" },
+    };
+    const session: Record<string, unknown> = {
+      portal_auth_session: {
+        session_token: "token-a",
+        expires_at: Date.now() / 1000 + 3600,
+        identity: { tenant_id: "tenant", region: "test", user_id: "a", consumer_id: "optimizer" },
+      },
+    };
+    let release!: () => void;
+    let entered!: () => void;
+    const snapshotStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    vi.mocked(browser.storage.local.get).mockImplementation(async (keys) => {
+      const snapshot = { ...local };
+      if (keys === null && local.portal_auth_owner === "account-a") {
+        entered();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return snapshot;
+    });
+    vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+      Object.assign(local, data);
+    });
+    vi.mocked(browser.storage.local.remove).mockImplementation(async (keys) => {
+      for (const key of [keys].flat()) delete local[key];
+    });
+    vi.mocked(browser.storage.session.get).mockImplementation(async () => ({ ...session }));
+    vi.mocked(browser.storage.session.set).mockImplementation(async (data) => {
+      Object.assign(session, data);
+    });
+    vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+      for (const key of [keys].flat()) delete session[key];
+    });
+    const logoutRequest = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", logoutRequest);
+    const { logoutFromPortal } = await import("@shared/portal-auth");
+    const logout = logoutFromPortal();
+    if (stage === "pre-marker") await snapshotStarted;
+    const clicked = vi.mocked(browser.contextMenus.onClicked.addListener).mock.calls.at(-1)![0];
+    const delivery = clicked(
+      { menuItemId: "optimize-selection", selectionText: "private result A" } as never,
+      { id: 42 } as never,
+    );
+    if (stage === "queued") await snapshotStarted;
+    expect(local.portal_auth_transition).toBeFalsy();
+    const handler = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+    const custody = Promise.resolve(
+      handler({ type: "GET_ACCOUNT_EPOCH", account_epoch: "epoch-a" }, {} as never, vi.fn()),
+    ).then(
+      () => false,
+      () => true,
+    );
+    release();
+    await logout;
+    await delivery;
+    expect(await custody).toBe(true);
+    expect(logoutRequest).toHaveBeenCalledOnce();
+    expect(logoutRequest).toHaveBeenCalledWith(
+      expect.stringMatching(/\/v1\/auth\/logout$/),
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer token-a" }),
+      }),
+    );
+    expect(browser.windows.create).not.toHaveBeenCalled();
+    expect(Object.keys(local).filter((key) => key.startsWith("optimizer_selection_"))).toEqual([]);
+  },
+);

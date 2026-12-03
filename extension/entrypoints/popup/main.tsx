@@ -1,3 +1,4 @@
+import { AccountBoundary } from "@shared/account-boundary";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { PrivateSelectionNotice } from "./PrivateSelectionNotice";
@@ -7,7 +8,12 @@ import { I18nProvider } from "@shared/i18n";
 
 import { loadSelectionSession } from "@shared/selection";
 
-async function main() {
+async function loadPopup() {
+  const selectionSession = await loadSelectionSession(window.location.search);
+  return <App viewMode="popup" {...selectionSession} />;
+}
+
+function main() {
   const root = document.getElementById("root")!;
   if (new URLSearchParams(window.location.search).get("privateSelectionBlocked") === "1") {
     createRoot(root).render(
@@ -17,10 +23,9 @@ async function main() {
     );
     return;
   }
-  const selectionSession = await loadSelectionSession(window.location.search);
   createRoot(root).render(
     <I18nProvider>
-      <App viewMode="popup" {...selectionSession} />
+      <AccountBoundary load={loadPopup} />
     </I18nProvider>,
   );
 }

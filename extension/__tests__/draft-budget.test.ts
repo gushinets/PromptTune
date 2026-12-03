@@ -339,3 +339,35 @@ it("does not overwrite an existing autosaved result during selection initializat
     improved: "Durable result",
   });
 });
+
+it("retains a one-shot handoff when the private custody journal cannot be read", async () => {
+  await preferPopupSessionDraft(draft("1", "Recover this panel"));
+  vi.mocked(browser.storage.session.get).mockImplementation(async (key) => {
+    if (key === "portal_auth_recovery") throw new Error("Private storage unavailable");
+    return { optimizer_browser_session: "test-session" };
+  });
+  await expect(getPopupSessionDraft()).resolves.toBeNull();
+  expect(state.optimizer_popup_handoff_7).toBeDefined();
+  vi.mocked(browser.storage.session.get).mockResolvedValue({
+    optimizer_browser_session: "test-session",
+  });
+  await expect(getPopupSessionDraft()).resolves.toMatchObject({ original: "Recover this panel" });
+  expect(state.optimizer_popup_handoff_7).toBeUndefined();
+});
+
+it.each(["saved", "legacy"])(
+  "blocks generic %s restoration and migration while private account recovery is pending",
+  async (kind) => {
+    const key = kind === "saved" ? "optimizer_draft_1" : "popup_session_draft";
+    state[key] = kind === "saved" ? { ...draft("1"), updatedAt: Date.now() } : draft("1");
+    vi.mocked(browser.storage.session.get).mockResolvedValue({
+      portal_auth_recovery: { phase: "pending" },
+    });
+    await expect(getPopupSessionDraft(false)).resolves.toBeNull();
+    if (kind === "legacy") expect(state[key]).not.toHaveProperty("updatedAt");
+    vi.mocked(browser.storage.session.get).mockResolvedValue({
+      portal_auth_recovery: { phase: "terminal" },
+    });
+    await expect(getPopupSessionDraft(false)).resolves.toMatchObject({ original: "prompt" });
+  },
+);

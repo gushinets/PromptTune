@@ -1,3 +1,4 @@
+import { portalHeaders } from "./portal-session";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
   API_BASE_URL,
@@ -44,10 +45,17 @@ function extractErrorDetail(raw: string, fallback: string): string {
   return text;
 }
 
-async function post<TReq, TRes>(path: string, body: TReq, signal?: AbortSignal): Promise<TRes> {
+async function post<TReq, TRes>(
+  path: string,
+  body: TReq,
+  signal?: AbortSignal,
+  expectedEpoch?: string,
+): Promise<TRes> {
+  const authHeaders =
+    path === "/v1/improve" || path === "/v1/prompts" ? await portalHeaders(expectedEpoch) : {};
   const res = await fetch(`${API_BASE_URL}${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify(body),
     ...(signal ? { signal } : {}),
   });
@@ -177,7 +185,11 @@ export const apiClient = {
     }
   },
 
-  async improve(req: ImproveRequest, signal?: AbortSignal): Promise<ImproveResponse> {
+  async improve(
+    req: ImproveRequest,
+    signal?: AbortSignal,
+    expectedEpoch?: string,
+  ): Promise<ImproveResponse> {
     signal?.throwIfAborted();
     if (BACKEND_MODE === "n8n") {
       return improveViaN8n(req, signal);
@@ -186,20 +198,25 @@ export const apiClient = {
     signal?.throwIfAborted();
     apiClient.validateImproveInput(req.text);
     try {
-      return await post<ImproveRequest, ImproveResponse>("/v1/improve", req, signal);
+      return await post<ImproveRequest, ImproveResponse>("/v1/improve", req, signal, expectedEpoch);
     } catch (error) {
       rememberInputLengthError(error);
       throw error;
     }
   },
 
-  async savePrompt(req: SavePromptRequest): Promise<SavePromptResponse> {
+  async savePrompt(req: SavePromptRequest, expectedEpoch?: string): Promise<SavePromptResponse> {
     if (BACKEND_MODE === "fastapi") {
       await apiClient.promptInputLimit(true);
       apiClient.validateImproveInput(req.original_text);
     }
     try {
-      return await post<SavePromptRequest, SavePromptResponse>("/v1/prompts", req);
+      return await post<SavePromptRequest, SavePromptResponse>(
+        "/v1/prompts",
+        req,
+        undefined,
+        expectedEpoch,
+      );
     } catch (error) {
       if (BACKEND_MODE === "fastapi") rememberInputLengthError(error);
       throw error;

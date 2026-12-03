@@ -1,8 +1,17 @@
+import { ACCOUNT_INSERTION_PORT, registerAccountInsertion } from "@shared/account-insertion";
 import {
   createInstallationRegistrar,
   INSTALLATION_REGISTRATION_ALARM,
   INSTALLATION_TIMESTAMP_ALARM_PREFIX,
 } from "@shared/installation-registration";
+import {
+  loginToPortal,
+  logoutFromPortal,
+  portalStatus,
+  preparePortalView,
+  preparePortalSelection,
+} from "@shared/portal-auth";
+import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
@@ -65,9 +74,14 @@ export default defineBackground(() => {
   const registerInstallation = createInstallationRegistrar();
   const retryInstallationRegistration = () => registerInstallation().catch(() => undefined);
   const pendingRequests = new Map<string, AbortController>();
+  const pendingRequestEpochs = new Map<string, string>();
   const requestOwners = new Map<string, { controller: AbortController; started: boolean }>();
 
   browser.runtime.onConnect.addListener((port) => {
+    if (port.name === ACCOUNT_INSERTION_PORT) {
+      registerAccountInsertion(port);
+      return;
+    }
     if (port.name !== IMPROVE_OWNER_PORT) return;
     let requestId: string | null = null;
     let disconnected = false;
@@ -480,7 +494,9 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener(async (info, tab) => {
     if (info.menuItemId !== SELECTION_MENU_ID || !info.selectionText?.trim()) return;
     try {
-      await openSelection(info.selectionText, tab?.id, tab?.incognito ?? false);
+      // Private clicks only open an explanation and never hand text to account storage.
+      const accountEpoch = tab?.incognito ? undefined : await preparePortalSelection();
+      await openSelection(info.selectionText, tab?.id, tab?.incognito ?? false, accountEpoch);
     } catch (error) {
       console.error("Could not open Prompt Optimizer", error);
     }
@@ -492,6 +508,42 @@ export default defineBackground(() => {
     const msg = raw as Message;
 
     switch (msg.type) {
+      case "AUTH_INIT":
+      case "AUTH_STATUS":
+      case "AUTH_LOGIN":
+      case "AUTH_LOGOUT": {
+        const source = sender.url?.split("?")[0];
+        if (
+          source !== browser.runtime.getURL("popup.html") &&
+          source !== browser.runtime.getURL("sidepanel.html")
+        )
+          throw new Error("Invalid authentication sender");
+        try {
+          if (msg.type === "AUTH_INIT") {
+            await preparePortalView();
+            return { ok: true };
+          }
+          if (msg.type === "AUTH_STATUS") return await portalStatus();
+          if (msg.type === "AUTH_LOGIN") {
+            await loginToPortal();
+            await withPortalAccountLock(async () => {
+              const data = await browser.storage.local.get(AUTH_EPOCH_KEY);
+              const epoch = data[AUTH_EPOCH_KEY] ?? "";
+              // Requests begun under the newly published owner remain live.
+              for (const [id, request] of pendingRequests) {
+                if (pendingRequestEpochs.get(id) !== epoch) request.abort();
+              }
+            });
+          } else {
+            for (const request of pendingRequests.values()) request.abort();
+            await logoutFromPortal();
+          }
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+
       case "GET_PENDING_PANEL_HANDOFFS": {
         if (sender.url !== browser.runtime.getURL("sidepanel.html")) return { intents: [] };
         return { intents: pendingPanelHandoffs(msg.windowId) };
@@ -530,6 +582,23 @@ export default defineBackground(() => {
         return { ok: true };
       }
 
+      case "ASSERT_ACCOUNT_EPOCH": {
+        return withPortalAccountLock(async () => {
+          if (typeof msg.account_epoch !== "string") throw new Error("Account state unavailable");
+          await assertAccountEpoch(msg.account_epoch);
+          return { ok: true };
+        });
+      }
+
+      case "GET_ACCOUNT_EPOCH": {
+        // Validate the command's original custody across the content/worker hop.
+        return withPortalAccountLock(async () => {
+          if (typeof msg.account_epoch !== "string") throw new Error("Account state unavailable");
+          await assertAccountEpoch(msg.account_epoch);
+          return { account_epoch: msg.account_epoch };
+        });
+      }
+
       case "GET_PROMPT_LIMIT": {
         return apiClient.promptInputLimit(true);
       }
@@ -551,7 +620,11 @@ export default defineBackground(() => {
         if (owner) owner.started = true;
         const controller = owner?.controller ?? new AbortController();
         pendingRequests.set(requestKey, controller);
+        const authEpoch = msg.payload.account_epoch ?? "";
+        pendingRequestEpochs.set(requestKey, authEpoch);
         try {
+          await preparePortalView();
+          await assertAccountEpoch(authEpoch);
           if (BACKEND_MODE === "fastapi") {
             await apiClient.promptInputLimit(true);
             apiClient.validateImproveInput(msg.payload.text);
@@ -618,8 +691,13 @@ export default defineBackground(() => {
                 client_ts: Date.now() / 1000,
               },
               controller.signal,
+              typeof authEpoch === "string" ? authEpoch : "",
             );
 
+            controller.signal.throwIfAborted();
+            await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
+            controller.signal.throwIfAborted();
+            result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at = Date.now();
             if (typeof result.latency_ms !== "number") {
               result.latency_ms = Date.now() - startedAt;
@@ -657,19 +735,33 @@ export default defineBackground(() => {
             throw error;
           }
         } catch (error) {
-          return serializeBackgroundError(error);
+          if (authEpoch !== undefined) {
+            try {
+              await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
+            } catch {
+              return serializeBackgroundError(new DOMException("Account changed", "AbortError"));
+            }
+          }
+          const response = serializeBackgroundError(error);
+          return error instanceof ApiError && error.status === 429 && authEpoch !== undefined
+            ? { ...response, account_epoch: authEpoch }
+            : response;
         } finally {
           pendingRequests.delete(requestKey);
+          pendingRequestEpochs.delete(requestKey);
         }
       }
 
       case "SHOW_QUOTA": {
+        const epoch = msg.payload.account_epoch ?? msg.payload.result?.account_epoch ?? "";
+        await assertAccountEpoch(epoch);
         if (!sender.tab) throw new Error("Quota window requires a source tab");
         await openQuotaWindow(
           msg.payload.original,
           msg.payload.result,
           sender.tab,
           msg.payload.goal,
+          epoch,
         );
         return { ok: true };
       }
@@ -699,13 +791,14 @@ export default defineBackground(() => {
       }
 
       case "OPEN_AND_PASTE": {
+        await assertAccountEpoch(msg.payload.account_epoch ?? "");
         const tab = await browser.tabs.create({ url: msg.payload.url });
         browser.tabs.onUpdated.addListener(function listener(tabId, info) {
           if (tabId === tab.id && info.status === "complete") {
             browser.tabs.onUpdated.removeListener(listener);
             browser.tabs.sendMessage(tabId, {
               type: "PASTE_TEXT",
-              payload: { text: msg.payload.text },
+              payload: { text: msg.payload.text, account_epoch: msg.payload.account_epoch ?? "" },
             });
           }
         });
@@ -714,11 +807,23 @@ export default defineBackground(() => {
     }
   });
 
-  browser.commands.onCommand.addListener(async (command) => {
+  browser.commands.onCommand.addListener(async (command, commandTab) => {
     if (command === "improve-active-field") {
-      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-      if (tab?.id) {
-        browser.tabs.sendMessage(tab.id, { type: "IMPROVE_ACTIVE_FIELD" });
+      try {
+        // Capture the command origin before account preparation can yield to a tab switch.
+        const tab =
+          commandTab ?? (await browser.tabs.query({ active: true, currentWindow: true }))[0];
+        // Recover cold-start guest ownership before content captures composer text.
+        const epoch = await preparePortalSelection();
+        if (tab?.id) {
+          await withPortalAccountLock(() => assertAccountEpoch(epoch));
+          await browser.tabs.sendMessage(tab.id, {
+            type: "IMPROVE_ACTIVE_FIELD",
+            account_epoch: epoch,
+          });
+        }
+      } catch {
+        // Account custody can change while dispatching or validating the command.
       }
     }
   });

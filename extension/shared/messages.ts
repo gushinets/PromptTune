@@ -4,6 +4,7 @@ import type { AnalyticsTrackPayload, AnalyticsTrackContext } from "./analytics-t
 export const IMPROVE_OWNER_PORT = "prompttune-improve-owner";
 
 export type Message =
+  | { type: "AUTH_STATUS" | "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
   | { type: "GET_PENDING_PANEL_HANDOFFS"; windowId: number }
   | { type: "CONFIRM_PANEL_HANDOFF"; windowId: number; id: string }
   | {
@@ -17,6 +18,7 @@ export type Message =
       type: "IMPROVE_REQUEST";
       payload: {
         text: string;
+        account_epoch?: string;
         client_request_id?: string;
         owner_required?: boolean;
         audience_mode?: AudienceMode;
@@ -31,11 +33,18 @@ export type Message =
     }
   | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string } }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
+  | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
+  | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
   | { type: "GET_LIMITS" }
   | {
       type: "SHOW_QUOTA";
-      payload: { original: string; result?: ImproveResponse; goal?: ImproveGoal };
+      payload: {
+        original: string;
+        result?: ImproveResponse;
+        goal?: ImproveGoal;
+        account_epoch?: string;
+      };
     }
   | { type: "REQUEST_EMAIL_BONUS"; email: string }
   | { type: "CONFIRM_EMAIL_BONUS"; code: string }
@@ -45,9 +54,9 @@ export type Message =
         rate_limit?: RateLimitInfo;
       };
     }
-  | { type: "PASTE_TEXT"; payload: { text: string } }
-  | { type: "OPEN_AND_PASTE"; payload: { url: string; text: string } }
-  | { type: "IMPROVE_ACTIVE_FIELD" }
+  | { type: "PASTE_TEXT"; payload: { text: string; account_epoch: string } }
+  | { type: "OPEN_AND_PASTE"; payload: { url: string; text: string; account_epoch: string } }
+  | { type: "IMPROVE_ACTIVE_FIELD"; account_epoch: string }
   | { type: "TRACK_EVENT"; payload: AnalyticsTrackPayload }
   | { type: "TRACK_EVENTS"; payload: { events: AnalyticsTrackPayload[] } }
   | { type: "FLUSH_ANALYTICS" };

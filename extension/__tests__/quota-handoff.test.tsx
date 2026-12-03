@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
+import { AccountBoundary } from "@shared/account-boundary";
 import { App } from "../entrypoints/popup/App";
 import { openQuotaWindow } from "../shared/quota-window";
 import { loadSelectionSession } from "../shared/selection";
@@ -390,7 +391,46 @@ it.each(
     await act(async () => insert.click());
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(target, {
       type: "PASTE_TEXT",
-      payload: { text: "Toolbar result" },
+      payload: { text: "Toolbar result", account_epoch: "" },
     });
+  },
+);
+
+it.each(["account-a", "account-b"])(
+  "keeps quota handoff custody when opened by %s",
+  async (currentEpoch) => {
+    state.portal_auth_epoch = "account-a";
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as { type?: string }).type === "GET_LIMITS") throw new Error("offline");
+      return { ok: true };
+    });
+    await openQuotaWindow(
+      "private",
+      { rate_limit: quota } as never,
+      { incognito: true } as never,
+      "general",
+      "account-a",
+    );
+    const options = vi.mocked(browser.windows.create).mock.calls.at(-1)![0]!;
+    const session = await loadSelectionSession(
+      new URL(String(options.url), "https://extension.test").search,
+    );
+    expect(session).toMatchObject({ initialQuotaAccountEpoch: "account-a" });
+    state.portal_auth_epoch = currentEpoch;
+    await act(async () =>
+      root.render(
+        <AccountBoundary>
+          <App {...session} />
+        </AccountBoundary>,
+      ),
+    );
+    if (currentEpoch === "account-a") {
+      expect(host.querySelector('[role="dialog"]')?.textContent).toContain(
+        "Get 50 more improvements?",
+      );
+    } else {
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      expect(host.textContent).not.toContain("Get 50 more improvements?");
+    }
   },
 );

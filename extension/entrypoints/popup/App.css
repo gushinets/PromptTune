@@ -1223,3 +1223,32 @@ textarea.improved-textarea {
 .email-bonus-modal .email-bonus-error {
   color: #fda4af;
 }
+
+.account-control {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border-color, #dddddd);
+  font-size: 12px;
+}
+.account-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.account-control button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--border-color, #dddddd);
+  border-radius: 6px;
+  padding: 4px 8px;
+  margin-left: 4px;
+  cursor: pointer;
+}
+.account-control button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.account-control p {
+  margin: 6px 0;
+}

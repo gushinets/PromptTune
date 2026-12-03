@@ -1,0 +1,107 @@
+# Payment Portal login (ANY-955)
+
+Chrome login uses background-owned PKCE and Portal V2. The registered backend callback is a fragment relay page; delegated Portal credentials stay on the backend, while the extension receives an independent opaque session handle. Paid rights, manifest publication and consumption belong to ANY-956/957.
+
+## Server configuration
+
+Configure all seven values together. Missing all values disables login; partial or invalid configuration fails startup. Keep service keys server-side, outside extension builds and tickets.
+
+```dotenv
+PORTAL_API_URL=https://portal-api.example.com
+PORTAL_AUTHORIZE_URL=https://portal.example.com/ru/backend/authorize
+PORTAL_SERVICE_KEY=<PromptTune-to-Portal service key>
+PORTAL_CONSUMER_ID=prompt-optimizer
+PORTAL_TENANT_ID=anytoolai
+PORTAL_REGION=ru
+PORTAL_CALLBACK_URL=https://api.anytoolai.store/v1/auth/callback
+```
+
+Register the identical callback URL in Portal's private `BACKEND_CONSUMERS` and public `BACKEND_CALLBACKS`. The consumer needs `backend-session:exchange` and `backend-session:introspect`. With `allowed_products: []`, Portal does not request the capability manifest, so login can be tested independently. The opposite Portal-to-PromptTune key is reserved for manifest/other authorized backend operations; it is not the login service key.
+
+Apply `alembic upgrade head` (identity-link migration `009`), allowlist every exact `chrome-extension://<id>` origin in `ALLOWED_ORIGINS`, and build Chrome with `identity` permission and minimum Chrome 116. When running behind Caddy, configure Uvicorn's `FORWARDED_ALLOW_IPS` with the actual backend-facing trusted Caddy addresses and recreate the API container. Never trust every peer. Otherwise all proxied users share the same login IP admission bucket. Validate callback origin forwarding as well as distinct client IPs before activation.
+
+Production registration, credentials and deployment are separate from the local acceptance below. No production settings were enabled by this implementation.
+
+## V2 protocol and callback
+
+The adapter follows the [Portal product backend contract](https://github.com/gushinets/payments-portal/blob/bfabca05/docs/contracts/product-backend-api/README.md).
+
+1. Chrome creates independent random state/verifier and stores the attempt before opening `launchWebAuthFlow`. `/v1/auth/start` saves an allowlisted extension ID and S256 challenge. The authorize query contains exactly `consumer_id`, `state`, `code_challenge`, `code_challenge_method=S256`.
+2. Portal selects the registered backend callback by consumer and sends the browser there with `#code=…&state=…`. GET `/v1/auth/callback` serves a no-store HTML page; query parameters are rejected. Its nonce-protected script clears the fragment from browser history synchronously before any asynchronous work.
+3. The page POSTs code/state (or cancellation) to `/v1/auth/callback/resolve`. The resolver requires the exact same-origin Origin header, bounded JSON, a live attempt and a still-allowlisted extension. It selects a server-owned `https://<id>.chromiumapp.org/portal-callback#…` URL. The page navigates there; Chrome intercepts it and resolves the initiating native flow. Arbitrary redirects are never accepted. Responses use no-store/no-referrer, CSP and frame restrictions; errors never echo supplied secrets.
+4. Chrome verifies state and the exact Chromium callback origin/path. `/v1/auth/exchange` atomically consumes the attempt and checks the verifier. Its upstream request is only `{code, code_verifier}`, authenticated by the PromptTune service Bearer.
+5. The adapter requires V2 `schema_version`, Bearer token type, configured consumer/tenant/region, canonical UUID user, safe positive policy revision and a future UTC `expires_at`. It sends `{access_token}` to introspection and requires matching identity/revision and future UTC `valid_until`. Provisional `expires_in`/`active` responses are rejected.
+6. The local deadline is the floored earliest of exchange expiry, introspection validity and the 24-hour local cap. DB commit/close precedes Redis publication; deadlines are never extended by persistence. Every protected operation introspects again and checks the saved identity/revision. Definitive V2 delegated-user refusals fail with 401 and remove the local handle, without guest fallback. Service-key rejection (`service_unauthorized`), service permission refusal, unknown/malformed errors, unsupported or malformed HTTP-success introspection envelopes, and routing/dependency failures return generic 503 and preserve the handle for the next introspection after recovery. Introspection validates the complete envelope before interpreting authority, including the exact V2 extended UTC timestamp spelling (seconds required; optional dot fraction; Z or +00:00): a well-formed V2 scope/identity/policy mismatch or genuine expiry remains 401. No upstream body or error code is exposed. Logout removes the local handle, independently of the parent Portal session.
+
+Attempts last 15 minutes and are consumed on the first exchange, including failed proof/code attempts. Login admission atomically applies global and resolved-IP Redis buckets before allocating state. Failed or interrupted exchanges require a fresh login; codes are not blindly retried. Starting or canceling sign-in does not abort improvements in other surfaces. After successful publication, only requests submitted under an older epoch are canceled; requests already started under the current owner remain active. Logout retains immediate cancellation. Final improve results/errors wait for the account publication lock, so same-owner credential refresh does not turn a valid result into an aborted response.
+
+The browser exchange deadline is 28 seconds. Backend response waiting is independently bounded to 24 seconds plus at most two seconds of shielded Redis cleanup. A retained operation owns its DB session until cancellation/close finishes, so slow database unwind does not delay the timeout response. Abandonment checks prevent late DB publication; operation-side cleanup removes a Redis write that finishes after request-side cleanup. Expiry is checked before and after Redis publication.
+
+Chrome can keep the interactive native window open beyond PKCE validity. Sign-in remains pending until that native flow and cleanup settle; close an abandoned/expired window before retrying. The next click creates fresh state/verifier. Browser restart clears the extension session and requires login again.
+
+Run Uvicorn with `--no-access-log`; the application logger records paths without queries. Preserve Caddy callback redaction in global runtime and site access logs. Do not log request bodies, authorization headers, callback values or response Location.
+
+## Account custody and storage
+
+Login history links the original installation ID to verified canonical identity. Guest installation ID, quota and email bonus remain separate. Libraries are selected by SHA-256 of `[tenant_id, region, user_id]`; `library` remains the guest library.
+
+Real owner changes and logout clear transient drafts/results/handoffs and advance the epoch. Reauthentication as the same verified tenant/region/user refreshes credentials while retaining drafts, results, pending saves, epoch and browser handoff nonce. The epoch field is not republished, so existing editors do not reload. Submitted text, delayed results, manual paste, new-tab paste and native selection handoffs retain source custody. Hotkey commands prepare cold-start ownership before dispatch and carry that epoch to content; content snapshots composer text before asking the worker to validate the same epoch, reject live custody changes while preparing the epoch, and insert a result only if the field is still editable and its text still equals the command-time snapshot. A live publication, queued revision change or unresolved recovery rejects native selected text rather than relabeling it. Cold browser guest recovery still preserves the first new selection.
+
+A private journal distinguishes pending recovery from committed publication and completed restoration cleanup. Pending journals block operations/new transitions and are restored by AUTH_INIT even if a failed final rollback already cleared the public marker. Committed/restored leftovers do not replay the previous account; restoration records its terminal state before best-effort journal deletion. Guest-to-account publication also saves a guest-only draft/custody backup in storage.local before removing transient work. This backup contains no credentials and survives a full browser restart that clears storage.session. An interrupted publication restores guest work with a fresh browser nonce; accepted publication replaces the backup with a payload-free committed marker before cleanup. Authenticated-account credentials and recovery snapshots remain in private session storage. Content scripts validate private readiness in the background without triggering recovery, then recheck the public epoch/marker immediately before insertion. Private session storage is not exposed to content scripts.
+
+Session expiry is checked inside the publication locks before mutation, before credentials and after credentials/nonce/final owner writes and both private/durable committed-journal acknowledgments. Failure restores prior drafts/custody and revokes the newly returned backend handle. Publication is accepted after the private commit and, for guest login, durable backup commit, with immediate liveness checks after each acknowledgment. Journal deletion then performs cleanup. An expiry failure re-arms pending recovery, including the full guest backup, before compensating writes.
+
+Guest and account libraries share a 6 MiB budget. Pending-save reservation never deletes saved prompts; quota failure rejects before remote work. Shared pruning occurs atomically with successful save completion. Failed remote saves retain every library.
+
+## Isolated local development
+
+Use the updated ANY-961 instructions to launch a separate Portal clone and fresh DB. On the local backend, HTTP is allowed only with both explicit settings:
+
+```dotenv
+APP_ENV=development
+PORTAL_ALLOW_LOOPBACK_HTTP=true
+PORTAL_API_URL=http://localhost:39669
+PORTAL_AUTHORIZE_URL=http://localhost:39669/ru/backend/authorize
+PORTAL_CALLBACK_URL=http://127.0.0.1:8099/v1/auth/callback
+```
+
+All HTTP URL hosts must be literal loopback IPs or exact `localhost`. Public/LAN HTTP and HTTP opt-in in production are rejected. Use the same callback in both Portal registries. Trusted local HTTPS is also supported without the opt-in.
+
+Build a local Chrome extension with:
+
+```bash
+VITE_API_BASE_URL=http://localhost:8099 VITE_BACKEND_MODE=fastapi \
+VITE_PORTAL_ALLOW_LOOPBACK_HTTP=true VITE_ANALYTICS_ENABLED=false npm run build
+```
+
+The extension permits HTTP authorization only when explicitly opted in and both the backend API and authorization page are loopback HTTP. Default/release builds retain HTTPS. Add the actual unpacked extension ID to the local backend allowlist. Keep keys, local DB configuration and test-account credentials in ignored private files.
+
+## Verification
+
+Backend tests require disposable PostgreSQL and Redis for native integration coverage. Run `pytest tests`, Ruff check/format, extension tests/typecheck/lint/format and the Chrome production build. Passing fixture tests alone does not establish producer compatibility; record Portal revision and actual runtime checks separately. See the [V2 implementation and acceptance record](superpowers/plans/2026-12-02-any955-portal-v2.md).
+
+Account status applies only the latest request across initial load, focus, pending polling and post-action refresh; starting login/logout invalidates older replies. Pending polls wait for the preceding poll to finish before scheduling another. Incognito context-menu clicks open the private-mode explanation directly, including during account publication/recovery, without capturing or storing selected text.
+
+Logout synchronously invalidates the login generation, including attempts still computing PKCE or awaiting persistence. Login rechecks that generation after each preparation/native-flow await so a pre-logout start cannot reopen Portal or publish credentials; a fresh sign-in remains available after the canceled operation settles.
+
+Account expiry/revocation retains the credential and continues to return 401 until explicit sign-in/sign-out; the UI labels this as reauthentication required rather than guest access. Configuration unavailability is distinct from explicit disabled login: the controls offer Retry and make three bounded automatic retries. Login/logout errors use separate messages, and only an actual guest sees a guest-continuation promise. Status samples credentials after config and retries if publication changes the sample. Completed attempts are consumed before publication and cannot replay or look pending if best-effort deletion fails.
+
+Content insertion acquires a short-lived background Port lease. The background validates the source epoch under the account publication lock, offers a grant, and requires content acceptance before authorizing a write. Each grant has a unique ID and a shared two-second deadline; both endpoints cancel terminally on timeout/disconnect. The background revokes a stalled grant and releases publication independently of renderer responsiveness. Content rejects expired or late offer/commit messages and rechecks the deadline after field preflight immediately before the synchronous DOM write. Completion/disconnect releases publication normally. Library key selection and its read likewise share one lock. Quota handoffs carry their epoch independently of selection/draft props, so a foreign quota-only snapshot is discarded.
+
+Portal fixed URLs reject literal query/fragment delimiters, including empty components; callbacks require the full exact route with no path parameters. PORTAL_REGION is limited to the database region capacity of 64 characters; PORTAL_TENANT_ID and PORTAL_CONSUMER_ID are each limited to 128 characters. Protected requests recheck the saved local deadline after awaited introspection.
+
+Account boundaries wait for the publication lock after epoch notifications and compare the settled epoch with the mounted editor before reloading. Failed login rollback therefore preserves the existing editor and its pending improvement. Shortcuts capture the supplied command tab (or active-tab fallback) before awaiting account preparation. Session validation 503/network failures preserve the handle and show a retryable outage independently of login configuration; only 401 or local expiry asks for reauthentication.
+
+Callback relay failures explicitly instruct the user to close the sign-in window before retrying; closing the native flow settles its promise and releases the sign-in control. Failed status refresh after an acknowledged login/logout is a retryable status outage, not an action failure. Status rechecks absolute credential expiry after awaited validation.
+
+Mounted editors observe public/private recovery markers as well as epoch changes. Once publication settles, unresolved recovery blocks editing and offers AUTH_INIT Retry; a confirmed same-epoch rollback preserves the mounted editor. Native selection admission is invalidated across both queued and already-running recovery. Logout writes terminal attempt state and invalidates callbacks even when deletion fails; any unpublished exchanged handle is revoked on subsequent local failure, including attempt-read failure.
+
+Manual paste snapshots the field before waiting and declines to overwrite a newer edit. A current-account exhausted hotkey result can still open quota UI if composer edits prevent insertion, without insertion analytics. Handoffs validate custody before one-shot consumption, and generic draft reads share the private recovery readiness guard.
+
+Exchange request validation returns a constant no-store 422 response without submitted values or Pydantic input details. Delegated tokens are validated before introspection against RFC 6750's Bearer alphabet and optional trailing padding, with total length 43–512; malformed producer tokens fail with 502.
+
+Canceled/failed native sign-in attempts become terminal independently of deletion, so a failed cleanup cannot leave guest sign-in pending for the attempt TTL. Status recognizes both persisted and worker terminal evidence. Local logout also proceeds after a failed initial credential snapshot read; upstream revocation is best effort when that snapshot is unavailable. Invalid or refused account-status replies use the same unavailable/Retry path as transport failure, with stale replies ignored.
+
+Library deletion and local save resolve the active key inside the mutation lock. Remote saves bind their reservation there and refuse to commit after the active account changes.
+
+Callback progress/recovery instructions and account-state changes use persistent polite, atomic status regions. The account region exists empty before the first status response, so asynchronous guest/sign-in/reauthentication/outage transitions update an existing accessible node.

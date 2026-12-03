@@ -4,12 +4,16 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import type { Message } from "@shared/messages";
+import * as analytics from "@shared/analytics";
 
 let handle: (message: Message) => Promise<unknown>;
 let focusListener: EventListener;
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  vi.mocked(browser.storage.local.get).mockResolvedValue({});
+  vi.mocked(browser.storage.session.get).mockResolvedValue({});
+  vi.mocked(browser.runtime.sendMessage).mockResolvedValue({ ok: true });
   vi.stubGlobal("defineContentScript", (script: unknown) => script);
   const listeners = vi.spyOn(document, "addEventListener");
   const { default: script } = await import("../entrypoints/content/index");
@@ -40,7 +44,7 @@ it.each(["password", "email"])(
         throw new Error("Monthly improvement quota exhausted");
       return { ok: true };
     });
-    await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
     expect(browser.runtime.sendMessage).not.toHaveBeenCalled();
     expect(field.value).toBe("fake-sensitive-value@example.com");
   },
@@ -53,7 +57,9 @@ it.each(["textarea", "div"])("rejects a detached previously focused %s", async (
   document.body.append(field);
   field.focus();
   field.remove();
-  expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+  ).toEqual({
     success: false,
   });
   expect(field instanceof HTMLTextAreaElement ? field.value : field.innerText).not.toBe(
@@ -68,7 +74,9 @@ it.each(["readOnly", "disabled"] as const)(
     document.body.append(field);
     field.focus();
     field[property] = true;
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: false,
     });
     expect(field.value).toBe("");
@@ -83,7 +91,9 @@ it.each(["checkbox", "radio", "range", "number", "date", "file", "button"])(
     document.body.append(field);
     field.focus();
     const original = field.value;
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: false,
     });
     expect(field.value).toBe(original);
@@ -97,7 +107,9 @@ it.each(["text", "search"])(
     field.type = type;
     document.body.append(field);
     field.focus();
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: true,
     });
     expect(field.value).toBe("New prompt");
@@ -108,7 +120,9 @@ it("acknowledges insertion into a live editable composer", async () => {
   const field = document.createElement("textarea");
   document.body.append(field);
   field.focus();
-  expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+  ).toEqual({
     success: true,
   });
   expect(field.value).toBe("New prompt");
@@ -140,7 +154,10 @@ it.each(["textarea", "input"])(
       field.focus();
       let response;
       await act(async () => {
-        response = await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } });
+        response = await handle({
+          type: "PASTE_TEXT",
+          payload: { text: "New prompt", account_epoch: "" },
+        });
       });
       expect(response).toEqual({ success: true });
       expect(changed).toHaveBeenCalledWith("New prompt");
@@ -164,7 +181,9 @@ it("rejects insertion when the editor restores its previous text", async () => {
   });
   document.body.append(field);
   field.focus();
-  expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+  ).toEqual({
     success: false,
   });
 });
@@ -184,7 +203,10 @@ it("does not acknowledge a React-controlled composer that rejects the change", a
     field.focus();
     let response;
     await act(async () => {
-      response = await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } });
+      response = await handle({
+        type: "PASTE_TEXT",
+        payload: { text: "New prompt", account_epoch: "" },
+      });
     });
     expect(response).toEqual({ success: false });
     expect(field.value).toBe("Previous");
@@ -205,7 +227,9 @@ it.each(["password", "email", "tel", "url"])(
     field.value = "existing-value";
     document.body.append(field);
     field.focus();
-    expect(await handle({ type: "PASTE_TEXT", payload: { text: "New prompt" } })).toEqual({
+    expect(
+      await handle({ type: "PASTE_TEXT", payload: { text: "New prompt", account_epoch: "" } }),
+    ).toEqual({
       success: false,
     });
     expect(field.value).toBe("existing-value");
@@ -220,6 +244,8 @@ it.each([0, 1])(
     field.value = "Original";
     document.body.append(field);
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
+      if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
       if ((message as { type?: string }).type === "IMPROVE_REQUEST")
         return {
           request_id: "last",
@@ -238,7 +264,7 @@ it.each([0, 1])(
         };
       return { ok: true };
     });
-    await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
     expect(field.value).toBe("Inserted last result");
     const call = expect.objectContaining({ type: "SHOW_QUOTA" });
     if (pending === 0) expect(browser.runtime.sendMessage).toHaveBeenCalledWith(call);
@@ -252,11 +278,13 @@ it("routes an exhausted hotkey attempt to quota UI without changing the field", 
   field.value = "Existing result";
   document.body.append(field);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
+    if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((message as { type?: string }).type === "IMPROVE_REQUEST")
       throw new Error("API 429: Monthly improvement quota exhausted");
     return { ok: true };
   });
-  await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   expect(field.value).toBe("Existing result");
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
     expect.objectContaining({ type: "SHOW_QUOTA" }),
@@ -274,15 +302,235 @@ it.each([
   field.value = "Existing prompt";
   document.body.append(field);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
+    if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((message as Message).type === "IMPROVE_REQUEST")
-      return { type: "IMPROVE_ERROR", error: { kind: "api", status, detail } };
+      return {
+        type: "IMPROVE_ERROR",
+        account_epoch: "submitted-account",
+        error: { kind: "api", status, detail },
+      };
     return { ok: true };
   });
-  const work = handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  const work = handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   if (status === 502) await expect(work).rejects.toMatchObject({ status: 502 });
   else await work;
   expect(field.value).toBe("Existing prompt");
   const showQuota = expect.objectContaining({ type: "SHOW_QUOTA" });
-  if (status === 429) expect(browser.runtime.sendMessage).toHaveBeenCalledWith(showQuota);
+  if (status === 429)
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "SHOW_QUOTA",
+        payload: expect.objectContaining({ account_epoch: "submitted-account" }),
+      }),
+    );
   else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(showQuota);
 });
+
+it.each(["changed", "transitioning"])(
+  "does not insert a result delivered while the account is %s",
+  async (state) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "original";
+    document.body.append(field);
+    let epoch = "account-a";
+    let transitioning = false;
+    vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
+      portal_auth_epoch: epoch,
+      portal_auth_transition: transitioning ? { pending: true } : undefined,
+    }));
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
+      if ((message as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: epoch };
+      if ((message as Message).type === "IMPROVE_REQUEST") {
+        if (state === "changed") epoch = "account-b";
+        else transitioning = true;
+        return {
+          type: "IMPROVE_RESULT",
+          payload: {
+            request_id: "result",
+            improved_text: "account-a private result",
+            account_epoch: "account-a",
+          },
+        };
+      }
+      return { ok: true };
+    });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "account-a" });
+    expect(field.value).toBe("original");
+  },
+);
+
+it.each(["changed", "transitioning"])(
+  "rejects manual paste delivered while account is %s",
+  async (state) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "next user's composer";
+    document.body.append(field);
+    vi.mocked(browser.storage.local.get).mockResolvedValue({
+      portal_auth_epoch: state === "changed" ? "account-b" : "account-a",
+      portal_auth_transition: state === "transitioning" ? { pending: true } : undefined,
+    });
+    const response = await handle({
+      type: "PASTE_TEXT",
+      payload: { text: "account-a private result", account_epoch: "account-a" },
+    } as Message);
+    expect(response).toEqual({ success: false });
+    expect(field.value).toBe("next user's composer");
+  },
+);
+
+it("accepts manual paste belonging to the current account", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  document.body.append(field);
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ portal_auth_epoch: "account-a" });
+  expect(
+    await handle({
+      type: "PASTE_TEXT",
+      payload: { text: "current result", account_epoch: "account-a" },
+    }),
+  ).toEqual({ success: true });
+  expect(field.value).toBe("current result");
+});
+
+it("validates paste in background without reading private session storage in content", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  document.body.append(field);
+  vi.mocked(browser.storage.session.get).mockRejectedValue(
+    new Error("Access denied for this context"),
+  );
+  vi.mocked(browser.runtime.sendMessage).mockResolvedValue({ ok: true });
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "guest result", account_epoch: "" } }),
+  ).toEqual({ success: true });
+  expect(browser.storage.session.get).not.toHaveBeenCalled();
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+    type: "ASSERT_ACCOUNT_EPOCH",
+    account_epoch: "",
+  });
+});
+
+it("rejects paste when background blocks recovery despite a matching local epoch", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "keep composer";
+  document.body.append(field);
+  vi.mocked(browser.runtime.sendMessage).mockResolvedValue({ ok: false });
+  expect(
+    await handle({ type: "PASTE_TEXT", payload: { text: "unresolved result", account_epoch: "" } }),
+  ).toEqual({ success: false });
+  expect(field.value).toBe("keep composer");
+});
+
+it("submits the hotkey-time prompt and preserves later edits during account lookup", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "Draft A at command";
+  document.body.append(field);
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const message = raw as Message;
+    if (message.type === "GET_ACCOUNT_EPOCH") {
+      entered();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { account_epoch: "" };
+    }
+    if (message.type === "IMPROVE_REQUEST")
+      return { request_id: "command-a", improved_text: "Improved A", account_epoch: "" };
+    return { ok: true };
+  });
+  const improve = handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  await waiting;
+  field.value = "Draft B edited while waiting";
+  release();
+  await improve;
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "IMPROVE_REQUEST",
+      payload: expect.objectContaining({ text: "Draft A at command", account_epoch: "" }),
+    }),
+  );
+  expect(field.value).toBe("Draft B edited while waiting");
+});
+
+it("preserves text edited while a manual paste waits for its grant", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "original composer";
+  document.body.append(field);
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "ASSERT_ACCOUNT_EPOCH") {
+      entered();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    }
+    return { ok: true };
+  });
+  const paste = handle({ type: "PASTE_TEXT", payload: { text: "late paste", account_epoch: "" } });
+  await waiting;
+  field.value = "new user edit";
+  release();
+  expect(await paste).toEqual({ success: false });
+  expect(field.value).toBe("new user edit");
+});
+
+it.each(["current", "changed"])(
+  "handles exhausted quota for an edited composer with %s account",
+  async (account) => {
+    const track = vi.spyOn(analytics, "trackEvent").mockResolvedValue(undefined);
+    let assertions = 0;
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "command original";
+    document.body.append(field);
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const message = raw as Message;
+      if (message.type === "ASSERT_ACCOUNT_EPOCH") {
+        assertions++;
+        return { ok: account !== "changed" || assertions < 2 };
+      }
+      if (message.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (message.type === "IMPROVE_REQUEST") {
+        field.value = "new user edit";
+        return {
+          request_id: "last",
+          improved_text: "uninserted result",
+          account_epoch: "",
+          rate_limit: {
+            remaining: 0,
+            total: 50,
+            exhausted: true,
+            pending_improvements: 0,
+            per_day_remaining: 0,
+            per_day_total: 50,
+            per_minute_remaining: 9,
+            per_minute_total: 10,
+          },
+        };
+      }
+      return { ok: true };
+    });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    expect(field.value).toBe("new user edit");
+    const showQuota = expect.objectContaining({ type: "SHOW_QUOTA" });
+    if (account === "current") expect(browser.runtime.sendMessage).toHaveBeenCalledWith(showQuota);
+    else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(showQuota);
+    expect(track).not.toHaveBeenCalled();
+  },
+);

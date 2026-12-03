@@ -62,11 +62,12 @@ const hosts: [string, ImproveGoal][] = [
 
 it.each(hosts)("hotkey on %s sends goal %s and inserts the result", async (hostname, goal) => {
   const { field, handle } = await startContentScript(hostname);
-  vi.mocked(browser.runtime.sendMessage).mockResolvedValue({
-    request_id: "hostname-test",
-    improved_text: "Improved prompt",
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
+    if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    return { request_id: "hostname-test", improved_text: "Improved prompt" };
   });
-  await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
     type: "IMPROVE_REQUEST",
     payload: expect.objectContaining({ text: "Original prompt", goal, site: location.hostname }),
@@ -77,15 +78,17 @@ it.each(hosts)("hotkey on %s sends goal %s and inserts the result", async (hostn
 it.each(hosts)("quota handoff on %s preserves goal %s", async (hostname, goal) => {
   const { field, handle } = await startContentScript(hostname);
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "ASSERT_ACCOUNT_EPOCH") return { ok: true };
+    if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
     if ((raw as Message).type === "IMPROVE_REQUEST") {
       throw new Error("API 429: Monthly improvement quota exhausted");
     }
     return undefined;
   });
-  await handle({ type: "IMPROVE_ACTIVE_FIELD" });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
     type: "SHOW_QUOTA",
-    payload: { original: "Original prompt", goal },
+    payload: { original: "Original prompt", goal, account_epoch: "" },
   });
   expect(field.value).toBe("Original prompt");
 });

@@ -342,7 +342,7 @@ it("uses the exact selected text instead of a previous result and improves it on
   await click("Insert");
   expect(browser.tabs.sendMessage).toHaveBeenCalledWith(42, {
     type: "PASTE_TEXT",
-    payload: { text: "Better selection" },
+    payload: { text: "Better selection", account_epoch: "" },
   });
 });
 
@@ -379,7 +379,7 @@ it("restores a selected result in the panel and keeps Insert bound after tab swi
   await click("Insert");
   expect(browser.tabs.sendMessage).toHaveBeenCalledWith(42, {
     type: "PASTE_TEXT",
-    payload: { text: "Selected result" },
+    payload: { text: "Selected result", account_epoch: "" },
   });
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 2100));
@@ -434,7 +434,7 @@ it("clears a restored selection's source binding when starting a new prompt", as
   await click("Insert");
   expect(browser.tabs.sendMessage).toHaveBeenCalledWith(99, {
     type: "PASTE_TEXT",
-    payload: { text: "New result" },
+    payload: { text: "New result", account_epoch: "" },
   });
   const saved = vi
     .mocked(browser.storage.local.set)
@@ -477,7 +477,7 @@ it("keeps the normal browser target after New in a standalone selection window",
   await click("Insert");
   expect(browser.tabs.sendMessage).toHaveBeenCalledWith(42, {
     type: "PASTE_TEXT",
-    payload: { text: "Result" },
+    payload: { text: "Result", account_epoch: "" },
   });
   const open = vi.fn().mockResolvedValue(undefined);
   Object.assign(browser, { sidePanel: { open } });

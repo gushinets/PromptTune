@@ -161,7 +161,7 @@ it.each(bindingCases.flatMap((entry) => [false, true].map((panel) => ({ ...entry
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(panel ? 42 : 11, {
       type: "PASTE_TEXT",
-      payload: { text: "New result" },
+      payload: { text: "New result", account_epoch: "" },
     });
   },
 );
@@ -176,7 +176,7 @@ it.each(bindingCases)(
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(borrowed ? 42 : 11, {
       type: "PASTE_TEXT",
-      payload: { text: "Original result" },
+      payload: { text: "Original result", account_epoch: "" },
     });
   },
 );
@@ -205,7 +205,7 @@ it.each(bindingCases.flatMap((entry) => [false, true].map((panel) => ({ ...entry
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(11, {
       type: "PASTE_TEXT",
-      payload: { text: "New result" },
+      payload: { text: "New result", account_epoch: "" },
     });
     vi.mocked(browser.tabs.sendMessage).mockClear();
     if (!panel) await switchSurface(true, "New result");
@@ -214,7 +214,7 @@ it.each(bindingCases.flatMap((entry) => [false, true].map((panel) => ({ ...entry
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledExactlyOnceWith(11, {
       type: "PASTE_TEXT",
-      payload: { text: "New result" },
+      payload: { text: "New result", account_epoch: "" },
     });
   },
 );
@@ -230,7 +230,7 @@ it("opens the panel for a generic toolbar restore using its active tab", async (
   await click("Insert");
   expect(browser.tabs.sendMessage).toHaveBeenCalledWith(42, {
     type: "PASTE_TEXT",
-    payload: { text: "Original result" },
+    payload: { text: "Original result", account_epoch: "" },
   });
 });
 
@@ -274,7 +274,7 @@ it.each(
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(42, {
       type: "PASTE_TEXT",
-      payload: { text: "New result" },
+      payload: { text: "New result", account_epoch: "" },
     });
     vi.mocked(browser.tabs.sendMessage).mockClear();
     await act(async () => root.unmount());
@@ -294,7 +294,7 @@ it.each(
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(99, {
       type: "PASTE_TEXT",
-      payload: { text: "New result" },
+      payload: { text: "New result", account_epoch: "" },
     });
   },
 );
@@ -373,7 +373,7 @@ it.each([
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(11, {
       type: "PASTE_TEXT",
-      payload: { text: "Original result" },
+      payload: { text: "Original result", account_epoch: "" },
     });
     vi.mocked(browser.tabs.sendMessage).mockClear();
     await click("New");
@@ -389,7 +389,7 @@ it.each([
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(launchTab, {
       type: "PASTE_TEXT",
-      payload: { text: "New result" },
+      payload: { text: "New result", account_epoch: "" },
     });
     vi.mocked(browser.tabs.sendMessage).mockClear();
     await switchSurface(true, "New result");
@@ -398,7 +398,7 @@ it.each([
     await click("Insert");
     expect(browser.tabs.sendMessage).toHaveBeenCalledWith(launchTab, {
       type: "PASTE_TEXT",
-      payload: { text: "New result" },
+      payload: { text: "New result", account_epoch: "" },
     });
   },
 );

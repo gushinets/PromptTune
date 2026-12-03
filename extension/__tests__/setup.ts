@@ -61,9 +61,19 @@ vi.mock("webextension-polyfill", async () => {
       runtime: {
         onStartup: { addListener: vi.fn() },
         onConnect: { addListener: vi.fn() },
-        connect: vi.fn(() => {
-          const { client, server } = createPortPair();
+        connect: vi.fn((options?: { name?: string }) => {
+          const { client, server } = createPortPair(options?.name);
+          let insertion: { id: string; account_epoch: string; expires_at: number };
           server.onMessage.addListener((message: unknown) => {
+            if (options?.name === "prompttune-account-insertion") {
+              const value = message as typeof insertion & { type: string };
+              if (value.type === "request") {
+                insertion = value;
+                server.postMessage({ ...insertion, type: "offer" });
+              } else if (value.type === "accept")
+                server.postMessage({ ...insertion, type: "commit" });
+              return;
+            }
             server.postMessage({
               ready: true,
               client_request_id: (message as { client_request_id: string }).client_request_id,

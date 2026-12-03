@@ -394,6 +394,7 @@ describe("App", () => {
           original_text: "Original | prompt",
           improved_text: "Keep this successful result",
         }),
+        undefined,
       );
       expect(restoredData.library).toEqual([
         expect.objectContaining({
@@ -2199,7 +2200,7 @@ describe("App", () => {
     });
     expect(vi.mocked(browser.tabs.sendMessage)).toHaveBeenCalledWith(123, {
       type: "PASTE_TEXT",
-      payload: { text: "Improved prompt" },
+      payload: { text: "Improved prompt", account_epoch: "" },
     });
     expect(container.textContent).toContain("Inserted!");
     expect(browser.runtime.sendMessage).toHaveBeenCalledWith(

@@ -1,3 +1,4 @@
+import { AUTH_EPOCH_KEY, assertAccountEpoch } from "./portal-session";
 import { extractRateLimitResponse } from "./response-utils";
 import type { RateLimitInfo } from "./types";
 import browser from "webextension-polyfill";
@@ -21,6 +22,7 @@ export const SELECTION_CLEANUP_ALARM = "optimizer-selection-cleanup";
 const SELECTION_KEY_PREFIX = "optimizer_selection_";
 
 export interface PromptSelection {
+  accountEpoch?: string;
   text: string;
   sourceTabId?: number;
   sourceSessionId?: string;
@@ -33,6 +35,7 @@ export async function openSelection(
   text: string,
   sourceTabId?: number,
   incognito = false,
+  expectedAccountEpoch?: string,
 ): Promise<void> {
   // The optimizer persists drafts in shared local storage, so private selections cannot enter it.
   if (incognito) {
@@ -45,11 +48,16 @@ export async function openSelection(
     });
     return;
   }
+  const accountEpoch =
+    expectedAccountEpoch ??
+    ((await browser.storage.local.get(AUTH_EPOCH_KEY))[AUTH_EPOCH_KEY] as string | undefined) ??
+    "";
   const sourceSessionId = sourceTabId !== undefined ? await ensureBrowserSessionId() : undefined;
   const draftSessionId = crypto.randomUUID();
   const draftCreatedAt = Date.now();
   const key = `${SELECTION_KEY_PREFIX}${draftSessionId}`;
   await setOptimizerHandoff(key, {
+    accountEpoch,
     text,
     sourceTabId,
     sourceSessionId,
@@ -85,7 +93,13 @@ export async function readSelection(search: string): Promise<PromptSelection | u
     await browser.storage.local.remove(key).catch(() => undefined);
     return;
   }
+  try {
+    await assertAccountEpoch(value.accountEpoch ?? "");
+  } catch {
+    return;
+  }
   return {
+    ...(typeof value.accountEpoch === "string" ? { accountEpoch: value.accountEpoch } : {}),
     text: value.text,
     ...(typeof value.draftSessionId === "string" ? { draftSessionId: value.draftSessionId } : {}),
     ...(typeof value.draftCreatedAt === "number" ? { draftCreatedAt: value.draftCreatedAt } : {}),
@@ -111,6 +125,7 @@ export async function loadSelectionSession(search: string): Promise<{
   initialSelection?: PromptSelection;
   initialDraft?: PopupSessionDraft;
   initialQuota?: RateLimitInfo;
+  initialQuotaAccountEpoch?: string;
   quotaOnly?: boolean;
   quotaReturnTarget?: { tabId: number; sessionId: string };
 }> {
@@ -147,18 +162,29 @@ export async function loadSelectionSession(search: string): Promise<{
           .get(key)
           .then(async (data) => {
             const payload = data[key] as
-              | { quota?: unknown; sourceSessionId?: string; quotaOnly?: boolean }
+              | {
+                  quota?: unknown;
+                  sourceSessionId?: string;
+                  quotaOnly?: boolean;
+                  accountEpoch?: string;
+                }
               | undefined;
             if (!isLiveHandoff(payload, Date.now())) return null;
             const info = extractRateLimitResponse(payload?.quota);
             return info && payload?.sourceSessionId === (await getBrowserSessionId())
-              ? { info, quotaOnly: payload?.quotaOnly === true }
+              ? {
+                  info,
+                  quotaOnly: payload?.quotaOnly === true,
+                  accountEpoch: payload?.accountEpoch ?? "",
+                }
               : null;
           })
           .catch(() => null)
       : null;
   const initialQuota = {
-    ...(quotaHandoff ? { initialQuota: quotaHandoff.info } : {}),
+    ...(quotaHandoff
+      ? { initialQuota: quotaHandoff.info, initialQuotaAccountEpoch: quotaHandoff.accountEpoch }
+      : {}),
     ...returnTargetProps,
   };
   if (quotaOnlyLaunch || quotaHandoff?.quotaOnly) {
@@ -185,6 +211,7 @@ export async function loadSelectionSession(search: string): Promise<{
   };
   try {
     const initial = await initializePopupSessionDraft({
+      ...(selection.accountEpoch !== undefined ? { accountEpoch: selection.accountEpoch } : {}),
       draftSessionId: id,
       draftCreatedAt: initialSelection.draftCreatedAt,
       sourceTabId: selection.sourceTabId,

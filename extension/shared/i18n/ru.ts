@@ -3,6 +3,20 @@ import { formatCharacterCount } from "../prompt-length";
 import type { TranslationKeys } from "./en";
 
 export const ru: TranslationKeys = {
+  accountInitError: "Не удалось подготовить аккаунт. Повторите попытку, чтобы открыть редактор.",
+  accountSignIn: "Войти",
+  accountSignOut: "Выйти",
+  accountGuest: "Гость",
+  accountSignedIn: "Аккаунт портала",
+  accountPending: "Выполняется вход…",
+  accountSignInAgain: "Войти повторно",
+  accountError: "Вход отменён или недоступен.",
+  accountLogoutError: "Не удалось выйти. Повторите попытку.",
+  accountGuestContinue: "Можно продолжить в гостевом режиме.",
+  accountReauthRequired: "Требуется повторный вход",
+  accountUnavailable: "Аккаунт временно недоступен",
+  accountRetry: "Повторить",
+
   returnToResult: "Вернуться к результату",
   quotaPending: "Улучшения ещё обрабатываются. Остаток обновится после завершения запросов.",
   emailBonusAlreadyClaimed:

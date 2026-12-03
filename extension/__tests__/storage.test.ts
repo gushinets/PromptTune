@@ -11,6 +11,7 @@ import {
   getPopupSessionDraft,
   setPopupSessionDraft,
 } from "@shared/storage";
+import { withPortalAccountLock } from "@shared/portal-session";
 import { LIMITS, STORAGE_KEYS } from "@shared/constants";
 
 describe("storage", () => {
@@ -94,6 +95,39 @@ describe("storage", () => {
       vi.mocked(browser.storage.local.get).mockResolvedValue({});
       const entries = await getAll();
       expect(entries).toEqual([]);
+    });
+
+    it("finishes reading the current library before an account transition can start", async () => {
+      let releaseRead!: () => void;
+      let startedRead!: () => void;
+      const reading = new Promise<void>((resolve) => {
+        startedRead = resolve;
+      });
+      const heldRead = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+        if (key === "portal_auth_owner") return { portal_auth_owner: "account-a" };
+        if (key === "portal_library_account-a") {
+          startedRead();
+          await heldRead;
+          return { "portal_library_account-a": [{ id: "private-a" }] };
+        }
+        return {};
+      });
+      const entries = getAll();
+      await reading;
+      let transitioned = false;
+      const transition = withPortalAccountLock(async () => {
+        transitioned = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(transitioned).toBe(false);
+      releaseRead();
+      expect(await entries).toEqual([{ id: "private-a" }]);
+      await transition;
+      expect(transitioned).toBe(true);
     });
 
     it("saves an entry", async () => {
@@ -309,6 +343,67 @@ describe("storage", () => {
       expect(sizes).toHaveLength(2);
       expect(sizes[1]).toBeLessThanOrEqual(sizes[0]!);
       expect(Math.max(...sizes)).toBeLessThan(10 * 1024 * 1024);
+    });
+
+    it.each(["remove", "save"])(
+      "resolves the library under the mutation lock after a queued account change: %s",
+      async (operation) => {
+        const oldEntry = { id: "old", original: "a", improved: "b", createdAt: 0 };
+        const state: Record<string, unknown> = {
+          portal_auth_owner: "account-a",
+          "portal_library_account-a": [oldEntry],
+          library: [oldEntry],
+        };
+        const writesAfterSwitch: unknown[] = [];
+        let switchAccount: Promise<void> | undefined;
+        let queued = false;
+        vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+          const snapshot = { ...state };
+          if (key === "portal_auth_owner" && !queued) {
+            queued = true;
+            switchAccount = withPortalAccountLock(async () => {
+              delete state.portal_auth_owner;
+            });
+          }
+          return snapshot;
+        });
+        vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+          if (!state.portal_auth_owner && "portal_library_account-a" in data)
+            writesAfterSwitch.push(data);
+          Object.assign(state, data);
+        });
+        if (operation === "remove") await remove("old");
+        else await save({ original: "new", improved: "new" });
+        await switchAccount;
+        expect(writesAfterSwitch).toEqual([]);
+        const entries = [
+          ...(state["portal_library_account-a"] as LibraryEntry[]),
+          ...(state.library as LibraryEntry[]),
+        ];
+        if (operation === "remove")
+          expect(entries.filter((entry) => entry.id === "old")).toHaveLength(1);
+        else expect(entries.filter((entry) => entry.original === "new")).toHaveLength(1);
+      },
+    );
+
+    it("rejects a remote save if the account changes before committing its reservation", async () => {
+      const state: Record<string, unknown> = {
+        portal_auth_owner: "account-a",
+        "portal_library_account-a": [],
+      };
+      vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...state }));
+      vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+        Object.assign(state, data);
+      });
+      await expect(
+        save({ original: "remote", improved: "result" }, async () => {
+          await withPortalAccountLock(async () => {
+            delete state.portal_auth_owner;
+          });
+        }),
+      ).rejects.toThrow();
+      expect(state["portal_library_account-a"]).toEqual([]);
+      expect(state.library).toBeUndefined();
     });
 
     it("removes an entry", async () => {

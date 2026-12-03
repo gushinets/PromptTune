@@ -29,6 +29,7 @@ function toImproveResponse(value: Record<string, unknown>): ImproveResponse | nu
     improved_text: value.improved_text,
   };
 
+  if (typeof value.account_epoch === "string") response.account_epoch = value.account_epoch;
   if ("rate_limit" in value && isRateLimitInfo(value.rate_limit)) {
     response.rate_limit = value.rate_limit;
   }

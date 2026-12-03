@@ -1,3 +1,4 @@
+import { useAccountEpoch } from "@shared/account-boundary";
 import { useEffect, useState, useRef } from "react";
 import browser from "webextension-polyfill";
 import {
@@ -14,8 +15,9 @@ import { readLocalEntries, type PopupSessionDraft } from "@shared/storage";
 import { ensureBrowserSessionId } from "@shared/browser-target";
 import { App } from "../popup/App";
 
-function emptyDraft(): PopupSessionDraft {
+function emptyDraft(accountEpoch?: string): PopupSessionDraft {
   return {
+    ...(accountEpoch !== undefined ? { accountEpoch } : {}),
     draftSessionId: crypto.randomUUID(),
     draftCreatedAt: Date.now(),
     saveOnEditOnly: true,
@@ -34,6 +36,7 @@ function emptyDraft(): PopupSessionDraft {
 
 /** Receive sessions for this window, including when its side panel is already open. */
 export function SidepanelApp() {
+  const accountEpoch = useAccountEpoch();
   const t = useT();
   const mountedAt = useRef(Date.now());
   const recoveryDeadline = useRef(0);
@@ -226,7 +229,7 @@ export function SidepanelApp() {
                     ) {
                       // Startup may still be reading; do not let its late result reset this editor.
                       preservedFreshEditor = true;
-                      setFreshDraft(emptyDraft());
+                      setFreshDraft(emptyDraft(accountEpoch));
                       setFailed(false);
                       editorReady.current = true;
                       setReady(true);
@@ -299,7 +302,7 @@ export function SidepanelApp() {
               !preservedFreshEditor &&
               !editorReady.current
             )
-              setFreshDraft(emptyDraft());
+              setFreshDraft(emptyDraft(accountEpoch));
             editorReady.current = true;
             setReady(true);
           }
@@ -315,7 +318,7 @@ export function SidepanelApp() {
       active = false;
       unsubscribe();
     };
-  }, [attempt]);
+  }, [attempt, accountEpoch]);
   if (failed && !ready)
     return (
       <main role="alert" className="mode-onboarding">

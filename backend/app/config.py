@@ -107,6 +107,15 @@ class BotConfig:
     analytics_retention_months: int
     analytics_ingest_req_per_min: int
 
+    app_env: str = "production"
+    portal_allow_loopback_http: bool = False
+    portal_api_url: str | None = None
+    portal_authorize_url: str | None = None
+    portal_service_key: str | None = None
+    portal_consumer_id: str | None = None
+    portal_tenant_id: str | None = None
+    portal_region: str | None = None
+    portal_callback_url: str | None = None
     llm_reasoning_effort: str | None = None
     free_req_per_ip_min: int = 50
     smtp_host: str | None = None
@@ -125,6 +134,15 @@ class BotConfig:
         llm_model = _get_env("LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini"
 
         return cls(
+            app_env=_get_env("APP_ENV", "production") or "production",
+            portal_allow_loopback_http=_get_bool_env("PORTAL_ALLOW_LOOPBACK_HTTP", False),
+            portal_api_url=_get_env("PORTAL_API_URL"),
+            portal_authorize_url=_get_env("PORTAL_AUTHORIZE_URL"),
+            portal_service_key=_get_env("PORTAL_SERVICE_KEY"),
+            portal_consumer_id=_get_env("PORTAL_CONSUMER_ID"),
+            portal_tenant_id=_get_env("PORTAL_TENANT_ID"),
+            portal_region=_get_env("PORTAL_REGION"),
+            portal_callback_url=_get_env("PORTAL_CALLBACK_URL"),
             database_url=_get_env(
                 "DATABASE_URL",
                 "postgresql+asyncpg://prompttune:prompttune@localhost:5432/prompttune",
@@ -172,6 +190,59 @@ class BotConfig:
 
     def validate(self) -> None:
         """Validate configuration consistency and business rules."""
+        portal_values = (
+            self.portal_api_url,
+            self.portal_authorize_url,
+            self.portal_service_key,
+            self.portal_consumer_id,
+            self.portal_tenant_id,
+            self.portal_region,
+            self.portal_callback_url,
+        )
+        if any(portal_values):
+            from urllib.parse import urlsplit
+
+            if not all(portal_values):
+                raise ValueError("All PORTAL_* authentication settings must be configured together")
+            import ipaddress
+
+            if self.portal_allow_loopback_http and self.app_env not in {"development", "test"}:
+                raise ValueError("Loopback Portal HTTP is restricted to development/test")
+            for value in (self.portal_api_url, self.portal_authorize_url, self.portal_callback_url):
+                parsed = urlsplit(value)
+                try:
+                    loopback = (
+                        parsed.hostname == "localhost"
+                        or ipaddress.ip_address(parsed.hostname or "").is_loopback
+                    )
+                except ValueError:
+                    loopback = False
+                local_http = (
+                    self.portal_allow_loopback_http and parsed.scheme == "http" and loopback
+                )
+                try:
+                    _ = parsed.port
+                except ValueError as exc:
+                    raise ValueError("Invalid Portal URL port") from exc
+                if (
+                    (parsed.scheme != "https" and not local_http)
+                    or not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or "?" in value
+                    or "#" in value
+                ):
+                    raise ValueError(
+                        "Portal URLs must be fixed HTTPS URLs without credentials or query"
+                    )
+            if len(self.portal_tenant_id) > 128:
+                raise ValueError("PORTAL_TENANT_ID must not exceed 128 characters")
+            if len(self.portal_consumer_id) > 128:
+                raise ValueError("PORTAL_CONSUMER_ID must not exceed 128 characters")
+            if len(self.portal_region) > 64:
+                raise ValueError("PORTAL_REGION must not exceed 64 characters")
+            if urlsplit(self.portal_callback_url).path != "/v1/auth/callback":
+                raise ValueError("PORTAL_CALLBACK_URL must point to /v1/auth/callback")
         if self.llm_backend not in ("OPENAI", "OPENROUTER"):
             raise ValueError(
                 f"LLM_BACKEND must be one of: OPENAI, OPENROUTER. Got: {self.llm_backend}"

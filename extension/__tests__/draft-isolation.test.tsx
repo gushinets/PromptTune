@@ -465,7 +465,7 @@ it.each(["test-session", "next-browser-session"])(
       if (browserSession === "test-session") {
         expect(browser.tabs.sendMessage).toHaveBeenCalledWith(42, {
           type: "PASTE_TEXT",
-          payload: { text: "Improved: Another prompt" },
+          payload: { text: "Improved: Another prompt", account_epoch: "" },
         });
       } else {
         expect(browser.tabs.sendMessage).not.toHaveBeenCalled();
@@ -510,7 +510,7 @@ it("does not apply a saved standalone target to a normal toolbar popup after New
   );
   expect(browser.tabs.sendMessage).toHaveBeenCalledWith(99, {
     type: "PASTE_TEXT",
-    payload: { text: "New result" },
+    payload: { text: "New result", account_epoch: "" },
   });
   expect(browser.tabs.sendMessage).not.toHaveBeenCalledWith(42, expect.anything());
 });

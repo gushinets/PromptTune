@@ -36,6 +36,7 @@ export interface ImproveRequest {
 }
 
 export interface ImproveResponse {
+  account_epoch?: string;
   /** Extension receipt time of the successful generation, in milliseconds. */
   completed_at?: number;
   request_id: string;

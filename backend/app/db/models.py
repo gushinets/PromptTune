@@ -107,3 +107,18 @@ class QuotaReservation(Base):
     period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(16), default="pending")
+
+
+class PortalIdentityLink(Base):
+    """Login history links installations to verified owners; guest events are unchanged."""
+
+    __tablename__ = "portal_identity_links"
+    __table_args__ = (Index("ix_portal_identity_links_owner", "tenant_id", "region", "user_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    installation_id: Mapped[str] = mapped_column(String(64), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(128))
+    region: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(128))
+    consumer_id: Mapped[str] = mapped_column(String(128))
+    linked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

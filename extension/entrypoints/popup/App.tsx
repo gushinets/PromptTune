@@ -1,3 +1,4 @@
+import { useAccountEpoch } from "@shared/account-boundary";
 import { countPromptCharacters, parseInputLengthError } from "@shared/prompt-length";
 import { useState, useEffect, useCallback, useMemo, useRef, type FocusEvent } from "react";
 import browser from "webextension-polyfill";
@@ -8,6 +9,7 @@ import { ProcessingScreen } from "./components/ProcessingScreen";
 import { OptimizerResult } from "./components/OptimizerResult";
 import { ActionBar } from "./components/ActionBar";
 import { SiteIcons } from "./components/SiteIcons";
+import { AccountControl } from "./components/AccountControl";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
@@ -130,11 +132,32 @@ interface AppProps {
   initialSelection?: PromptSelection;
   initialDraft?: PopupSessionDraft;
   initialQuota?: RateLimitInfo;
+  initialQuotaAccountEpoch?: string;
   quotaOnly?: boolean;
   quotaReturnTarget?: { tabId: number; sessionId: string };
 }
 
 export function App(props: AppProps) {
+  const epoch = useAccountEpoch();
+  if (
+    epoch !== undefined &&
+    ((props.initialDraft && (props.initialDraft.accountEpoch ?? "") !== epoch) ||
+      (props.initialSelection && (props.initialSelection.accountEpoch ?? "") !== epoch))
+  ) {
+    props = {
+      ...props,
+      initialDraft: undefined,
+      initialSelection: undefined,
+      initialQuota: undefined,
+    };
+  }
+  if (
+    epoch !== undefined &&
+    props.initialQuota &&
+    (props.initialQuotaAccountEpoch ?? "") !== epoch
+  ) {
+    props = { ...props, initialQuota: undefined, initialQuotaAccountEpoch: undefined };
+  }
   if (props.quotaOnly)
     return (
       <QuotaOnlyWindow initialQuota={props.initialQuota} returnTarget={props.quotaReturnTarget} />
@@ -151,6 +174,14 @@ function OptimizerApp({
   quotaReturnTarget,
 }: AppProps) {
   const t = useT();
+  const viewEpoch = useAccountEpoch();
+  const [accountEpoch] = useState(() =>
+    initialDraft
+      ? (initialDraft.accountEpoch ?? "")
+      : initialSelection
+        ? (initialSelection.accountEpoch ?? "")
+        : viewEpoch,
+  );
   const [initialQuotaSnapshot] = useState(initialQuota);
   const [isSelectionLaunch] = useState(
     () => viewMode === "popup" && new URLSearchParams(window.location.search).has("selection"),
@@ -442,6 +473,8 @@ function OptimizerApp({
             : getPopupSessionDraft(viewMode === "popup", { independent: true }),
     ])
       .then(([mode, draft]) => {
+        if (viewEpoch !== undefined && draft && (draft.accountEpoch ?? "") !== viewEpoch)
+          draft = null;
         const resultMode =
           draft && isOptimizerRequestContext(draft.result_context)
             ? draft.result_context.mode
@@ -496,7 +529,7 @@ function OptimizerApp({
         setSessionDraftLoaded(true);
         setModeReady(true);
       });
-  }, [initialSelection, initialDraft, viewMode, isSelectionLaunch]);
+  }, [initialSelection, initialDraft, viewMode, isSelectionLaunch, viewEpoch]);
 
   useEffect(() => {
     if (!sessionDraftLoaded) return;
@@ -570,6 +603,7 @@ function OptimizerApp({
 
   const sessionDraft = useMemo<PopupSessionDraft>(
     () => ({
+      ...(accountEpoch !== undefined ? { accountEpoch } : {}),
       draftSessionId,
       draftCreatedAt,
       sourceTabId,
@@ -593,6 +627,7 @@ function OptimizerApp({
       ...(resultCompletedAt !== null ? { resultCompletedAt } : {}),
     }),
     [
+      accountEpoch,
       draftSessionId,
       draftCreatedAt,
       sourceTabId,
@@ -908,6 +943,7 @@ function OptimizerApp({
         type: "IMPROVE_REQUEST",
         payload: {
           text: trimmed,
+          account_epoch: accountEpoch ?? "",
           client_request_id: requestKey,
           owner_required: true,
           audience_mode: audienceMode,
@@ -983,6 +1019,7 @@ function OptimizerApp({
     }
   }, [
     audienceMode,
+    accountEpoch,
     attemptN,
     goal,
     isExhausted,
@@ -1100,16 +1137,20 @@ function OptimizerApp({
         BACKEND_MODE === "fastapi"
           ? async () => {
               const installationId = await getInstallationId();
-              await apiClient.savePrompt({
-                installation_id: installationId,
-                client: "extension",
-                client_version: browser.runtime.getManifest().version,
-                original_text: originalTrimmed,
-                improved_text: improvedTrimmed,
-                meta: { source: viewMode },
-              });
+              await apiClient.savePrompt(
+                {
+                  installation_id: installationId,
+                  client: "extension",
+                  client_version: browser.runtime.getManifest().version,
+                  original_text: originalTrimmed,
+                  improved_text: improvedTrimmed,
+                  meta: { source: viewMode },
+                },
+                accountEpoch,
+              );
             }
           : undefined,
+        accountEpoch,
       );
       refreshLibraryCount();
       return true;
@@ -1136,6 +1177,7 @@ function OptimizerApp({
     mapErrorToToast,
     recoverQuota,
     viewMode,
+    accountEpoch,
     t,
   ]);
 
@@ -1275,6 +1317,7 @@ function OptimizerApp({
           </div>
         </div>
       </header>
+      <AccountControl disabled={loading || saving || layoutTransition} />
 
       <nav className="tab-bar">
         <button
@@ -1382,6 +1425,7 @@ function OptimizerApp({
                     actions={
                       <>
                         <ActionBar
+                          accountEpoch={accountEpoch}
                           improved={improved}
                           targetTabId={targetTabId}
                           targetSessionId={targetSessionId}
@@ -1394,7 +1438,11 @@ function OptimizerApp({
                           latencyMs={lastLatencyMs}
                         />
                         {FEATURES.OPEN_AND_PASTE && (
-                          <SiteIcons improved={improved} disabled={!improved || layoutTransition} />
+                          <SiteIcons
+                            accountEpoch={accountEpoch}
+                            improved={improved}
+                            disabled={!improved || layoutTransition}
+                          />
                         )}
                       </>
                     }

@@ -78,16 +78,17 @@ const SITES = [
 
 interface SiteIconsProps {
   improved: string;
+  accountEpoch?: string;
   disabled: boolean;
 }
 
-export function SiteIcons({ improved, disabled }: SiteIconsProps) {
+export function SiteIcons({ improved, disabled, accountEpoch = "" }: SiteIconsProps) {
   const t = useT();
 
   const handleOpenAndPaste = async (url: string) => {
     await browser.runtime.sendMessage({
       type: "OPEN_AND_PASTE",
-      payload: { url, text: improved },
+      payload: { url, text: improved, account_epoch: accountEpoch },
     });
   };
 

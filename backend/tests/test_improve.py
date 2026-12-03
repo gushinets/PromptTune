@@ -37,7 +37,7 @@ async def test_improve_works_without_authorization_header(
 
 
 @pytest.mark.asyncio
-async def test_improve_ignores_client_authorization_header(
+async def test_improve_rejects_non_session_authorization_header(
     client: AsyncClient, mock_litellm, mock_db, mock_redis
 ):
     response = await client.post(
@@ -50,9 +50,9 @@ async def test_improve_ignores_client_authorization_header(
         },
     )
 
-    assert response.status_code == 200
-    assert response.json()["improved_text"] == "better result"
-    assert isinstance(response.json()["changes"], list)
+    assert response.status_code == 401
+    mock_litellm.assert_not_awaited()
+    mock_db.quota_reserve.assert_not_awaited()
 
 
 @pytest.mark.asyncio

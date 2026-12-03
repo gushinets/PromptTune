@@ -7,6 +7,7 @@ import type { AnalyticsSource } from "@shared/analytics-types";
 
 interface ActionBarProps {
   improved: string;
+  accountEpoch?: string;
   targetTabId?: number;
   targetSessionId?: string;
   disabled: boolean;
@@ -88,6 +89,7 @@ function InsertIcon({ className }: { className?: string }) {
 /** Keep Insert bound to a selected prompt's source tab; ordinary sessions use the active tab. */
 export function ActionBar({
   improved,
+  accountEpoch = "",
   targetTabId,
   targetSessionId,
   disabled,
@@ -161,7 +163,7 @@ export function ActionBar({
       if (typeof tab?.id !== "number") throw new Error("No active tab");
       const response = await browser.tabs.sendMessage(tab.id, {
         type: "PASTE_TEXT",
-        payload: { text: improved },
+        payload: { text: improved, account_epoch: accountEpoch },
       });
       if ((response as { success?: boolean } | undefined)?.success !== true)
         throw new Error("Insertion was not acknowledged");
