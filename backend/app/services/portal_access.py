@@ -248,13 +248,15 @@ class PortalAccessService:
             )
         ).scalar_one()
 
-    async def observe_policy(self, identity: PortalIdentity, revision: int) -> None:
+    async def observe_policy(self, identity: PortalIdentity, revision: int) -> int:
         if type(revision) is not int or not 1 <= revision <= SAFE_MAX:
             raise unavailable()
         try:
             state = await self._locked(identity)
             state.policy_floor = max(state.policy_floor, revision)
+            observed_floor = state.policy_floor
             await self.db.commit()
+            return observed_floor
         except DATABASE_ERRORS:
             await self._rollback()
             raise unavailable() from None
@@ -283,14 +285,18 @@ class PortalAccessService:
         if type(revision) is not int or revision != identity.policy_revision:
             raise unavailable()
         revision = identity.policy_revision
-        await self.observe_policy(identity, revision)
-        candidate = parse_snapshot(await fetch_snapshot(identity), identity, revision)
-        digest = candidate.semantic_digest()
         session_deadline = (
             datetime.fromtimestamp(identity.valid_until, UTC)
             if identity.valid_until is not None
             else None
         )
+        observed_floor = await self.observe_policy(identity, revision)
+        if revision < observed_floor:
+            if session_deadline is not None and session_deadline <= datetime.now(UTC):
+                raise _invalid_session()
+            raise unavailable()
+        candidate = parse_snapshot(await fetch_snapshot(identity), identity, revision)
+        digest = candidate.semantic_digest()
         try:
             state = await self._locked(identity)
             now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()

@@ -134,6 +134,11 @@ A coherent, unexpired snapshot is installed before enforcing the caller's sessio
 deadline. A valid revocation received by an expired caller therefore still fences
 an older in-flight snapshot, while that caller receives 401.
 A lower P/R cannot restore access after logout, process restart or failed fetch.
+Paid admission compares P with the committed observed policy floor before issuing
+the snapshot GET, refusing a known-stale P without upstream I/O (503, or 401 if
+the session has expired). The post-fetch locked check still handles concurrent
+policy advances. Identity-only validation of a live older-P session remains
+allowed and does not authorize a new paid operation.
 Changed grants or complete allowance terms at the same P/R are an integration
 conflict; refreshed timestamps alone are allowed. Valid empty/revoked snapshots
 also advance durable state before access is denied. A higher policy never lowers
