@@ -116,6 +116,9 @@ class BotConfig:
     portal_tenant_id: str | None = None
     portal_region: str | None = None
     portal_callback_url: str | None = None
+    portal_backend_service_key: str | None = None
+    portal_backend_permissions: str = ""
+    portal_paid_access_enabled: bool = False
     llm_reasoning_effort: str | None = None
     free_req_per_ip_min: int = 50
     smtp_host: str | None = None
@@ -143,6 +146,9 @@ class BotConfig:
             portal_tenant_id=_get_env("PORTAL_TENANT_ID"),
             portal_region=_get_env("PORTAL_REGION"),
             portal_callback_url=_get_env("PORTAL_CALLBACK_URL"),
+            portal_backend_service_key=_get_env("PORTAL_BACKEND_SERVICE_KEY"),
+            portal_backend_permissions=_get_env("PORTAL_BACKEND_PERMISSIONS", "") or "",
+            portal_paid_access_enabled=_get_bool_env("PORTAL_PAID_ACCESS_ENABLED", False),
             database_url=_get_env(
                 "DATABASE_URL",
                 "postgresql+asyncpg://prompttune:prompttune@localhost:5432/prompttune",
@@ -199,6 +205,24 @@ class BotConfig:
             self.portal_region,
             self.portal_callback_url,
         )
+        permissions = set(self.portal_backend_permissions.split(",")) - {""}
+        if permissions - {"manifest:read", "access:invalidate"}:
+            raise ValueError("Unknown PORTAL_BACKEND_PERMISSIONS")
+        if (
+            self.portal_backend_service_key or permissions or self.portal_paid_access_enabled
+        ) and not all(portal_values):
+            raise ValueError("Portal backend integration requires configured Portal identity")
+        if self.portal_paid_access_enabled and "access:invalidate" not in permissions:
+            raise ValueError("Paid access requires access:invalidate permission")
+        if self.portal_backend_service_key:
+            import re
+
+            if not re.fullmatch(r"[A-Za-z0-9._~+/-]+={0,}", self.portal_backend_service_key):
+                raise ValueError("Invalid PORTAL_BACKEND_SERVICE_KEY")
+            if self.portal_backend_service_key == self.portal_service_key:
+                raise ValueError("Portal directional service keys must differ")
+        if permissions and not self.portal_backend_service_key:
+            raise ValueError("PORTAL_BACKEND_PERMISSIONS requires a reverse service key")
         if any(portal_values):
             from urllib.parse import urlsplit
 

@@ -48,6 +48,14 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def portal_no_store(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/internal/") or request.url.path == "/v1/paid-access":
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def _upstream_status_code(exc: UpstreamServiceError) -> int:
     if isinstance(exc, UpstreamAuthError):
         return 503

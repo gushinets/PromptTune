@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -16,6 +16,7 @@ from app.dependencies import get_redis
 
 ATTEMPT_TTL = 15 * 60
 SESSION_MAX_TTL = 24 * 60 * 60
+IDENTITY_FIELDS = ("tenant_id", "region", "user_id", "consumer_id")
 
 
 def configured() -> bool:
@@ -86,9 +87,11 @@ class PortalIdentity:
     region: str
     user_id: str
     consumer_id: str
+    policy_revision: int = 1
+    valid_until: float | None = field(default=None, compare=False)
 
     def as_dict(self) -> dict[str, str]:
-        return vars(self)
+        return {key: getattr(self, key) for key in IDENTITY_FIELDS}
 
 
 def _invalid_session() -> HTTPException:
@@ -107,10 +110,7 @@ def _response_identity(data: dict) -> PortalIdentity:
         not isinstance(data, dict)
         or type(data.get("schema_version")) is not int
         or data["schema_version"] != 2
-        or any(
-            not isinstance(data.get(key), str) or not data[key]
-            for key in PortalIdentity.__annotations__
-        )
+        or any(not isinstance(data.get(key), str) or not data[key] for key in IDENTITY_FIELDS)
     ):
         raise _invalid_session()
     try:
@@ -119,7 +119,9 @@ def _response_identity(data: dict) -> PortalIdentity:
     except ValueError:
         raise _invalid_session() from None
     policy_revision(data)
-    return PortalIdentity(**{key: data[key] for key in PortalIdentity.__annotations__})
+    return PortalIdentity(
+        **{key: data[key] for key in IDENTITY_FIELDS}, policy_revision=policy_revision(data)
+    )
 
 
 def _verify_scope(identity: PortalIdentity) -> PortalIdentity:
@@ -190,6 +192,7 @@ async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
         raise HTTPException(502, "Invalid portal session response") from None
     introspected = await portal_post("introspect", {"access_token": token})
     introspected_identity, introspected_deadline = introspection_authority(introspected)
+    await observe_portal_policy(introspected_identity)
     if introspected_identity != identity or policy_revision(introspected) != policy_revision(
         delegated
     ):
@@ -198,6 +201,17 @@ async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
     if expires_at <= time.time():
         raise _invalid_session()
     return identity, expires_at
+
+
+async def observe_portal_policy(identity: PortalIdentity) -> None:
+    if settings.portal_paid_access_enabled:
+        # This observation belongs to authenticated authority, independently of
+        # whether exchange/local-session matching or a later handler succeeds.
+        from app.db.session import async_session_factory
+        from app.services.portal_access import PortalAccessService
+
+        async with async_session_factory() as db:
+            await PortalAccessService(db).observe_policy(identity, identity.policy_revision)
 
 
 async def store_session(
@@ -239,7 +253,11 @@ async def optional_portal_identity(
         introspected = await portal_post("introspect", {"access_token": saved["token"]})
         if saved["expires_at"] <= time.time():
             raise _invalid_session()
-        identity, _ = introspection_authority(introspected)
+        identity, valid_until = introspection_authority(introspected)
+        identity = replace(identity, valid_until=min(saved["expires_at"], valid_until))
+        await observe_portal_policy(identity)
+        if identity.valid_until <= time.time():
+            raise _invalid_session()
         if identity.as_dict() != saved["identity"] or policy_revision(
             introspected
         ) != policy_revision(saved):

@@ -1,6 +1,157 @@
 # Payment Portal login (ANY-955)
 
-Chrome login uses background-owned PKCE and Portal V2. The registered backend callback is a fragment relay page; delegated Portal credentials stay on the backend, while the extension receives an independent opaque session handle. Paid rights, manifest publication and consumption belong to ANY-956/957.
+Chrome login uses background-owned PKCE and Portal V2. The registered backend callback is a fragment relay page; delegated Portal credentials stay on the backend, while the extension receives an independent opaque session handle. ANY-956 adds manifest publication and purchased authority below. Paid execution, reservation, consumption and result replay belong to ANY-957.
+
+## Paid capability and access (ANY-956)
+
+The stable technical tuple is `product_id=prompt_optimizer`,
+`metric_key=prompt_optimizer.improvements`, `unit=improvement`. One unit means
+one successfully saved improvement that its verified owner can reopen. Consumer
+and technical source are `prompt-optimizer`; PromptTune is the sole usage owner.
+These are the identifiers requested in ANY-962, independently of LBX's commercial
+service quantity. No price, purchased quantity or guest allowance is declared by
+the technical manifest.
+
+Add the reverse direction separately from the seven login values:
+
+```dotenv
+PORTAL_BACKEND_SERVICE_KEY=<Portal-to-PromptTune service key>
+PORTAL_BACKEND_PERMISSIONS=manifest:read,access:invalidate
+PORTAL_PAID_ACCESS_ENABLED=true
+```
+
+The existing `PORTAL_SERVICE_KEY` is PromptTune → Portal and needs
+`access-snapshot:read` in addition to the login permissions. The reverse key must
+be different, stays server-side and grants only the explicitly listed backend
+permissions. Never put either key in extension configuration. Login-only setup
+continues to work with paid access disabled (the default). Manifest publication
+can be enabled with the reverse key and `manifest:read` before enabling snapshot
+reads. Enabling paid checks requires `access:invalidate` so revocations have a
+configured receiver. Both directions use the same configured consumer/tenant/region.
+
+Apply `alembic upgrade head` (migration `010`) before enabling paid checks.
+In Portal's registry, add `prompt_optimizer` to this consumer's `allowed_products`
+and `access-snapshot:read` to permissions, then increase
+`consumer_policy_revision` above the installed value, for example 1 → 2. Restart
+Portal with the updated registration and sign in again to obtain a session for
+the current policy. Callback/origin registration and local loopback opt-in follow
+ANY-961 and the isolated development instructions below.
+
+### Service endpoints
+
+`GET /internal/v1/capability-manifest?tenant_id=anytoolai&region=ru` requires the
+reverse Bearer with `manifest:read`. It returns complete manifest V1 with the
+product and metric enabled, UTC `generated_at` and a semantic `manifest_version`.
+The version is SHA-256 of compact, sorted-key, UTF-8 JSON with unescaped Unicode
+over `schema_version`, `tenant_id`, `region`, `products`, `usage_metrics` (products
+ordered by product ID, metrics by metric key; each currently contains one item).
+Timestamps are excluded. Tenant and region must each occur exactly once.
+
+`POST /internal/v1/access-invalidations` requires the reverse Bearer with
+`access:invalidate` and a bounded V1 body:
+
+```json
+{
+  "schema_version": 1,
+  "tenant_id": "anytoolai",
+  "region": "ru",
+  "user_id": "11111111-1111-4111-8111-111111111111",
+  "access_revision": 8
+}
+```
+
+The destination credential selects the consumer. PostgreSQL locks the scoped
+consumer/user row and raises its access floor monotonically. `204` is sent only
+after commit, including for duplicate/lower revisions. Storage/lock/commit failure
+returns `503`; no successful acknowledgment is guessed. Invalidations remain
+accepted when snapshot reads are disabled. They do not delete results or usage.
+
+Both endpoints reject browser `Origin`, foreign credentials, missing permissions
+and foreign scope. Responses, including refusals, carry `Cache-Control: no-store`.
+Missing/foreign keys return 401, scope/permission/browser refusal 403, malformed
+scope/body 422. Do not send user sessions to these service routes.
+
+### Verified purchased authority
+
+`GET /v1/paid-access` requires a local opaque Portal session and introspects it.
+The user ID comes exclusively from that verified session. Client-supplied query
+parameters cannot select another owner. A successful response contains the scoped
+owner, consumer policy/access revisions, `allowance_id`, product, metric, unit,
+Portal's purchased `quantity`, effective authority `expires_at` and nullable
+`grant_valid_until`. Quantity is a ceiling, not remaining capacity or an execution
+permit. It has no relationship to the monthly guest quota, minute limits or email
+bonus. Null grant expiry means no grant end; the snapshot/session authority still
+has a finite expiry and must be refreshed.
+
+The backend sends a fresh service-authenticated
+`GET /internal/v1/access-snapshots/{verified_user_id}?tenant_id=…&region=…` to
+Portal. It accepts only V3, matching consumer, tenant, region, canonical user UUID
+and the freshly introspected policy revision. All grant/product/metric/unit and
+allowance fields are validated, including nonnegative safe-integer quantity.
+Only this consumer's single supported product/metric/package is accepted;
+unexpected extra or duplicate authority is refused. UTC deadlines must use the
+contract's seconds and optional fraction with `Z` or `+00:00`. Reads are bounded
+to 256 KiB and six seconds total, do not follow redirects and do not use ambient
+HTTP proxy credentials. No stale cache fallback extends authority during outage.
+
+Each protected identity check durably observes policy revision P before returning
+to a handler when paid checks are enabled. Per scoped user, `portal_access_states`
+retains independent monotonic P/R floors and the latest accepted semantic digest.
+Snapshot install, invalidation and admission recheck serialize on the same row.
+A lower P/R cannot restore access after logout, process restart or failed fetch.
+Changed grants or complete allowance terms at the same P/R are an integration
+conflict; refreshed timestamps alone are allowed. Valid empty/revoked snapshots
+also advance durable state before access is denied. A higher policy never lowers
+the access revision. Deadline checks use PostgreSQL time after acquiring the lock
+and include the verified session deadline.
+
+The observational route returns:
+
+- 200: a matching current positive package, without counters or reservation;
+- 401: missing/invalid/expired user session;
+- 403 with `detail.code=paid_access_denied`: verified absence of a usable package,
+  expired grant or zero purchased quantity;
+- 503 with `detail.code=paid_access_unavailable`: disabled integration, failed
+  service read/storage, malformed/foreign/expired snapshot, stale P/R or semantic
+  conflict. This is distinct from quota exhaustion (429 in the execution layer).
+
+Existing guest/legacy `/v1/improve` requests retain installation quota behavior.
+ANY-956 does not expose a paid execution route. ANY-957 must call
+`PortalAccessService.admit(identity, identity.policy_revision)` outside its job
+transaction, then `lock_admission(authority)` in the transaction that atomically
+reserves capacity and accepts the job. Keep that coherence row locked through
+commit, recheck principal liveness before committing and roll back on refusal.
+The helper does not commit, create a usage bucket or reset allowance usage. Paid
+reservation, once-only debit, owner-readable results, replay and recovery must be
+implemented before a client can start paid work. Historical result reads must
+not depend on a current grant.
+
+Migration `010` refuses downgrade after any coherence row exists: deleting an
+acknowledged revision floor could resurrect old access. Recovery requires
+compatible binaries and retained database state, not clearing this table.
+
+### Local compatibility evidence (2026-12-03)
+
+The actual Portal V1 manifest client from revision
+`bfabca05e8078932237f4fb22373d072bfc4f05f` read this producer over TCP and passed
+`require_selected_capability` for the tuple above. The semantic version for
+`anytoolai/ru` is
+`sha256:dab81883589026ef6456332bcd65fd659149f7a9462699f6855c92261baf2811`.
+The same consumer rejected a foreign reverse key; missing credentials are covered
+by producer HTTP tests (Portal configuration itself refuses an empty key).
+The existing local Portal API container also reached the producer at
+`http://host.docker.internal:8098`; host clients used `http://127.0.0.1:8098`.
+These are local acceptance addresses, not a deployed public endpoint. Restarting
+the local producer requires the same explicit directional configuration; use
+real generated server-only test secrets for a shared registration.
+
+Focused PostgreSQL tests cover valid/absent/revoked/expired packages, foreign
+scope and metric, timestamp refresh/semantic conflict, policy observations,
+concurrent invalidation and reservation-lock recheck, process/session-independent
+durability and failed storage acknowledgments. Full backend and migration results
+are recorded in the [ANY-956 plan](superpowers/plans/2026-12-03-any956.md).
+This establishes local protocol compatibility; shared deployment, commercial
+offer publication, LBX purchase and paid execution remain their owning tasks.
 
 ## Server configuration
 

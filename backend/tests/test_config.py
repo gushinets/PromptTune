@@ -8,6 +8,39 @@ def test_clean_env_value_strips_inline_comments():
     assert _clean_env_value(" value ") == "value"
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"portal_backend_service_key": "forward-test-key"},
+        {"portal_backend_permissions": "usage:read"},
+        {"portal_backend_service_key": None},
+        {"portal_backend_service_key": "invalid key"},
+        {"portal_paid_access_enabled": True, "portal_backend_permissions": "manifest:read"},
+    ],
+)
+def test_portal_integration_refuses_unsafe_directional_configuration(change):
+    from dataclasses import replace
+
+    from app.config import settings
+
+    config = replace(
+        settings,
+        portal_api_url="https://portal.test",
+        portal_authorize_url="https://portal.test/authorize",
+        portal_callback_url="https://api.test/v1/auth/callback",
+        portal_consumer_id="prompt-optimizer",
+        portal_tenant_id="anytoolai",
+        portal_region="ru",
+        portal_service_key="forward-test-key",
+        portal_backend_service_key="reverse-test-key",
+        portal_backend_permissions="manifest:read,access:invalidate",
+        portal_paid_access_enabled=False,
+    )
+    config = replace(config, **change)
+    with pytest.raises(ValueError):
+        config.validate()
+
+
 def test_from_env_reads_openai_backend(monkeypatch):
     monkeypatch.setenv("LLM_BACKEND", "OPENAI")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
