@@ -871,6 +871,52 @@ async def test_snapshot_expiring_during_commit_is_unavailable(
         assert error.value.detail["code"] == "paid_access_unavailable"
 
 
+@pytest.mark.parametrize("expires,status", [("session", 401), ("snapshot", 503), ("grant", 503)])
+async def test_positive_admission_rechecks_deadlines_after_final_commit(
+    quota_sessions, owner, monkeypatch, expires, status
+):
+    from dataclasses import replace
+
+    from app.services import portal_access
+
+    deadline = datetime.now(UTC) + timedelta(seconds=0.3)
+    verified = replace(
+        owner,
+        valid_until=(
+            deadline if expires == "session" else deadline + timedelta(minutes=5)
+        ).timestamp(),
+    )
+
+    async def fetch(_identity):
+        body = snapshot()
+        if expires == "snapshot":
+            body.update(expires_at=deadline.isoformat(), refresh_after=deadline.isoformat())
+        elif expires == "grant":
+            body["grants"][0]["valid_until"] = deadline.isoformat()
+        return body
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
+    async with quota_sessions() as db:
+        commits = 0
+        commit = db.commit
+
+        async def delayed_final_commit():
+            nonlocal commits
+            commits += 1
+            if commits == 3:
+                assert deadline > datetime.now(UTC)  # Only the last await crosses expiry.
+                await asyncio.sleep(max(0, (deadline - datetime.now(UTC)).total_seconds()) + 0.03)
+            await commit()
+
+        monkeypatch.setattr(db, "commit", delayed_final_commit)
+        with pytest.raises(HTTPException) as error:
+            await portal_access.PortalAccessService(db).admit(verified, 2)
+        assert error.value.status_code == status
+        if status == 503:
+            assert error.value.detail["code"] == "paid_access_unavailable"
+        assert commits == 3
+
+
 @pytest.mark.parametrize("encoding", ["gzip", "deflate", "br"])
 async def test_snapshot_refuses_compression_before_reading_body(owner, monkeypatch, encoding):
     import httpx

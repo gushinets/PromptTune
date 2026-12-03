@@ -116,6 +116,10 @@ also advance durable state before access is denied. A higher policy never lowers
 the access revision. Deadline checks use PostgreSQL time after acquiring the lock
 and include the verified session deadline. Session expiry is checked separately
 and returns 401 even when an empty package or an expired snapshot is also observed.
+The positive path checks session, snapshot and grant deadlines again using UTC
+immediately after its final commit, with no further database wait before returning
+authority. Expiry during that commit therefore returns 401 for a session or 503
+for snapshot/grant authority instead of a successful expired response.
 
 The observational route returns:
 

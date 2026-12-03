@@ -131,6 +131,15 @@ class PaidAuthority(BaseModel):
     snapshot_digest: str = Field(exclude=True)
 
 
+def check_authority_deadlines(authority: PaidAuthority, now: datetime) -> None:
+    if authority.session_expires_at is not None and authority.session_expires_at <= now:
+        raise _invalid_session()
+    if authority.expires_at <= now or (
+        authority.grant_valid_until is not None and authority.grant_valid_until <= now
+    ):
+        raise unavailable()
+
+
 def _scope(identity: PortalIdentity) -> dict:
     scope = identity.as_dict()
     if (
@@ -345,6 +354,9 @@ class PortalAccessService:
             )
             await self.lock_admission(authority)
             await self.db.commit()
+            # The commit can cross a deadline. Sample UTC after that final await,
+            # without opening another transaction or awaiting more DB work.
+            check_authority_deadlines(authority, datetime.now(UTC))
             return authority
         except DATABASE_ERRORS:
             await self._rollback()
@@ -367,13 +379,10 @@ class PortalAccessService:
         )
         state = await self._locked(identity)
         now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()
-        if authority.session_expires_at is not None and authority.session_expires_at <= now:
-            raise _invalid_session()
+        check_authority_deadlines(authority, now)
         if (
             authority.consumer_policy_revision != state.policy_floor
             or authority.access_revision != state.access_floor
             or authority.snapshot_digest != state.snapshot_digest
-            or authority.expires_at <= now
-            or (authority.grant_valid_until is not None and authority.grant_valid_until <= now)
         ):
             raise unavailable()
