@@ -1,4 +1,6 @@
+import asyncio
 import copy
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -9,6 +11,33 @@ from app.services.portal_auth import PortalIdentity
 
 USER = "11111111-1111-4111-8111-111111111111"
 ALLOWANCE = "22222222-2222-4222-8222-222222222222"
+
+
+async def wait_for_reader_barrier(reader, barrier, timeout=5):
+    waiter = asyncio.create_task(barrier.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {reader, waiter}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if reader in done:
+            reader.result()  # Surface an early failure instead of hanging on its barrier.
+            pytest.fail("Reader completed before the barrier")
+        if waiter not in done:
+            pytest.fail("Reader did not reach the barrier before timeout")
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+@asynccontextmanager
+async def reader_at_barrier(operation, barrier, timeout=5):
+    reader = asyncio.create_task(operation)
+    try:
+        await wait_for_reader_barrier(reader, barrier, timeout)
+        yield reader
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 def snapshot(**changes):
@@ -314,13 +343,17 @@ async def test_invalidation_racing_snapshot_fetch_blocks_old_admission(
         return body
 
     monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
-    async with quota_sessions() as reader, quota_sessions() as writer:
-        task = asyncio.create_task(portal_access.PortalAccessService(reader).admit(owner, 2))
-        await fetched.wait()
+    async with (
+        quota_sessions() as reader,
+        quota_sessions() as writer,
+        reader_at_barrier(
+            portal_access.PortalAccessService(reader).admit(owner, 2), fetched
+        ) as task,
+    ):
         await portal_access.PortalAccessService(writer).invalidate(USER, 8)
         resume.set()
         with pytest.raises(HTTPException) as error:
-            await task
+            await asyncio.wait_for(task, 5)
         assert error.value.status_code == 503
 
 
@@ -355,26 +388,33 @@ async def test_admission_rechecks_expiry_after_row_lock_wait(quota_sessions, own
     from app.services import portal_access
 
     body = snapshot()
-    fetched = asyncio.Event()
+    fetched, resume, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def fetch(_identity):
         fetched.set()
+        await resume.wait()
+        assert datetime.fromisoformat(body["expires_at"]) > datetime.now(UTC)
+        returned.set()
         return body
 
     monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
     async with quota_sessions() as reader, quota_sessions() as writer:
-        await portal_access.PortalAccessService(reader).observe_policy(owner, 2)
-        await portal_access.PortalAccessService(writer)._locked(owner)
-        task = asyncio.create_task(portal_access.PortalAccessService(reader).admit(owner, 2))
-        # admit's policy observation waits on the same lock, then fetches an expired document.
-        deadline = datetime.now(UTC) + timedelta(seconds=0.1)
-        body.update(expires_at=deadline.isoformat(), refresh_after=deadline.isoformat())
-        await asyncio.sleep(0.15)
-        await writer.commit()
-        await fetched.wait()
-        with pytest.raises(HTTPException) as error:
-            await task
-        assert error.value.status_code == 503
+        async with reader_at_barrier(
+            portal_access.PortalAccessService(reader).admit(owner, 2), fetched
+        ) as task:
+            await portal_access.PortalAccessService(writer)._locked(owner)
+            deadline = datetime.now(UTC) + timedelta(seconds=0.2)
+            body.update(expires_at=deadline.isoformat(), refresh_after=deadline.isoformat())
+            resume.set()
+            await wait_for_reader_barrier(task, returned)
+            # The live response is now waiting for installation, not policy observation.
+            await asyncio.sleep(max(0, (deadline - datetime.now(UTC)).total_seconds()) + 0.03)
+            await writer.commit()
+            with pytest.raises(HTTPException) as error:
+                await asyncio.wait_for(task, 5)
+            assert error.value.status_code == 503
+        state = await portal_access.PortalAccessService(reader)._locked(owner)
+        assert state.snapshot_revision is None  # An expired snapshot was never installed.
 
 
 async def test_policy_is_observed_during_authentication_before_handler(
@@ -594,3 +634,193 @@ async def test_admission_cannot_substitute_verified_policy(quota_sessions, owner
         with pytest.raises(HTTPException) as error:
             await portal_access.PortalAccessService(db).admit(verified, 2)
         assert error.value.status_code == 503
+
+
+async def test_expired_local_handle_still_records_verified_new_policy(
+    quota_sessions, owner, monkeypatch
+):
+    import json
+    from unittest.mock import AsyncMock
+
+    from app.db import session as sessions
+    from app.services import portal_auth
+    from app.services.portal_access import PortalAccessService
+
+    clock = [1000.0]
+    monkeypatch.setattr(portal_auth.time, "time", lambda: clock[0])
+    redis = AsyncMock()
+    redis.get.return_value = json.dumps(
+        {
+            "expires_at": 1001,
+            "token": "test-delegation",
+            "identity": owner.as_dict(),
+            "consumer_policy_revision": 2,
+        }
+    )
+
+    async def introspect(operation, payload):
+        clock[0] = 1002
+        return {
+            "schema_version": 2,
+            **owner.as_dict(),
+            "consumer_policy_revision": 3,
+            "valid_until": "9999-12-31T23:59:59Z",
+        }
+
+    monkeypatch.setattr(portal_auth, "portal_post", introspect)
+    monkeypatch.setattr(portal_auth, "require_configured", lambda: None)
+    monkeypatch.setattr(sessions, "async_session_factory", quota_sessions)
+    async with quota_sessions() as db:
+        await PortalAccessService(db).observe_policy(owner, 2)
+    with pytest.raises(HTTPException) as error:
+        await portal_auth.optional_portal_identity("Bearer local-session", redis)
+    assert error.value.status_code == 401
+    async with quota_sessions() as db:
+        assert (await PortalAccessService(db)._locked(owner)).policy_floor == 3
+
+
+@pytest.mark.parametrize("empty", [False, True])
+async def test_session_expiring_during_snapshot_fetch_returns_401(
+    quota_sessions, owner, monkeypatch, empty
+):
+    from app.services import portal_access
+
+    deadline = datetime.now(UTC) + timedelta(seconds=0.1)
+    verified = PortalIdentity(
+        **owner.as_dict(), policy_revision=2, valid_until=deadline.timestamp()
+    )
+
+    async def fetch(_identity):
+        import asyncio
+
+        await asyncio.sleep(0.15)
+        return snapshot(**({"grants": [], "allowances": []} if empty else {}))
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
+    async with quota_sessions() as db:
+        with pytest.raises(HTTPException) as error:
+            await portal_access.PortalAccessService(db).admit(verified, 2)
+        assert error.value.status_code == 401
+
+
+async def test_locked_admission_distinguishes_expired_session(quota_sessions, owner, monkeypatch):
+    from app.services import portal_access
+
+    verified = PortalIdentity(
+        **owner.as_dict(),
+        policy_revision=2,
+        valid_until=(datetime.now(UTC) + timedelta(seconds=300)).timestamp(),
+    )
+
+    async def fetch(_identity):
+        return snapshot()
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
+    async with quota_sessions() as db:
+        service = portal_access.PortalAccessService(db)
+        authority = await service.admit(verified, 2)
+        authority = authority.model_copy(
+            update={
+                "session_expires_at": datetime.now(UTC) - timedelta(seconds=1),
+            }
+        )
+        with pytest.raises(HTTPException) as error:
+            await service.lock_admission(authority)
+        assert error.value.status_code == 401
+
+
+async def test_reader_barrier_surfaces_early_failure():
+    async def fail_before_fetch():
+        raise RuntimeError("policy observation failed")
+
+    with pytest.raises(RuntimeError, match="policy observation failed"):
+        async with reader_at_barrier(fail_before_fetch(), asyncio.Event()):
+            pytest.fail("An unsuccessful reader cannot reach the test body")
+
+
+async def test_reader_barrier_timeout_awaits_cancellation():
+    stopped = asyncio.Event()
+
+    async def stalled_reader():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    with pytest.raises(pytest.fail.Exception, match="before timeout"):
+        async with reader_at_barrier(stalled_reader(), asyncio.Event(), timeout=0.01):
+            pytest.fail("A stalled reader cannot reach the test body")
+    assert stopped.is_set()
+
+
+async def test_snapshot_uses_explicit_ca_without_environment_proxies(owner, monkeypatch, tmp_path):
+    import json
+    import ssl
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from app.services import portal_access
+
+    cert, key = tmp_path / "ca.pem", tmp_path / "server.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    payload = json.dumps(snapshot()).encode()
+
+    class SnapshotHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SnapshotHandler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        monkeypatch.setattr(settings, "portal_api_url", f"https://localhost:{server.server_port}")
+        monkeypatch.setattr(settings, "portal_service_key", "test-forward-key")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+        monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+        with pytest.raises(HTTPException) as untrusted:
+            await portal_access.fetch_snapshot(owner)
+        assert untrusted.value.status_code == 503
+        monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+        assert (await portal_access.fetch_snapshot(owner))["user_id"] == USER
+        monkeypatch.setattr(settings, "portal_api_url", f"https://127.0.0.1:{server.server_port}")
+        with pytest.raises(HTTPException) as wrong_hostname:
+            await portal_access.fetch_snapshot(owner)
+        assert wrong_hostname.value.status_code == 503
+    finally:
+        await asyncio.to_thread(server.shutdown)
+        server.server_close()
+        worker.join(timeout=2)

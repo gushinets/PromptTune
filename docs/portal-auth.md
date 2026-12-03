@@ -66,8 +66,10 @@ after commit, including for duplicate/lower revisions. Storage/lock/commit failu
 returns `503`; no successful acknowledgment is guessed. Invalidations remain
 accepted when snapshot reads are disabled. They do not delete results or usage.
 
-Both endpoints reject browser `Origin`, foreign credentials, missing permissions
-and foreign scope. Responses, including refusals, carry `Cache-Control: no-store`.
+Both endpoints reject browser `Origin`, including CORS preflights, foreign
+credentials, missing permissions and foreign scope. Internal paths never return
+CORS allow headers. Responses, including refusals and generated 500 errors, carry
+`Cache-Control: no-store` at the outer ASGI response boundary.
 Missing/foreign keys return 401, scope/permission/browser refusal 403, malformed
 scope/body 422. Do not send user sessions to these service routes.
 
@@ -92,10 +94,14 @@ Only this consumer's single supported product/metric/package is accepted;
 unexpected extra or duplicate authority is refused. UTC deadlines must use the
 contract's seconds and optional fraction with `Z` or `+00:00`. Reads are bounded
 to 256 KiB and six seconds total, do not follow redirects and do not use ambient
-HTTP proxy credentials. No stale cache fallback extends authority during outage.
+HTTP proxy credentials. Explicit `SSL_CERT_FILE`/`SSL_CERT_DIR` trust is preserved
+with certificate and hostname verification enabled. No stale cache fallback
+extends authority during outage.
 
 Each protected identity check durably observes policy revision P before returning
-to a handler when paid checks are enabled. Per scoped user, `portal_access_states`
+to a handler when paid checks are enabled. A valid introspection is observed even
+if the local handle expires while awaiting Portal; that request still returns 401.
+Per scoped user, `portal_access_states`
 retains independent monotonic P/R floors and the latest accepted semantic digest.
 Snapshot install, invalidation and admission recheck serialize on the same row.
 A lower P/R cannot restore access after logout, process restart or failed fetch.
@@ -103,7 +109,8 @@ Changed grants or complete allowance terms at the same P/R are an integration
 conflict; refreshed timestamps alone are allowed. Valid empty/revoked snapshots
 also advance durable state before access is denied. A higher policy never lowers
 the access revision. Deadline checks use PostgreSQL time after acquiring the lock
-and include the verified session deadline.
+and include the verified session deadline. Session expiry is checked separately
+and returns 401 even when an empty package or an expired snapshot is also observed.
 
 The observational route returns:
 

@@ -3,12 +3,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp
 
 from app.api.router import api_router
 from app.config import settings
 from app.db.session import engine
 from app.logging_config import setup_logging
 from app.middleware.logging import LoggingMiddleware
+from app.middleware.portal_boundary import PortalBoundaryMiddleware
 from app.middleware.request_id import RequestIdMiddleware
 from app.services.errors import (
     UpstreamAuthError,
@@ -31,7 +33,13 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(
+class PromptTuneApp(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        # Wrap ServerErrorMiddleware too: its generated 500s need the same policy.
+        return PortalBoundaryMiddleware(super().build_middleware_stack())
+
+
+app = PromptTuneApp(
     title="PromptOptimizer API",
     version="0.1.0",
     lifespan=lifespan,
@@ -46,14 +54,6 @@ app.add_middleware(
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
 )
-
-
-@app.middleware("http")
-async def portal_no_store(request: Request, call_next):
-    response = await call_next(request)
-    if request.url.path.startswith("/internal/") or request.url.path == "/v1/paid-access":
-        response.headers["Cache-Control"] = "no-store"
-    return response
 
 
 def _upstream_status_code(exc: UpstreamServiceError) -> int:

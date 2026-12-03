@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
+import ssl
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Annotated
@@ -19,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.models import PortalAccessState
-from app.services.portal_auth import PortalIdentity
+from app.services.portal_auth import PortalIdentity, _invalid_session
 from app.services.portal_capabilities import METRIC_KEY, PRODUCT_ID, UNIT
 
 SAFE_MAX = 2**53 - 1
@@ -125,6 +127,7 @@ class PaidAuthority(BaseModel):
     quantity: int
     expires_at: datetime
     grant_valid_until: datetime | None
+    session_expires_at: datetime | None = Field(default=None, exclude=True)
     snapshot_digest: str = Field(exclude=True)
 
 
@@ -177,7 +180,12 @@ async def fetch_snapshot(identity: PortalIdentity) -> object:
     try:
         async with (
             asyncio.timeout(SNAPSHOT_TOTAL_TIMEOUT_SECONDS),
-            httpx.AsyncClient(timeout=5, follow_redirects=False, trust_env=False) as client,
+            httpx.AsyncClient(
+                timeout=5,
+                follow_redirects=False,
+                trust_env=False,
+                verify=snapshot_tls_verification(),
+            ) as client,
             client.stream(
                 "GET",
                 f"{settings.portal_api_url.rstrip('/')}/internal/v1/access-snapshots/{identity.user_id}",
@@ -194,8 +202,17 @@ async def fetch_snapshot(identity: PortalIdentity) -> object:
                 if len(body) > 262144:
                     raise ValueError("Snapshot exceeds limit")
             return decode_contract_json(body)
-    except (httpx.HTTPError, ValueError, TimeoutError, RecursionError):
+    except (httpx.HTTPError, ValueError, OSError, TimeoutError, RecursionError):
         raise unavailable() from None
+
+
+def snapshot_tls_verification() -> ssl.SSLContext | bool:
+    # Keep explicit CA trust while suppressing ambient proxy discovery in HTTPX.
+    cafile = os.environ.get("SSL_CERT_FILE") or None
+    capath = os.environ.get("SSL_CERT_DIR") or None
+    if cafile or capath:
+        return ssl.create_default_context(cafile=cafile, capath=capath)
+    return True
 
 
 class PortalAccessService:
@@ -266,9 +283,16 @@ class PortalAccessService:
         await self.observe_policy(identity, revision)
         candidate = parse_snapshot(await fetch_snapshot(identity), identity, revision)
         digest = candidate.semantic_digest()
+        session_deadline = (
+            datetime.fromtimestamp(identity.valid_until, UTC)
+            if identity.valid_until is not None
+            else None
+        )
         try:
             state = await self._locked(identity)
             now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()
+            if session_deadline is not None and session_deadline <= now:
+                raise _invalid_session()
             if (
                 candidate.consumer_policy_revision < state.policy_floor
                 or candidate.access_revision < state.access_floor
@@ -288,6 +312,9 @@ class PortalAccessService:
             state.snapshot_digest = digest
             # Install valid empty/revoked snapshots too, before returning a refusal.
             await self.db.commit()
+            now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()
+            if session_deadline is not None and session_deadline <= now:
+                raise _invalid_session()
             if not candidate.grants or not candidate.allowances:
                 raise denied()
             grant, allowance = candidate.grants[0], candidate.allowances[0]
@@ -306,6 +333,7 @@ class PortalAccessService:
                 if identity.valid_until is not None
                 else candidate.expires_at,
                 grant_valid_until=grant.valid_until,
+                session_expires_at=session_deadline,
                 snapshot_digest=digest,
             )
             await self.lock_admission(authority)
@@ -332,6 +360,8 @@ class PortalAccessService:
         )
         state = await self._locked(identity)
         now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()
+        if authority.session_expires_at is not None and authority.session_expires_at <= now:
+            raise _invalid_session()
         if (
             authority.consumer_policy_revision != state.policy_floor
             or authority.access_revision != state.access_floor

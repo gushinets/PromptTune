@@ -248,3 +248,47 @@ async def test_invalidations_failed_commit_leaves_no_acknowledged_floor(
     assert response.status_code == 503
     async with quota_sessions() as db:
         assert (await db.execute(select(PortalAccessState))).scalars().all() == []
+
+
+@pytest.mark.parametrize(
+    "path,method",
+    [
+        ("/internal/v1/capability-manifest", "GET"),
+        ("/internal/v1/access-invalidations", "POST"),
+    ],
+)
+async def test_internal_preflights_never_allow_browser_origins(client, path, method):
+    origin = settings.allowed_origins_list[0]
+    response = await client.options(
+        path,
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": method,
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+    assert response.status_code == 403
+    assert not any(key.startswith("access-control-allow-") for key in response.headers)
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "path,cache", [("/v1/paid-access", "no-store"), ("/v1/auth/session", None)]
+)
+async def test_unhandled_authentication_failure_has_portal_cache_policy(
+    client, mock_redis, monkeypatch, path, cache
+):
+    import httpx
+    from redis.exceptions import ConnectionError
+
+    from app.main import app
+    from app.services import portal_auth
+
+    monkeypatch.setattr(portal_auth, "require_configured", lambda: None)
+    mock_redis.get.side_effect = ConnectionError("test Redis outage")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as transport:
+        response = await transport.get(path, headers={"Authorization": "Bearer local-session"})
+    assert response.status_code == 500
+    assert response.headers.get("cache-control") == cache
