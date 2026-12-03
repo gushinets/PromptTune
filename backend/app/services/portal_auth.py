@@ -160,7 +160,7 @@ def absolute_deadline(value: object) -> float:
     return deadline
 
 
-def introspection_authority(data: dict) -> tuple[PortalIdentity, float]:
+async def introspection_authority(data: dict) -> tuple[PortalIdentity, float]:
     # Validate the entire envelope before interpreting authority. Unsupported or
     # malformed success responses cannot prove revocation of a saved handle.
     try:
@@ -169,6 +169,9 @@ def introspection_authority(data: dict) -> tuple[PortalIdentity, float]:
     except (HTTPException, ValueError, OverflowError):
         raise HTTPException(503, "Portal authentication is unavailable") from None
     _verify_scope(identity)
+    # P belongs to the authenticated service principal, independently of the
+    # delegated user's deadline. Retain it even when the user has just expired.
+    await observe_portal_policy(identity)
     if deadline <= time.time():
         raise _invalid_session()
     return identity, deadline
@@ -191,8 +194,7 @@ async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
     except HTTPException:
         raise HTTPException(502, "Invalid portal session response") from None
     introspected = await portal_post("introspect", {"access_token": token})
-    introspected_identity, introspected_deadline = introspection_authority(introspected)
-    await observe_portal_policy(introspected_identity)
+    introspected_identity, introspected_deadline = await introspection_authority(introspected)
     if introspected_identity != identity or policy_revision(introspected) != policy_revision(
         delegated
     ):
@@ -251,9 +253,8 @@ async def optional_portal_identity(
         ):
             raise _invalid_session()
         introspected = await portal_post("introspect", {"access_token": saved["token"]})
-        identity, valid_until = introspection_authority(introspected)
+        identity, valid_until = await introspection_authority(introspected)
         identity = replace(identity, valid_until=min(saved["expires_at"], valid_until))
-        await observe_portal_policy(identity)
         if identity.valid_until <= time.time():
             raise _invalid_session()
         if identity.as_dict() != saved["identity"] or policy_revision(

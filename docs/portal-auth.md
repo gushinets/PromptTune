@@ -104,8 +104,10 @@ with certificate and hostname verification enabled. No stale cache fallback
 extends authority during outage.
 
 Each protected identity check durably observes policy revision P before returning
-to a handler when paid checks are enabled. A valid introspection is observed even
-if the local handle expires while awaiting Portal; that request still returns 401.
+to a handler when paid checks are enabled. Once an introspection's complete shape
+and scope are verified, its service policy is observed even if the delegated-user
+deadline or local handle has expired while awaiting Portal; that request still
+returns 401. Malformed or foreign-scope responses cannot advance the policy floor.
 Per scoped user, `portal_access_states`
 retains independent monotonic P/R floors and the latest accepted semantic digest.
 Snapshot install, invalidation and admission recheck serialize on the same row.
