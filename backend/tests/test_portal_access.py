@@ -458,7 +458,9 @@ async def test_policy_is_observed_during_authentication_before_handler(
 
 
 @pytest.mark.parametrize(
-    "raw", [b'{"schema_version":3,"schema_version":2}', b"{" + b" " * 262145 + b"}"]
+    "raw",
+    [b'{"schema_version":3,"schema_version":2}', b"{" + b" " * 262145 + b"}"],
+    ids=["duplicate-json", "oversized-json"],
 )
 async def test_snapshot_rejects_ambiguous_or_oversized_json(owner, monkeypatch, raw):
     import httpx
@@ -472,7 +474,10 @@ async def test_snapshot_rejects_ambiguous_or_oversized_json(owner, monkeypatch, 
         httpx,
         "AsyncClient",
         lambda **kw: original(
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, content=raw)), **kw
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, stream=httpx.ByteStream(raw))
+            ),
+            **kw,
         ),
     )
     with pytest.raises(HTTPException) as error:
@@ -825,3 +830,101 @@ async def test_snapshot_uses_explicit_ca_without_environment_proxies(owner, monk
         await asyncio.to_thread(server.shutdown)
         server.server_close()
         worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("kind", ["absent", "zero", "expired_grant"])
+async def test_snapshot_expiring_during_commit_is_unavailable(
+    quota_sessions, owner, monkeypatch, kind
+):
+    from app.services import portal_access
+
+    body = snapshot()
+    if kind == "absent":
+        body.update(grants=[], allowances=[])
+    elif kind == "zero":
+        body["allowances"][0]["quantity"] = 0
+    else:
+        body["grants"][0]["valid_until"] = "2020-01-01T00:00:00Z"
+
+    async def fetch(_identity):
+        deadline = datetime.now(UTC) + timedelta(seconds=0.1)
+        body.update(expires_at=deadline.isoformat(), refresh_after=deadline.isoformat())
+        return body
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
+    async with quota_sessions() as db:
+        commits = 0
+        commit = db.commit
+
+        async def delayed_installation_commit():
+            nonlocal commits
+            commits += 1
+            if commits == 2:
+                assert datetime.fromisoformat(body["expires_at"]) > datetime.now(UTC)
+                await asyncio.sleep(0.15)
+            await commit()
+
+        monkeypatch.setattr(db, "commit", delayed_installation_commit)
+        with pytest.raises(HTTPException) as error:
+            await portal_access.PortalAccessService(db).admit(owner, 2)
+        assert error.value.status_code == 503
+        assert error.value.detail["code"] == "paid_access_unavailable"
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "br"])
+async def test_snapshot_refuses_compression_before_reading_body(owner, monkeypatch, encoding):
+    import httpx
+
+    from app.services import portal_access
+
+    class UnreadableBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pytest.fail("Encoded response must be rejected before reading or decoding")
+            yield b""
+
+    original = httpx.AsyncClient
+
+    def respond(request):
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(200, headers={"Content-Encoding": encoding}, stream=UnreadableBody())
+
+    monkeypatch.setattr(settings, "portal_api_url", "https://portal.test")
+    monkeypatch.setattr(settings, "portal_service_key", "forward-test-key")
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw)
+    )
+    with pytest.raises(HTTPException) as error:
+        await portal_access.fetch_snapshot(owner)
+    assert error.value.status_code == 503
+
+
+async def test_snapshot_checks_raw_size_before_copying_transport_chunk(owner, monkeypatch):
+    import tracemalloc
+
+    import httpx
+
+    from app.services import portal_access
+
+    raw = b" " * (8 * 1024 * 1024)
+    original = httpx.AsyncClient
+    monkeypatch.setattr(settings, "portal_api_url", "https://portal.test")
+    monkeypatch.setattr(settings, "portal_service_key", "forward-test-key")
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, stream=httpx.ByteStream(raw))
+            ),
+            **kw,
+        ),
+    )
+    tracemalloc.start()
+    try:
+        with pytest.raises(HTTPException) as error:
+            await portal_access.fetch_snapshot(owner)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert error.value.status_code == 503
+    assert peak < 2 * 1024 * 1024

@@ -34,7 +34,16 @@ def upgrade():
 
 def downgrade():
     # Removing acknowledged floors can resurrect revoked authority on recovery.
-    connection = op.get_bind()
-    if connection.execute(sa.text("SELECT EXISTS (SELECT 1 FROM portal_access_states)")).scalar():
-        raise RuntimeError("Cannot downgrade with retained Portal access state")
+    # Serialize the emptiness check with writers, holding the lock through DROP.
+    # Keep the guard in SQL so offline scripts enforce it when they execute too.
+    op.execute("LOCK TABLE portal_access_states IN ACCESS EXCLUSIVE MODE")
+    op.execute("""
+        DO $portal_access_guard$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM portal_access_states) THEN
+                RAISE EXCEPTION 'Cannot downgrade with retained Portal access state';
+            END IF;
+        END;
+        $portal_access_guard$
+    """)
     op.drop_table("portal_access_states")

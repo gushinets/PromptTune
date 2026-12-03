@@ -217,7 +217,9 @@ class BotConfig:
         if self.portal_backend_service_key:
             import re
 
-            if not re.fullmatch(r"[A-Za-z0-9._~+/-]+={0,}", self.portal_backend_service_key):
+            if not re.fullmatch(
+                r"[A-Za-z0-9._~+/-]{32,256}={0,2}", self.portal_backend_service_key
+            ):
                 raise ValueError("Invalid PORTAL_BACKEND_SERVICE_KEY")
             if self.portal_backend_service_key == self.portal_service_key:
                 raise ValueError("Portal directional service keys must differ")

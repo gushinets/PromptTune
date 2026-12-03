@@ -190,17 +190,22 @@ async def fetch_snapshot(identity: PortalIdentity) -> object:
                 "GET",
                 f"{settings.portal_api_url.rstrip('/')}/internal/v1/access-snapshots/{identity.user_id}",
                 params={"tenant_id": identity.tenant_id, "region": identity.region},
-                headers={"Authorization": f"Bearer {settings.portal_service_key}"},
+                headers={
+                    "Authorization": f"Bearer {settings.portal_service_key}",
+                    "Accept-Encoding": "identity",
+                },
             ) as response,
         ):
             response.raise_for_status()
             if response.status_code != 200:
                 raise ValueError("Expected complete snapshot")
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                raise ValueError("Encoded snapshot is not supported")
             body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > 262144:
+            async for chunk in response.aiter_raw():
+                if len(body) + len(chunk) > 262144:
                     raise ValueError("Snapshot exceeds limit")
+                body.extend(chunk)
             return decode_contract_json(body)
     except (httpx.HTTPError, ValueError, OSError, TimeoutError, RecursionError):
         raise unavailable() from None
@@ -315,6 +320,8 @@ class PortalAccessService:
             now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()
             if session_deadline is not None and session_deadline <= now:
                 raise _invalid_session()
+            if candidate.expires_at <= now:
+                raise unavailable()
             if not candidate.grants or not candidate.allowances:
                 raise denied()
             grant, allowance = candidate.grants[0], candidate.allowances[0]

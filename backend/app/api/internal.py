@@ -24,7 +24,10 @@ router = APIRouter(prefix="/internal/v1", tags=["portal-internal"])
 def require_portal_service(request: Request, permission: str) -> None:
     if "origin" in request.headers:
         raise HTTPException(403, "Browser requests are not allowed")
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    authorization = request.headers.getlist("authorization")
+    if len(authorization) != 1:
+        raise HTTPException(401, "Invalid service credentials")
+    scheme, _, token = authorization[0].partition(" ")
     expected = settings.portal_backend_service_key
     if (
         not expected

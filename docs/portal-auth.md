@@ -22,7 +22,9 @@ PORTAL_PAID_ACCESS_ENABLED=true
 
 The existing `PORTAL_SERVICE_KEY` is PromptTune → Portal and needs
 `access-snapshot:read` in addition to the login permissions. The reverse key must
-be different, stays server-side and grants only the explicitly listed backend
+contain 32–256 Bearer-safe characters (`A-Z`, `a-z`, digits, `._~+/-`) with at most
+two trailing `=` padding characters, matching Portal's registry. It must be
+different, stays server-side and grants only the explicitly listed backend
 permissions. Never put either key in extension configuration. Login-only setup
 continues to work with paid access disabled (the default). Manifest publication
 can be enabled with the reverse key and `manifest:read` before enabling snapshot
@@ -71,7 +73,8 @@ credentials, missing permissions and foreign scope. Internal paths never return
 CORS allow headers. Responses, including refusals and generated 500 errors, carry
 `Cache-Control: no-store` at the outer ASGI response boundary.
 Missing/foreign keys return 401, scope/permission/browser refusal 403, malformed
-scope/body 422. Do not send user sessions to these service routes.
+scope/body 422. Exactly one `Authorization` header is required; even identical
+duplicates are refused. Do not send user sessions to these service routes.
 
 ### Verified purchased authority
 
@@ -93,7 +96,9 @@ allowance fields are validated, including nonnegative safe-integer quantity.
 Only this consumer's single supported product/metric/package is accepted;
 unexpected extra or duplicate authority is refused. UTC deadlines must use the
 contract's seconds and optional fraction with `Z` or `+00:00`. Reads are bounded
-to 256 KiB and six seconds total, do not follow redirects and do not use ambient
+to 256 KiB and six seconds total. They request identity encoding, reject encoded
+responses before reading/decompressing them and check raw lengths before copying
+chunks into the bounded body. They do not follow redirects and do not use ambient
 HTTP proxy credentials. Explicit `SSL_CERT_FILE`/`SSL_CERT_DIR` trust is preserved
 with certificate and hostname verification enabled. No stale cache fallback
 extends authority during outage.
@@ -136,6 +141,10 @@ not depend on a current grant.
 Migration `010` refuses downgrade after any coherence row exists: deleting an
 acknowledged revision floor could resurrect old access. Recovery requires
 compatible binaries and retained database state, not clearing this table.
+The downgrade acquires an exclusive table lock before its emptiness assertion and
+holds it through the drop, so an in-flight invalidation cannot commit a floor
+between the assertion and deletion. The assertion is PostgreSQL code executed by
+both online migrations and generated `alembic downgrade 010:009 --sql` scripts.
 
 ### Local compatibility evidence (2026-12-03)
 

@@ -292,3 +292,22 @@ async def test_unhandled_authentication_failure_has_portal_cache_policy(
         response = await transport.get(path, headers={"Authorization": "Bearer local-session"})
     assert response.status_code == 500
     assert response.headers.get("cache-control") == cache
+
+
+@pytest.mark.parametrize("second", ["Bearer foreign-key", "Bearer reverse-test-key"])
+@pytest.mark.parametrize(
+    "path,method", [(PATH, "GET"), ("/internal/v1/access-invalidations", "POST")]
+)
+async def test_internal_credentials_reject_multiple_authorization_headers(
+    client, reverse_portal, second, path, method
+):
+    response = await client.request(
+        method,
+        path,
+        headers=[
+            ("Authorization", "Bearer reverse-test-key"),
+            ("Authorization", second),
+        ],
+    )
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
