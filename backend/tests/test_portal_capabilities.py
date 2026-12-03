@@ -53,6 +53,7 @@ async def test_manifest_rejects_missing_or_foreign_credentials(
     headers = {"Authorization": authorization} if authorization else {}
     response = await client.get(PATH, headers=headers)
     assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
     assert response.headers["cache-control"] == "no-store"
 
 
@@ -197,6 +198,8 @@ async def test_invalidations_require_reverse_identity_and_scope(
         headers=headers,
     )
     assert response.status_code == status
+    if status == 401:
+        assert response.headers["www-authenticate"] == "Bearer"
 
 
 async def test_invalidations_reject_duplicate_members(client, reverse_portal):
@@ -310,4 +313,5 @@ async def test_internal_credentials_reject_multiple_authorization_headers(
         ],
     )
     assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
     assert response.headers["cache-control"] == "no-store"

@@ -17,6 +17,9 @@ from app.dependencies import get_redis
 ATTEMPT_TTL = 15 * 60
 SESSION_MAX_TTL = 24 * 60 * 60
 IDENTITY_FIELDS = ("tenant_id", "region", "user_id", "consumer_id")
+INTROSPECTION_FIELDS = frozenset(
+    {"schema_version", *IDENTITY_FIELDS, "consumer_policy_revision", "valid_until"}
+)
 
 
 def configured() -> bool:
@@ -164,6 +167,8 @@ async def introspection_authority(data: dict) -> tuple[PortalIdentity, float]:
     # Validate the entire envelope before interpreting authority. Unsupported or
     # malformed success responses cannot prove revocation of a saved handle.
     try:
+        if not isinstance(data, dict) or data.keys() != INTROSPECTION_FIELDS:
+            raise ValueError("Invalid introspection fields")
         identity = _response_identity(data)
         deadline = _parse_deadline(data.get("valid_until"))
     except (HTTPException, ValueError, OverflowError):

@@ -26,7 +26,9 @@ def require_portal_service(request: Request, permission: str) -> None:
         raise HTTPException(403, "Browser requests are not allowed")
     authorization = request.headers.getlist("authorization")
     if len(authorization) != 1:
-        raise HTTPException(401, "Invalid service credentials")
+        raise HTTPException(
+            401, "Invalid service credentials", headers={"WWW-Authenticate": "Bearer"}
+        )
     scheme, _, token = authorization[0].partition(" ")
     expected = settings.portal_backend_service_key
     if (
@@ -35,7 +37,9 @@ def require_portal_service(request: Request, permission: str) -> None:
         or not token.isascii()
         or not secrets.compare_digest(token, expected)
     ):
-        raise HTTPException(401, "Invalid service credentials")
+        raise HTTPException(
+            401, "Invalid service credentials", headers={"WWW-Authenticate": "Bearer"}
+        )
     if permission not in settings.portal_backend_permissions.split(","):
         raise HTTPException(403, "Service permission denied")
 

@@ -72,7 +72,8 @@ Both endpoints reject browser `Origin`, including CORS preflights, foreign
 credentials, missing permissions and foreign scope. Internal paths never return
 CORS allow headers. Responses, including refusals and generated 500 errors, carry
 `Cache-Control: no-store` at the outer ASGI response boundary.
-Missing/foreign keys return 401, scope/permission/browser refusal 403, malformed
+Missing/foreign keys return 401 with `WWW-Authenticate: Bearer`,
+scope/permission/browser refusal 403, malformed
 scope/body 422. Exactly one `Authorization` header is required; even identical
 duplicates are refused. Do not send user sessions to these service routes.
 
@@ -108,9 +109,14 @@ to a handler when paid checks are enabled. Once an introspection's complete shap
 and scope are verified, its service policy is observed even if the delegated-user
 deadline or local handle has expired while awaiting Portal; that request still
 returns 401. Malformed or foreign-scope responses cannot advance the policy floor.
+Introspection must contain exactly the seven V2 response fields; unknown fields
+return the dependency 503 before observation and preserve an existing local handle.
 Per scoped user, `portal_access_states`
 retains independent monotonic P/R floors and the latest accepted semantic digest.
 Snapshot install, invalidation and admission recheck serialize on the same row.
+A coherent, unexpired snapshot is installed before enforcing the caller's session
+deadline. A valid revocation received by an expired caller therefore still fences
+an older in-flight snapshot, while that caller receives 401.
 A lower P/R cannot restore access after logout, process restart or failed fetch.
 Changed grants or complete allowance terms at the same P/R are an integration
 conflict; refreshed timestamps alone are allowed. Valid empty/revoked snapshots

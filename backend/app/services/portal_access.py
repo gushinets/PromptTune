@@ -305,26 +305,26 @@ class PortalAccessService:
         try:
             state = await self._locked(identity)
             now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()
-            if session_deadline is not None and session_deadline <= now:
-                raise _invalid_session()
             if (
                 candidate.consumer_policy_revision < state.policy_floor
                 or candidate.access_revision < state.access_floor
                 or candidate.expires_at <= now
+                or (
+                    state.snapshot_policy == revision
+                    and state.snapshot_revision == candidate.access_revision
+                    and state.snapshot_digest != digest
+                )
             ):
-                raise unavailable()
-            if (
-                state.snapshot_policy == revision
-                and state.snapshot_revision == candidate.access_revision
-                and state.snapshot_digest != digest
-            ):
+                if session_deadline is not None and session_deadline <= now:
+                    raise _invalid_session()
                 raise unavailable()
             state.policy_floor = revision
             state.access_floor = candidate.access_revision
             state.snapshot_policy = revision
             state.snapshot_revision = candidate.access_revision
             state.snapshot_digest = digest
-            # Install valid empty/revoked snapshots too, before returning a refusal.
+            # Observation is independent of the caller's lifetime. Commit coherent
+            # revocations too before refusing an expired caller, fencing stale reads.
             await self.db.commit()
             now = (await self.db.execute(select(func.clock_timestamp()))).scalar_one()
             if session_deadline is not None and session_deadline <= now:
