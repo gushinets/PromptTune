@@ -14,9 +14,9 @@ from app.services.portal_access import (
     ContractModel,
     PortalAccessService,
     Revision,
-    decode_contract_json,
 )
 from app.services.portal_capabilities import capability_manifest
+from app.services.portal_contracts import decode_contract_json
 
 router = APIRouter(prefix="/internal/v1", tags=["portal-internal"])
 

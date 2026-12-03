@@ -1151,6 +1151,37 @@ async def test_protected_request_rechecks_saved_deadline_after_introspection(aut
     assert key not in values
 
 
+async def test_duplicate_refusal_codes_preserve_local_handle(auth, monkeypatch):
+    import httpx
+
+    from app.services import portal_auth
+
+    client, _, values = auth
+    await start(client)
+    data = (await exchange(client)).json()
+    key = portal_auth.session_key(data["session_token"])
+    original = httpx.AsyncClient
+    raw = b'{"detail":{"code":"service_unauthorized","code":"backend_delegation_expired"}}'
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    401, content=raw, headers={"Content-Type": "application/json"}
+                )
+            ),
+            **kw,
+        ),
+    )
+    monkeypatch.setattr(portal_auth, "portal_post", real_portal_post)
+    response = await client.get(
+        "/v1/auth/session", headers={"Authorization": f"Bearer {data['session_token']}"}
+    )
+    assert response.status_code == 503
+    assert key in values
+
+
 @pytest.mark.parametrize(
     "status,code", [(401, "service_unauthorized"), (403, "backend_session_forbidden")]
 )

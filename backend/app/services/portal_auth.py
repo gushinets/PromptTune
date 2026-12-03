@@ -13,6 +13,7 @@ from fastapi import Depends, Header, HTTPException
 
 from app.config import settings
 from app.dependencies import get_redis
+from app.services.portal_contracts import decode_contract_json
 
 ATTEMPT_TTL = 15 * 60
 SESSION_MAX_TTL = 24 * 60 * 60
@@ -67,19 +68,19 @@ async def portal_post(operation: str, payload: dict) -> dict:
                 "introspect": {"backend_delegation_expired", "backend_parent_authority_invalid"},
             }
             try:
-                body = response.json()
-            except ValueError:
+                body = decode_contract_json(response.content)
+            except (ValueError, RecursionError):
                 body = None
             detail = body.get("detail") if isinstance(body, dict) else None
             code = detail.get("code") if isinstance(detail, dict) else None
             if isinstance(code, str) and code in refusals.get(operation, set()):
                 raise HTTPException(401, "Portal session is invalid; sign in again")
         response.raise_for_status()
-        result = response.json()
+        result = decode_contract_json(response.content)
         if not isinstance(result, dict):
             raise ValueError("Invalid portal response")
         return result
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, RecursionError) as exc:
         # Never include response bodies, codes, credentials or tokens in errors.
         raise HTTPException(503, "Portal authentication is unavailable") from exc
 

@@ -918,6 +918,90 @@ async def test_extra_introspection_fields_preserve_policy_and_handle(
         assert authority.consumer_policy_revision == 2
 
 
+@pytest.mark.parametrize("entrypoint", ["login", "protected"])
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize(
+    "duplicate_key", ["consumer_policy_revision", r"consumer_policy_revis\u0069on"]
+)
+async def test_duplicate_introspection_fields_never_poison_policy(
+    quota_sessions, owner, monkeypatch, entrypoint, expired, duplicate_key
+):
+    import json
+    import time
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from app.db import session as sessions
+    from app.services import portal_access, portal_auth
+
+    async def fetch(_identity):
+        return snapshot()
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
+    monkeypatch.setattr(sessions, "async_session_factory", quota_sessions)
+    monkeypatch.setattr(portal_auth, "require_configured", lambda: None)
+    monkeypatch.setattr(settings, "portal_api_url", "https://portal.test")
+    monkeypatch.setattr(settings, "portal_service_key", "test-forward-key")
+    deadline = (datetime.now(UTC) + timedelta(seconds=300)).isoformat()
+    body = {
+        "schema_version": 2,
+        **owner.as_dict(),
+        "consumer_policy_revision": 2,
+        "valid_until": "2020-01-01T00:00:00Z" if expired else deadline,
+    }
+    raw = json.dumps(body)[:-1] + ',"' + duplicate_key + '":3}'
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, content=raw, headers={"Content-Type": "application/json"}
+                )
+            ),
+            **kw,
+        ),
+    )
+    handle = portal_auth.session_key("local-session")
+    saved = {
+        handle: json.dumps(
+            {
+                "expires_at": int(time.time()) + 300,
+                "token": "test-delegation",
+                "identity": owner.as_dict(),
+                "consumer_policy_revision": 2,
+            }
+        )
+    }
+    redis = AsyncMock()
+    redis.get.side_effect = saved.get
+    redis.delete.side_effect = lambda key: saved.pop(key, None)
+    async with quota_sessions() as db:
+        await portal_access.PortalAccessService(db).admit(owner, 2)
+    with pytest.raises(HTTPException) as error:
+        if entrypoint == "login":
+            await portal_auth.prepare_session(
+                {
+                    "schema_version": 2,
+                    **owner.as_dict(),
+                    "consumer_policy_revision": 2,
+                    "access_token": "d" * 43,
+                    "token_type": "Bearer",
+                    "expires_at": deadline,
+                }
+            )
+        else:
+            await portal_auth.optional_portal_identity("Bearer local-session", redis)
+    assert error.value.status_code == 503
+    assert handle in saved
+    async with quota_sessions() as db:
+        assert (
+            await portal_access.PortalAccessService(db).admit(owner, 2)
+        ).consumer_policy_revision == 2
+
+
 @pytest.mark.parametrize("empty", [False, True])
 async def test_session_expiring_during_snapshot_fetch_returns_401(
     quota_sessions, owner, monkeypatch, empty

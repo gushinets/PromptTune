@@ -111,6 +111,9 @@ deadline or local handle has expired while awaiting Portal; that request still
 returns 401. Malformed or foreign-scope responses cannot advance the policy floor.
 Introspection must contain exactly the seven V2 response fields; unknown fields
 return the dependency 503 before observation and preserve an existing local handle.
+Raw identity responses and refusals reject duplicate JSON member names, including
+escaped spellings and nested members, before field validation or refusal handling.
+Ambiguous responses return 503 without observing policy or deleting a local handle.
 Per scoped user, `portal_access_states`
 retains independent monotonic P/R floors and the latest accepted semantic digest.
 Snapshot install, invalidation and admission recheck serialize on the same row.

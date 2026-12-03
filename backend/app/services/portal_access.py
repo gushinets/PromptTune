@@ -23,6 +23,7 @@ from app.config import settings
 from app.db.models import PortalAccessState
 from app.services.portal_auth import PortalIdentity, _invalid_session
 from app.services.portal_capabilities import METRIC_KEY, PRODUCT_ID, UNIT
+from app.services.portal_contracts import decode_contract_json
 
 SAFE_MAX = 2**53 - 1
 SNAPSHOT_TOTAL_TIMEOUT_SECONDS = 6
@@ -44,18 +45,6 @@ def denied() -> HTTPException:
     return HTTPException(
         403, {"code": "paid_access_denied", "message": "No active improvement package"}
     )
-
-
-def decode_contract_json(raw: bytes | bytearray) -> object:
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("Duplicate JSON member")
-            result[key] = value
-        return result
-
-    return json.loads(raw, object_pairs_hook=unique_object)
 
 
 def _utc(value: object) -> datetime:
