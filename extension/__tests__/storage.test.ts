@@ -345,6 +345,67 @@ describe("storage", () => {
       expect(Math.max(...sizes)).toBeLessThan(10 * 1024 * 1024);
     });
 
+    it.each(["remove", "save"])(
+      "resolves the library under the mutation lock after a queued account change: %s",
+      async (operation) => {
+        const oldEntry = { id: "old", original: "a", improved: "b", createdAt: 0 };
+        const state: Record<string, unknown> = {
+          portal_auth_owner: "account-a",
+          "portal_library_account-a": [oldEntry],
+          library: [oldEntry],
+        };
+        const writesAfterSwitch: unknown[] = [];
+        let switchAccount: Promise<void> | undefined;
+        let queued = false;
+        vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+          const snapshot = { ...state };
+          if (key === "portal_auth_owner" && !queued) {
+            queued = true;
+            switchAccount = withPortalAccountLock(async () => {
+              delete state.portal_auth_owner;
+            });
+          }
+          return snapshot;
+        });
+        vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+          if (!state.portal_auth_owner && "portal_library_account-a" in data)
+            writesAfterSwitch.push(data);
+          Object.assign(state, data);
+        });
+        if (operation === "remove") await remove("old");
+        else await save({ original: "new", improved: "new" });
+        await switchAccount;
+        expect(writesAfterSwitch).toEqual([]);
+        const entries = [
+          ...(state["portal_library_account-a"] as LibraryEntry[]),
+          ...(state.library as LibraryEntry[]),
+        ];
+        if (operation === "remove")
+          expect(entries.filter((entry) => entry.id === "old")).toHaveLength(1);
+        else expect(entries.filter((entry) => entry.original === "new")).toHaveLength(1);
+      },
+    );
+
+    it("rejects a remote save if the account changes before committing its reservation", async () => {
+      const state: Record<string, unknown> = {
+        portal_auth_owner: "account-a",
+        "portal_library_account-a": [],
+      };
+      vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...state }));
+      vi.mocked(browser.storage.local.set).mockImplementation(async (data) => {
+        Object.assign(state, data);
+      });
+      await expect(
+        save({ original: "remote", improved: "result" }, async () => {
+          await withPortalAccountLock(async () => {
+            delete state.portal_auth_owner;
+          });
+        }),
+      ).rejects.toThrow();
+      expect(state["portal_library_account-a"]).toEqual([]);
+      expect(state.library).toBeUndefined();
+    });
+
     it("removes an entry", async () => {
       vi.mocked(browser.storage.local.get).mockResolvedValue({
         library: [{ id: "1", original: "a", improved: "b", createdAt: 0 }],

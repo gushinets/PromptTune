@@ -42,7 +42,7 @@ function deferred<T>() {
 }
 let host: HTMLDivElement;
 let root: Root;
-let requests: ReturnType<typeof deferred<Status>>[];
+let requests: ReturnType<typeof deferred<unknown>>[];
 let logout: ReturnType<typeof deferred<{ ok: boolean }>>;
 beforeEach(() => {
   vi.stubEnv("FIREFOX", "");
@@ -52,7 +52,7 @@ beforeEach(() => {
   vi.mocked(browser.runtime.sendMessage).mockImplementation((message) => {
     if ((message as { type: string }).type === "AUTH_LOGOUT") return logout.promise;
     if ((message as { type: string }).type === "AUTH_STATUS") {
-      const request = deferred<Status>();
+      const request = deferred<unknown>();
       requests.push(request);
       return request.promise;
     }
@@ -272,3 +272,44 @@ it.each(["AUTH_LOGIN", "AUTH_LOGOUT"])(
     expect(host.textContent).not.toContain("Retry");
   },
 );
+
+it("offers bounded retries after explicit initial status failure", async () => {
+  await act(async () => root.render(<AccountControl />));
+  await act(async () => requests[0]!.resolve({ ok: false, error: "storage failed" }));
+  expect(host.textContent).toContain("Account unavailable");
+  expect(host.textContent).toContain("Retry");
+  for (let retry = 1; retry <= 3; retry++) {
+    await act(async () => vi.advanceTimersByTime(1500));
+    await act(async () => requests[retry]!.resolve({ ok: false }));
+  }
+  await act(async () => vi.advanceTimersByTime(15000));
+  expect(requests).toHaveLength(4);
+  await act(async () =>
+    [...host.querySelectorAll("button")].find((button) => button.textContent === "Retry")!.click(),
+  );
+  await act(async () => requests[4]!.resolve(guest));
+  expect(host.textContent).toContain("Guest");
+  expect(host.textContent).not.toContain("Retry");
+});
+
+it.each([{ ok: false }, undefined, null, {}, { enabled: true }, "invalid"])(
+  "marks stale signed-in status unavailable after an invalid reply: %j",
+  async (reply) => {
+    await mount();
+    await focus();
+    await act(async () => requests[1]!.resolve(reply));
+    expect(host.textContent).toContain("Account unavailable");
+    expect(host.textContent).not.toContain("Signed in");
+    expect(host.textContent).toContain("Retry");
+    expect(host.textContent).toContain("Sign out");
+  },
+);
+
+it("ignores an older explicit status failure after a newer success", async () => {
+  await act(async () => root.render(<AccountControl />));
+  await focus();
+  await act(async () => requests[1]!.resolve(signedIn));
+  await act(async () => requests[0]!.resolve({ ok: false }));
+  expect(host.textContent).toContain("Signed in");
+  expect(host.textContent).not.toContain("Retry");
+});

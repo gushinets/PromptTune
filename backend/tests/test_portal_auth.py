@@ -12,6 +12,7 @@ from app.dependencies import get_redis
 from app.main import app
 from app.services.portal_auth import portal_post as real_portal_post
 
+DELEGATED_TOKEN = "delegated-" + "d" * 43
 STATE = "s" * 43
 VERIFIER = "v" * 43
 CHALLENGE = (
@@ -33,7 +34,7 @@ def utc_after(seconds=3600):
 def delegated_response(**changes):
     return {
         "schema_version": 2,
-        "access_token": "delegated",
+        "access_token": DELEGATED_TOKEN,
         "token_type": "Bearer",
         **IDENTITY,
         "consumer_policy_revision": 1,
@@ -145,6 +146,72 @@ async def exchange(client, **changes):
     )
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"state": "private-state!"},
+        {"code": "private-code" * 205},
+        {"code_verifier": "private-verifier!"},
+        {"installation_id": None},
+    ],
+)
+async def test_exchange_validation_never_echoes_submitted_credentials(auth, changes):
+    client, portal, _ = auth
+    credentials = {
+        "state": "private-state-" + "s" * 43,
+        "code": "private-callback-code",
+        "code_verifier": "private-verifier-" + "v" * 43,
+        **changes,
+    }
+    response = await exchange(client, **credentials)
+    assert response.status_code == 422
+    for value in credentials.values():
+        if isinstance(value, str):
+            assert value not in response.text
+    assert '"input"' not in response.text
+    portal.assert_not_awaited()
+
+
+async def test_exchange_missing_field_never_echoes_credentials_from_object_input(auth):
+    client, portal, _ = auth
+    credentials = {
+        "state": STATE,
+        "code": "private-callback-code",
+        "code_verifier": VERIFIER,
+    }
+    response = await client.post("/v1/auth/exchange", json=credentials)
+    assert response.status_code == 422
+    for value in credentials.values():
+        assert value not in response.text
+    assert '"input"' not in response.text
+    portal.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "token,valid",
+    [
+        ("a" * 42, False),
+        ("a" * 43, True),
+        ("a" * 41 + "==", True),
+        ("a" * 40 + "+/~", True),
+        ("a" * 42 + "!", False),
+        ("a" * 21 + "=" + "a" * 21, False),
+        ("a" * 512, True),
+        ("a" * 513, False),
+    ],
+)
+async def test_exchange_enforces_delegated_bearer_grammar_before_introspection(auth, token, valid):
+    client, portal, _ = auth
+    await start(client)
+    portal.side_effect = [delegated_response(access_token=token), introspection_response()]
+    response = await exchange(client)
+    assert response.status_code == (200 if valid else 502)
+    if valid:
+        assert portal.await_args_list[1].args == ("introspect", {"access_token": token})
+    else:
+        assert portal.await_count == 1
+
+
 async def test_auth_start_binds_fixed_callback_and_s256(auth):
     client, _, _ = auth
     response = await start(client)
@@ -197,8 +264,8 @@ async def test_login_returns_opaque_session_and_durable_installation_link(auth, 
     assert response.status_code == 200
     data = response.json()
     assert data["identity"] == IDENTITY
-    assert "delegated" not in response.text and "server-secret" not in response.text
-    assert any("delegated" in value for value in values.values())
+    assert DELEGATED_TOKEN not in response.text and "server-secret" not in response.text
+    assert any(DELEGATED_TOKEN in value for value in values.values())
     from app.db.models import PortalIdentityLink
 
     links = [
@@ -348,7 +415,7 @@ async def test_portal_http_adapter_uses_server_auth_and_consumer_scope(auth, mon
         lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
     )
     data = await real_portal_post("exchange", {"code": "one-time", "code_verifier": VERIFIER})
-    assert data["access_token"] == "delegated"
+    assert data["access_token"] == DELEGATED_TOKEN
     assert len(requests) == 1
 
 
@@ -374,7 +441,7 @@ async def test_portal_http_adapter_fails_closed_without_exposing_response_secret
         lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
     )
     with pytest.raises(HTTPException) as error:
-        await real_portal_post("introspect", {"access_token": "delegated"})
+        await real_portal_post("introspect", {"access_token": DELEGATED_TOKEN})
     assert error.value.status_code == expected
     assert "private" not in error.value.detail
 
@@ -960,7 +1027,7 @@ async def test_v2_creation_uses_earliest_absolute_deadline_and_access_token_payl
     )
     assert identity.as_dict() == IDENTITY
     assert expiry == 1500
-    portal.assert_awaited_once_with("introspect", {"access_token": "delegated"})
+    portal.assert_awaited_once_with("introspect", {"access_token": DELEGATED_TOKEN})
 
 
 @pytest.mark.parametrize(

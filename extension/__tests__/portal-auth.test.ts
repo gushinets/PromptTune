@@ -1657,3 +1657,85 @@ it("clears access and rejects persisted callbacks when logout cannot read or del
   await expect(loginToPortal()).resolves.toBeUndefined();
   expect(stored[AUTH_SESSION_KEY]).toMatchObject({ session_token: "fresh" });
 });
+
+it.each([false, true])(
+  "settles a canceled native attempt when cleanup fails (terminal write fails: %s)",
+  async (writeFails) => {
+    const canceled = new Error("Native window canceled");
+    let attempt!: { state: string };
+    launch.mockImplementationOnce(async () => {
+      attempt = stored[AUTH_ATTEMPT_KEY] as { state: string };
+      throw canceled;
+    });
+    request.mockImplementation(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url.endsWith("/config")
+              ? { enabled: true }
+              : { authorization_url: "https://portal.test/authorize" },
+          ),
+        ),
+    );
+    const write = vi.mocked(browser.storage.session.set).getMockImplementation()!;
+    vi.mocked(browser.storage.session.set).mockImplementation(async (values) => {
+      if (writeFails && (values[AUTH_ATTEMPT_KEY] as { phase?: string } | undefined)?.phase)
+        throw new Error("Terminal write failed");
+      await write(values);
+    });
+    vi.mocked(browser.storage.session.remove).mockRejectedValueOnce(new Error("Removal failed"));
+    await expect(loginToPortal()).rejects.toBe(canceled);
+    expect(await portalStatus()).toMatchObject({ signedIn: false, pending: false });
+    if (!writeFails) expect(stored[AUTH_ATTEMPT_KEY]).toMatchObject({ phase: "completed" });
+    const callback = `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`;
+    await expect(finishPortalLogin(callback)).rejects.toThrow("Invalid or canceled");
+    expect(request.mock.calls.some(([url]) => url.endsWith("/exchange"))).toBe(false);
+    launch.mockImplementationOnce(async () => {
+      expect((stored[AUTH_ATTEMPT_KEY] as { state: string }).state).not.toBe(attempt.state);
+      throw new Error("Fresh window closed");
+    });
+    await expect(loginToPortal()).rejects.toThrow("Fresh window closed");
+    expect(launch).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("clears local access when the initial logout credential read fails", async () => {
+  const attempt = await createPkceAttempt();
+  stored[AUTH_ATTEMPT_KEY] = attempt;
+  stored[AUTH_SESSION_KEY] = {
+    session_token: "previous",
+    identity,
+    expires_at: Date.now() / 1000 + 3600,
+  };
+  local.portal_auth_owner = "previous-owner";
+  local.optimizer_draft_private = { original: "private" };
+  local.optimizer_panel_handoff_7_private = { improved: "private" };
+  local.optimizer_selection_private = { text: "private" };
+  const read = vi.mocked(browser.storage.session.get).getMockImplementation()!;
+  let failed = false;
+  vi.mocked(browser.storage.session.get).mockImplementation(async (keys) => {
+    if (keys === AUTH_SESSION_KEY && !failed) {
+      failed = true;
+      throw new Error("Credential read failed");
+    }
+    return read(keys);
+  });
+  const remove = vi.mocked(browser.storage.session.remove).getMockImplementation()!;
+  vi.mocked(browser.storage.session.remove).mockImplementation(async (keys) => {
+    if ([keys].flat().includes(AUTH_ATTEMPT_KEY)) throw new Error("Attempt removal failed");
+    await remove(keys);
+  });
+  await expect(logoutFromPortal()).resolves.toBeUndefined();
+  expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+  expect(local.portal_auth_owner).toBeNull();
+  expect(local.optimizer_draft_private).toBeUndefined();
+  expect(local.optimizer_panel_handoff_7_private).toBeUndefined();
+  expect(local.optimizer_selection_private).toBeUndefined();
+  request.mockClear();
+  await expect(
+    finishPortalLogin(
+      `https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.chromiumapp.org/portal-callback#code=x&state=${attempt.state}`,
+    ),
+  ).rejects.toThrow("Invalid or canceled");
+  expect(request).not.toHaveBeenCalled();
+});

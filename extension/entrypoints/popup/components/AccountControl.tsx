@@ -25,15 +25,21 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
     const request = ++statusRequest.current;
     try {
       const value = (await browser.runtime.sendMessage({ type: "AUTH_STATUS" })) as
-        | Status
+        | (Partial<Status> & { ok?: boolean })
         | undefined;
       if (
-        mounted.current &&
-        request === statusRequest.current &&
-        value &&
-        (typeof value.enabled === "boolean" || value.enabled === null)
+        !value ||
+        value.ok === false ||
+        (typeof value.enabled !== "boolean" && value.enabled !== null) ||
+        typeof value.signedIn !== "boolean" ||
+        typeof value.pending !== "boolean" ||
+        (value.userId !== undefined && typeof value.userId !== "string") ||
+        (value.sessionUnavailable !== undefined && typeof value.sessionUnavailable !== "boolean")
       ) {
-        setStatus(value);
+        throw new Error("Account status unavailable");
+      }
+      if (mounted.current && request === statusRequest.current) {
+        setStatus(value as Status);
       }
     } catch (error) {
       if (mounted.current && request === statusRequest.current)

@@ -9,7 +9,9 @@ from urllib.parse import urlencode
 
 import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -31,7 +33,27 @@ from app.services.portal_auth import (
     store_session,
 )
 
+
+class ExchangeRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def safe_handler(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                # Validation input can contain callback codes and PKCE secrets.
+                return JSONResponse(
+                    {"detail": "Invalid exchange request"},
+                    status_code=422,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        return safe_handler
+
+
 router = APIRouter(prefix="/auth")
+exchange_router = APIRouter(route_class=ExchangeRoute)
 # Leave room for cleanup and transport within Chrome MV3’s 30-second fetch window.
 EXCHANGE_TIMEOUT_SECONDS = 24
 SESSION_CLEANUP_TIMEOUT_SECONDS = 2
@@ -243,7 +265,7 @@ async def _delete_session(redis, token: str) -> None:
             pass
 
 
-@router.post("/exchange")
+@exchange_router.post("/exchange")
 async def exchange(req: ExchangeRequest, response: Response, redis=Depends(get_redis)):
     require_configured()
     token = secrets.token_urlsafe(32)
@@ -318,6 +340,9 @@ async def exchange(req: ExchangeRequest, response: Response, redis=Depends(get_r
         raise
     response.headers["Cache-Control"] = "no-store"
     return result
+
+
+router.include_router(exchange_router)
 
 
 @router.get("/session")

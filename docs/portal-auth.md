@@ -97,3 +97,9 @@ Callback relay failures explicitly instruct the user to close the sign-in window
 Mounted editors observe public/private recovery markers as well as epoch changes. Once publication settles, unresolved recovery blocks editing and offers AUTH_INIT Retry; a confirmed same-epoch rollback preserves the mounted editor. Native selection admission is invalidated across both queued and already-running recovery. Logout writes terminal attempt state and invalidates callbacks even when deletion fails; any unpublished exchanged handle is revoked on subsequent local failure, including attempt-read failure.
 
 Manual paste snapshots the field before waiting and declines to overwrite a newer edit. A current-account exhausted hotkey result can still open quota UI if composer edits prevent insertion, without insertion analytics. Handoffs validate custody before one-shot consumption, and generic draft reads share the private recovery readiness guard.
+
+Exchange request validation returns a constant no-store 422 response without submitted values or Pydantic input details. Delegated tokens are validated before introspection against RFC 6750's Bearer alphabet and optional trailing padding, with total length 43–512; malformed producer tokens fail with 502.
+
+Canceled/failed native sign-in attempts become terminal independently of deletion, so a failed cleanup cannot leave guest sign-in pending for the attempt TTL. Status recognizes both persisted and worker terminal evidence. Local logout also proceeds after a failed initial credential snapshot read; upstream revocation is best effort when that snapshot is unavailable. Invalid or refused account-status replies use the same unavailable/Retry path as transport failure, with stale replies ignored.
+
+Library deletion and local save resolve the active key inside the mutation lock. Remote saves bind their reservation there and refuse to commit after the active account changes.

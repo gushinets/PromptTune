@@ -334,6 +334,12 @@ export function loginToPortal(): Promise<void> {
       if (!callback) throw new Error("Login canceled");
       await finishPortalLogin(callback);
     } finally {
+      // Closing or failing the native flow consumes its callback even when
+      // deletion fails. Retain both worker and persisted terminal evidence.
+      markAttemptTerminal(attempt);
+      await browser.storage.session
+        .set({ [AUTH_ATTEMPT_KEY]: { ...attempt, phase: "completed" } })
+        .catch(() => undefined);
       await browser.storage.session.remove(AUTH_ATTEMPT_KEY).catch(() => undefined);
     }
   };
@@ -403,7 +409,9 @@ export async function logoutFromPortal(): Promise<void> {
   // an attempt exists for the serialized logout to remove.
   loginGeneration++;
   const session = await withAccountTransition(async () => {
-    const current = await getPortalSession();
+    // Revocation is best effort; a failed credential read must not prevent
+    // invalidating callbacks or clearing this browser's account access.
+    const current = await getPortalSession().catch(() => null);
     const data = await browser.storage.session.get(AUTH_ATTEMPT_KEY).catch(() => {
       // An unreadable attempt cannot establish custody after logout. Keep this
       // worker fail-closed until a fresh native login persists a new attempt.
@@ -467,6 +475,8 @@ export async function portalStatus(): Promise<{
         !!loginInFlight ||
         (!!pending &&
           pending.phase !== "completed" &&
+          !persistedAttemptInvalidated &&
+          !terminalAttempts.has(pending.state) &&
           Date.now() - pending.createdAt < ATTEMPT_TTL_MS),
       ...(latest ? { userId: latest.identity.user_id } : {}),
     };

@@ -179,9 +179,8 @@ async def prepare_session(delegated: dict) -> tuple[PortalIdentity, int]:
         token = delegated.get("access_token")
         if (
             not isinstance(token, str)
-            or not token
-            or token != token.strip()
-            or len(token) > 512
+            or not 43 <= len(token) <= 512
+            or re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token) is None
             or delegated.get("token_type") != "Bearer"
         ):
             raise _invalid_session()

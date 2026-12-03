@@ -63,6 +63,7 @@ beforeEach(() => {
   vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message: unknown) => {
     const msg = message as { type?: string; windowId: number; id: string };
     if (msg.type === "CONFIRM_PANEL_HANDOFF") return confirmPanelHandoff(msg.windowId, msg.id);
+    if (msg.type === "AUTH_STATUS") return { enabled: false, signedIn: false, pending: false };
     return msg.type === "CLOSE_PANEL_FOR_ROLLBACK" ? { closed: false } : { ok: true };
   });
   host = document.createElement("div");

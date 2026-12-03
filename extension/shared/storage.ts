@@ -2,7 +2,6 @@ import browser from "webextension-polyfill";
 import {
   AUTH_EPOCH_KEY,
   AUTH_TRANSITION_KEY,
-  activeLibraryKey,
   activeLibraryKeyUnlocked,
   assertAccountEpoch,
   assertAccountReady,
@@ -262,12 +261,12 @@ export async function save(
   expectedAccountEpoch?: string,
 ): Promise<LibraryEntry> {
   if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
-  const libraryKey = await activeLibraryKey();
   const newEntry: LibraryEntry = { ...entry, id: crypto.randomUUID(), createdAt: Date.now() };
   if (!boundedLibrary([newEntry]).length) throw new LibraryStorageError();
   if (!persistRemote) {
     await withLibraryLock(async () => {
       if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
+      const libraryKey = await activeLibraryKeyUnlocked();
       const updated = boundedLibrary([newEntry, ...(await getLibraryEntries(libraryKey))]);
       const libraries = await sharedLibraryPlan(libraryKey, updated, new Set([newEntry.id]));
       try {
@@ -279,8 +278,9 @@ export async function save(
     return newEntry;
   }
   return withSaveLease(newEntry.id, async () => {
-    await withLibraryLock(async () => {
+    const libraryKey = await withLibraryLock(async () => {
       if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
+      const libraryKey = await activeLibraryKeyUnlocked();
       const pending = [...(await livePendingSaves()), newEntry];
       if (
         storedBytes(STORAGE_KEYS.PENDING_LIBRARY_SAVES, pending) > LIMITS.MAX_PENDING_LIBRARY_BYTES
@@ -295,6 +295,7 @@ export async function save(
       } catch {
         throw new LibraryStorageError();
       }
+      return libraryKey;
     });
     try {
       await persistRemote();
@@ -313,6 +314,7 @@ export async function save(
     try {
       await withLibraryLock(async () => {
         if (expectedAccountEpoch !== undefined) await assertAccountEpoch(expectedAccountEpoch);
+        if ((await activeLibraryKeyUnlocked()) !== libraryKey) throw new LibraryStorageError();
         const pending = await pendingSaves();
         if (!pending.some((item) => item.id === newEntry.id)) throw new LibraryStorageError();
         const updated = boundedLibrary([newEntry, ...(await getLibraryEntries(libraryKey))]);
@@ -331,8 +333,8 @@ export async function save(
 }
 
 export async function remove(id: string): Promise<void> {
-  const libraryKey = await activeLibraryKey();
   await withLibraryLock(async () => {
+    const libraryKey = await activeLibraryKeyUnlocked();
     const entries = await getLibraryEntries(libraryKey);
     await browser.storage.local.set({ [libraryKey]: entries.filter((e) => e.id !== id) });
   });
