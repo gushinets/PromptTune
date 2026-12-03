@@ -147,7 +147,7 @@ async def callback(request: Request):
     html = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="referrer" content="no-referrer"><title>Complete sign in</title></head>
-<body><p id="status">Completing sign in…</p><script nonce="NONCE">
+<body><p id="status" role="status" aria-live="polite" aria-atomic="true">Completing sign in…</p><script nonce="NONCE">
 (() => {
   const fragment = window.location.hash;
   try {

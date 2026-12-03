@@ -103,3 +103,5 @@ Exchange request validation returns a constant no-store 422 response without sub
 Canceled/failed native sign-in attempts become terminal independently of deletion, so a failed cleanup cannot leave guest sign-in pending for the attempt TTL. Status recognizes both persisted and worker terminal evidence. Local logout also proceeds after a failed initial credential snapshot read; upstream revocation is best effort when that snapshot is unavailable. Invalid or refused account-status replies use the same unavailable/Retry path as transport failure, with stale replies ignored.
 
 Library deletion and local save resolve the active key inside the mutation lock. Remote saves bind their reservation there and refuse to commit after the active account changes.
+
+Callback progress/recovery instructions and account-state changes use persistent polite, atomic status regions. The account region exists empty before the first status response, so asynchronous guest/sign-in/reauthentication/outage transitions update an existing accessible node.

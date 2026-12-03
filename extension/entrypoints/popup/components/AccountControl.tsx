@@ -94,7 +94,7 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
       window.clearTimeout(timer);
     };
   }, [unavailable, refresh]);
-  if (!status || (status.enabled === false && !status.userId)) return null;
+  const visible = status !== null && (status.enabled !== false || !!status.userId);
   const perform = async (type: "AUTH_LOGIN" | "AUTH_LOGOUT") => {
     invalidateStatus();
     setBusy(true);
@@ -111,50 +111,54 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
     }
   };
   return (
-    <div className="account-control">
-      <div className="account-control-row">
-        <span>
-          {unavailable
-            ? t.accountUnavailable
-            : status.signedIn
-              ? t.accountSignedIn
-              : status.userId
-                ? t.accountReauthRequired
-                : t.accountGuest}
+    <div className={visible ? "account-control" : undefined}>
+      <div className={visible ? "account-control-row" : undefined}>
+        <span role="status" aria-live="polite" aria-atomic="true">
+          {!visible
+            ? ""
+            : unavailable
+              ? t.accountUnavailable
+              : status?.signedIn
+                ? t.accountSignedIn
+                : status?.userId
+                  ? t.accountReauthRequired
+                  : t.accountGuest}
         </span>
-        <div>
-          {unavailable && (
+        {status && visible && (
+          <div>
+            {unavailable && (
+              <button
+                type="button"
+                disabled={disabled || busy}
+                onClick={() => void refresh().catch(() => undefined)}
+              >
+                {t.accountRetry}
+              </button>
+            )}
             <button
               type="button"
-              disabled={disabled || busy}
-              onClick={() => void refresh().catch(() => undefined)}
+              disabled={disabled || busy || status.pending || !status.enabled || unavailable}
+              onClick={() => void perform("AUTH_LOGIN")}
             >
-              {t.accountRetry}
+              {busy || status.pending
+                ? t.accountPending
+                : status?.userId
+                  ? t.accountSignInAgain
+                  : t.accountSignIn}
             </button>
-          )}
-          <button
-            type="button"
-            disabled={disabled || busy || status.pending || !status.enabled || unavailable}
-            onClick={() => void perform("AUTH_LOGIN")}
-          >
-            {busy || status.pending
-              ? t.accountPending
-              : status.userId
-                ? t.accountSignInAgain
-                : t.accountSignIn}
-          </button>
-          {status.userId && (
-            <button
-              type="button"
-              disabled={disabled || busy}
-              onClick={() => void perform("AUTH_LOGOUT")}
-            >
-              {t.accountSignOut}
-            </button>
-          )}
-        </div>
+            {status.userId && (
+              <button
+                type="button"
+                disabled={disabled || busy}
+                onClick={() => void perform("AUTH_LOGOUT")}
+              >
+                {t.accountSignOut}
+              </button>
+            )}
+          </div>
+        )}
       </div>
-      {failed && (
+      {status && visible && failed && (
         <p role="status">
           {failed === "AUTH_LOGOUT" ? t.accountLogoutError : t.accountError}
           {failed === "AUTH_LOGIN" && !status.userId && status.enabled !== null

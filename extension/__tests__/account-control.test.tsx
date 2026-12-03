@@ -313,3 +313,25 @@ it("ignores an older explicit status failure after a newer success", async () =>
   expect(host.textContent).toContain("Signed in");
   expect(host.textContent).not.toContain("Retry");
 });
+
+it("updates the existing polite live region across asynchronous account states", async () => {
+  await act(async () => root.render(<AccountControl />));
+  const region = host.querySelector('[role="status"]');
+  expect(region).not.toBeNull();
+  expect(region!.getAttribute("aria-live")).toBe("polite");
+  expect(region!.getAttribute("aria-atomic")).toBe("true");
+  expect(region!.textContent).toBe("");
+  await act(async () => requests[0]!.resolve(guest));
+  expect(region!.textContent).toBe("Guest");
+  for (const [value, text] of [
+    [signedIn, "Signed in"],
+    [{ ...signedIn, signedIn: false }, "Sign in required"],
+    [{ ...signedIn, signedIn: false, sessionUnavailable: true }, "Account unavailable"],
+    [guest, "Guest"],
+  ] as const) {
+    await focus();
+    await act(async () => requests.at(-1)!.resolve(value));
+    expect(host.querySelector('[role="status"]')).toBe(region);
+    expect(region!.textContent).toBe(text);
+  }
+});

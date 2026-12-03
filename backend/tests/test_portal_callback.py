@@ -1,4 +1,5 @@
 import json
+from html.parser import HTMLParser
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
@@ -60,6 +61,18 @@ async def test_callback_serves_hardened_fragment_relay(callback_client):
     assert "script-src 'nonce-" in policy
     assert "one-time-code" not in response.text
     assert "Close this sign-in window, then try signing in again" in response.text
+
+    class StatusParser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            if attributes.get("id") == "status":
+                self.status = attributes
+
+    status = StatusParser()
+    status.feed(response.text)
+    assert status.status["role"] == "status"
+    assert status.status["aria-live"] == "polite"
+    assert status.status["aria-atomic"] == "true"
 
 
 async def test_callback_does_not_accept_legacy_query_secrets(callback_client):
