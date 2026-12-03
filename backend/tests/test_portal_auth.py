@@ -226,9 +226,15 @@ async def test_auth_start_binds_fixed_callback_and_s256(auth):
     assert (await start(client)).status_code == 409
 
 
-async def test_callback_relays_only_to_initiating_extension_without_caching(auth):
+async def test_callback_relays_only_to_initiating_extension_without_caching(auth, monkeypatch):
     client, _, _ = auth
-    await start(client)
+    initiating_extension = "b" * 32
+    monkeypatch.setattr(
+        settings,
+        "allowed_origins",
+        f"chrome-extension://{EXTENSION},chrome-extension://{initiating_extension}",
+    )
+    assert (await start(client, extension_id=initiating_extension)).status_code == 200
     response = await client.post(
         "/v1/auth/callback/resolve",
         json={"state": STATE, "code": "code"},
@@ -236,7 +242,7 @@ async def test_callback_relays_only_to_initiating_extension_without_caching(auth
     )
     assert response.status_code == 200
     target = urlparse(response.json()["redirect_url"])
-    assert target.netloc == f"{EXTENSION}.chromiumapp.org"
+    assert target.netloc == f"{initiating_extension}.chromiumapp.org"
     assert parse_qs(target.fragment) == {"state": [STATE], "code": ["code"]}
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["referrer-policy"] == "no-referrer"

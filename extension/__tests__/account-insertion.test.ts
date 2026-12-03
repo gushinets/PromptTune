@@ -69,13 +69,26 @@ it("releases publication when a waiting content document disconnects", async () 
   await started;
   const { client, server } = createPortPair(ACCOUNT_INSERTION_PORT);
   vi.mocked(browser.runtime.connect).mockReturnValue(client);
+  let delivered: unknown;
+  server.onMessage.addListener((message: unknown) => {
+    delivered = message;
+  });
   registerAccountInsertion(server);
   const insert = vi.fn(() => true);
   const outcome = withContentAccountInsertion("a", insert).catch(() => false);
-  server.disconnect();
-  expect(await outcome).toBe(false);
-  release();
-  await blocked;
+  try {
+    await vi.waitFor(() =>
+      expect(delivered).toMatchObject({ type: "request", account_epoch: "a" }),
+    );
+    // The request is queued behind the still-held account lock, not dropped by transport.
+    expect(server.postMessage).not.toHaveBeenCalled();
+    server.disconnect();
+    expect(await outcome).toBe(false);
+  } finally {
+    server.disconnect();
+    release();
+    await blocked;
+  }
   await withPortalAccountLock(async () => {
     epoch = "b";
   });
