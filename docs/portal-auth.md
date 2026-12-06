@@ -1,6 +1,6 @@
 # Payment Portal login (ANY-955)
 
-Chrome login uses background-owned PKCE and Portal V2. The registered backend callback is a fragment relay page; delegated Portal credentials stay on the backend, while the extension receives an independent opaque session handle. ANY-956 adds manifest publication and purchased authority below. Paid execution, reservation, consumption and result replay belong to ANY-957.
+Chrome login uses background-owned PKCE and Portal V2. The registered backend callback is a fragment relay page; delegated Portal credentials stay on the backend, while the extension receives an independent opaque session handle. ANY-956 adds manifest publication and purchased authority below. DEV-957 adds durable paid execution, reservation, consumption and owner-only result replay.
 
 ## Paid capability and access (ANY-956)
 
@@ -161,15 +161,92 @@ The observational route returns:
   conflict. This is distinct from quota exhaustion (429 in the execution layer).
 
 Existing guest/legacy `/v1/improve` requests retain installation quota behavior.
-ANY-956 does not expose a paid execution route. ANY-957 must call
-`PortalAccessService.admit(identity, identity.policy_revision)` outside its job
-transaction, then `lock_admission(authority)` in the transaction that atomically
-reserves capacity and accepts the job. Keep that coherence row locked through
-commit, recheck principal liveness before committing and roll back on refusal.
-The helper does not commit, create a usage bucket or reset allowance usage. Paid
-reservation, once-only debit, owner-readable results, replay and recovery must be
-implemented before a client can start paid work. Historical result reads must
-not depend on a current grant.
+
+### Durable paid execution (DEV-957)
+
+Migration `011` adds `paid_allowances` and `paid_improvements`. Allowance counters
+are scoped by verified consumer/tenant/region/user and the original `allowance_id`.
+Snapshot refresh, loss of access, logout and restoring the same allowance never
+reset consumed or reserved units. A new allowance has independent counters.
+
+All paid endpoints require the opaque backend Portal session and send
+`Cache-Control: no-store`, including errors. No identity in a request body or
+installation ID authorizes access to a paid operation.
+
+- `POST /v1/paid-improvements`: normal improve fields plus `idempotency_key`
+  (16–128 ASCII letters/digits/underscore/hyphen). Returns an operation envelope
+  with `operation_id`, key, original input/context, allowance, timestamps, status
+  and nullable `result`. A completed success contains the normal improve result.
+  In-flight duplicates return 202 and `Retry-After: 1`; terminal replay returns 200.
+  Different input with the same owner/key returns 409. Installation ID and client
+  timestamp are telemetry and do not change the logical fingerprint.
+- `GET /v1/paid-improvements`: owner history, newest first; `limit` defaults to 50
+  (maximum 100). Page backwards with both `before` (aware creation timestamp) and
+  `before_id` from the last envelope, preserving equal-timestamp entries.
+- `GET /v1/paid-improvements/{operation_id}`: owner-only status or historical
+  result; foreign and unknown IDs both return 404. Reads and key replay require
+  identity but never a current package, so expired or revoked grants do not hide
+  previously paid results.
+- `POST /v1/paid-improvements/{operation_id}/cancel`: persist a cancellation fence
+  and release a pending unit atomically. Repeated cancellation is harmless;
+  completed success cannot be cancelled/refunded.
+- `POST /v1/paid-improvements/cancel`: the original request plus key cancels by
+  owner/key even before an operation ID has reached the client. If the execution
+  POST is still reading Portal authority, cancellation saves a terminal operation
+  without an allowance/reservation (`allowance_id=null`). Admission checks that
+  same owner/key under the coherence lock and never starts the model afterwards.
+- `GET /v1/paid-limits`: fresh paid admission and account-wide available capacity,
+  pending count and exhaustion. `quota_source=paid` distinguishes this from the
+  installation quota. This read does not create an allowance bucket or consume.
+
+New paid work first calls `PortalAccessService.admit` outside the acceptance
+transaction, then holds `lock_admission(authority)` through bucket locking,
+capacity check, operation insert and one-unit reservation commit. Session and
+authority deadlines are rechecked before commit. PostgreSQL row locks serialize
+independent service instances; the unique owner/key constraint is a final guard.
+No transaction/connection is retained during the model call. The provider may
+retry internally, but the operation keeps one reservation. Validated success,
+saved result and conversion of one reserved unit into one consumed unit share
+one transaction. Repeating completion, or losing commit acknowledgement, cannot
+debit or refund that successful operation again.
+
+Operations have a 15-minute publication lease. Status reads, new admission for
+the same allowance and completion recover expired pending reservations under
+the bucket lock. Recovery commits an `expired` fence before freeing capacity;
+even a provider call that completes later can no longer publish or debit. The
+same key never starts a second model call. Final provider errors become `failed`;
+confirmed cancellation becomes `cancelled`; each releases only once. If cleanup
+cannot reach PostgreSQL, the lease retains this recovery guarantee after restart.
+An HTTP disconnect alone is an unknown outcome; a client abort does not assert
+that work was cancelled. A successful result can be recovered by key or history.
+
+The extension checks purchased access for signed-in work. Only an explicit
+`paid_access_denied` absence permits installation quota; outages, malformed
+authority and paid exhaustion never fall back silently. Before sending paid
+work, the extension saves a random key and exact request under a scoped input
+digest in local storage. This lookup uses text/mode/goal rather than incidental
+client version/site/page metadata, so extension updates and moving the same input
+to another page still recover the original saved request. Failed storage prevents the execution POST. Unknown
+network/abort outcomes retain the key across worker restarts. Matching retries
+reuse the exact saved request and bypass current-package lookup; pending replies
+are polled by operation ID. Confirmed terminal journals are removed so results
+do not accumulate against the shared browser storage budget. A new intentional
+improvement after a known terminal outcome gets a new key. Account epoch and
+verified owner checks surround network/storage boundaries.
+The explicit Cancel action requests a server cancellation fence with a separate
+bounded request; it closes its owner port after dispatching the cancellation
+signal. Lost connections and document closure alone remain unknown outcomes.
+If the cancellation cannot be confirmed, the journal retains the original key.
+
+The account control exposes paid history and reopening, including older pages;
+this uses authenticated background messages and works on another device after
+sign-in. Historical quota snapshots are not applied as current capacity. A paid
+zero permits an idempotent retry; admission still refuses new exhausted work.
+Purchase UI, commercial offers and Portal usage delivery remain DEV-959/DEV-958.
+
+Downgrade `011` refuses to discard retained allowance usage or operations. Its
+PostgreSQL guard locks both tables and also executes in generated offline SQL.
+Deploy with `alembic upgrade head` before starting the new backend binaries.
 
 Migration `010` refuses downgrade after any coherence row exists: deleting an
 acknowledged revision floor could resurrect old access. Recovery requires

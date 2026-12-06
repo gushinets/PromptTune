@@ -909,7 +909,7 @@ function OptimizerApp({
     let owner: ImproveOwner | null = null;
     let submitted = false;
     try {
-      if (isExhausted) {
+      if (isExhausted && quotaInfo?.quota_source !== "paid") {
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
         const isCurrent = startQuotaLookup();
@@ -1023,6 +1023,7 @@ function OptimizerApp({
     attemptN,
     goal,
     isExhausted,
+    quotaInfo?.quota_source,
     startQuotaLookup,
     isOriginalOverLimit,
     lastRequestId,
@@ -1045,7 +1046,7 @@ function OptimizerApp({
   const handleCancel = useCallback(() => {
     const requestKey = activeRequestRef.current;
     activeRequestRef.current = null;
-    activeOwnerRef.current?.close();
+    const owner = activeOwnerRef.current;
     activeOwnerRef.current = null;
     setLoading(false);
     setProcessingContext(null);
@@ -1053,8 +1054,13 @@ function OptimizerApp({
     setError(null);
     if (requestKey)
       void browser.runtime
-        .sendMessage({ type: "CANCEL_IMPROVE", payload: { client_request_id: requestKey } })
-        .catch(() => undefined);
+        .sendMessage({
+          type: "CANCEL_IMPROVE",
+          payload: { client_request_id: requestKey, cancel_paid: true },
+        })
+        .catch(() => undefined)
+        .finally(() => owner?.close());
+    else owner?.close();
   }, []);
 
   useEffect(
@@ -1317,7 +1323,33 @@ function OptimizerApp({
           </div>
         </div>
       </header>
-      <AccountControl disabled={loading || saving || layoutTransition} />
+      <AccountControl
+        disabled={loading || saving || layoutTransition}
+        epoch={accountEpoch}
+        onOpenPaid={(operation) => {
+          if (!operation.result || loading || saving || layoutTransition) return;
+          const result = operation.result;
+          setOriginal(operation.original_text);
+          setImproved(result.improved_text);
+          setAudienceModeState(operation.audience_mode);
+          setGoal(operation.goal);
+          setResultContext({ mode: operation.audience_mode, goal: operation.goal });
+          setChanges(result.changes ?? []);
+          setLastRequestId(result.request_id);
+          setLastRequestContextKey(
+            `${operation.audience_mode}|${operation.goal}|${operation.original_text.trim()}`,
+          );
+          setLastModel(result.model ?? null);
+          setLastLatencyMs(result.latency_ms ?? null);
+          setResultCompletedAt(Date.parse(operation.created_at));
+          setEditingOriginal(false);
+          setSaveOnEditOnly(false);
+          setSourceTabId(undefined);
+          setSourceSessionId(undefined);
+          setError(null);
+          setActiveTab("improve");
+        }}
+      />
 
       <nav className="tab-bar">
         <button
@@ -1379,7 +1411,10 @@ function OptimizerApp({
                   mode={audienceMode}
                   goal={goal}
                   loading={loading || layoutTransition}
-                  submitDisabled={!sourceContextReady || (isExhausted && !isQuotaPending)}
+                  submitDisabled={
+                    !sourceContextReady ||
+                    (isExhausted && !isQuotaPending && quotaInfo?.quota_source !== "paid")
+                  }
                   hidden={loading || Boolean(improved && !editingOriginal)}
                   onGoalChange={handleGoalChange}
                   onOriginalChange={(text) => {

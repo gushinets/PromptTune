@@ -76,11 +76,13 @@ it.each([
         JSON.stringify(
           url.endsWith("/v1/improve")
             ? { request_id: "wrong", improved_text: "guest result" }
-            : url.endsWith("/v1/config")
-              ? { prompt_input_max_chars: 30000 }
-              : {},
+            : url.endsWith("/v1/paid-access")
+              ? { detail: { code: "paid_access_denied" } }
+              : url.endsWith("/v1/config")
+                ? { prompt_input_max_chars: 30000 }
+                : {},
         ),
-        { status: 200 },
+        url.endsWith("/v1/paid-access") ? { status: 403 } : { status: 200 },
       ),
   );
   vi.stubGlobal("fetch", fetcher);

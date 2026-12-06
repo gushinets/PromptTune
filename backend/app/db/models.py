@@ -10,6 +10,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -151,3 +152,85 @@ class PortalAccessState(Base):
     snapshot_policy: Mapped[int | None] = mapped_column(BigInteger)
     snapshot_revision: Mapped[int | None] = mapped_column(BigInteger)
     snapshot_digest: Mapped[str | None] = mapped_column(String(64))
+
+
+class PaidAllowance(Base):
+    """Retained purchased usage; snapshots never reset these counters."""
+
+    __tablename__ = "paid_allowances"
+    __table_args__ = (
+        CheckConstraint(
+            "consumed >= 0 AND reserved >= 0 AND quantity >= 0", name="ck_paid_counters"
+        ),
+        UniqueConstraint(
+            "consumer_id",
+            "tenant_id",
+            "region",
+            "user_id",
+            "allowance_id",
+            name="uq_paid_allowance_owner",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    consumer_id: Mapped[str] = mapped_column(String(128))
+    tenant_id: Mapped[str] = mapped_column(String(128))
+    region: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(36))
+    allowance_id: Mapped[str] = mapped_column(String(36))
+    product_id: Mapped[str] = mapped_column(String(128))
+    metric_key: Mapped[str] = mapped_column(String(128))
+    unit: Mapped[str] = mapped_column(String(64))
+    quantity: Mapped[int] = mapped_column(BigInteger)
+    consumed: Mapped[int] = mapped_column(BigInteger, default=0)
+    reserved: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class PaidImprovement(Base):
+    __tablename__ = "paid_improvements"
+    __table_args__ = (
+        UniqueConstraint(
+            "consumer_id",
+            "tenant_id",
+            "region",
+            "user_id",
+            "idempotency_key",
+            name="uq_paid_operation_owner_key",
+        ),
+        Index("ix_paid_operations_bucket_status", "bucket_id", "status"),
+        Index(
+            "ix_paid_operations_owner_created",
+            "consumer_id",
+            "tenant_id",
+            "region",
+            "user_id",
+            "created_at",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'succeeded', 'failed', 'cancelled', 'expired')",
+            name="ck_paid_operation_status",
+        ),
+        CheckConstraint(
+            "(status = 'succeeded') = (result IS NOT NULL)", name="ck_paid_operation_result"
+        ),
+        CheckConstraint(
+            "(bucket_id IS NULL) = (allowance_id IS NULL) AND (bucket_id IS NOT NULL OR status = 'cancelled')",
+            name="ck_paid_operation_reservation",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    consumer_id: Mapped[str] = mapped_column(String(128))
+    tenant_id: Mapped[str] = mapped_column(String(128))
+    region: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(36))
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    bucket_id: Mapped[str | None] = mapped_column(String(64))
+    allowance_id: Mapped[str | None] = mapped_column(String(36))
+    request: Mapped[dict] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(16))
+    result: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

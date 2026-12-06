@@ -134,6 +134,46 @@ describe("App", () => {
     vi.useRealTimers();
   });
 
+  it("can replay a paid operation when the package's last unit is already spent", async () => {
+    let submitted = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message: unknown) => {
+      const { type } = message as { type: string };
+      if (type === "GET_LIMITS")
+        return {
+          type: "LIMITS_RESULT",
+          payload: {
+            rate_limit: {
+              quota_source: "paid",
+              remaining: 0,
+              total: 1,
+              exhausted: true,
+              per_minute_remaining: 0,
+              per_minute_total: 1,
+              per_day_remaining: 0,
+              per_day_total: 1,
+            },
+          },
+        };
+      if (type === "IMPROVE_REQUEST") {
+        submitted++;
+        return {
+          type: "IMPROVE_RESULT",
+          payload: { request_id: "paid-op", improved_text: "Recovered paid result" },
+        };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original paid input");
+    expect(getImproveButton(container).disabled).toBe(false);
+    await act(async () => getImproveButton(container).click());
+    expect(submitted).toBe(1);
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "Recovered paid result",
+    );
+  });
+
   it.each([
     { total: 0, visible: "5", description: "5 this month" },
     { total: 50, visible: "5/50", description: "5/50 this month" },

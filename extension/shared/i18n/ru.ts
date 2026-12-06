@@ -3,6 +3,10 @@ import { formatCharacterCount } from "../prompt-length";
 import type { TranslationKeys } from "./en";
 
 export const ru: TranslationKeys = {
+  paidHistory: "История оплаченных улучшений",
+  paidHistoryOlder: "Более ранние результаты",
+  paidHistoryEmpty: "Завершённых оплаченных улучшений пока нет.",
+  paidHistoryError: "Не удалось загрузить результаты. Повторите попытку.",
   accountInitError: "Не удалось подготовить аккаунт. Повторите попытку, чтобы открыть редактор.",
   accountSignIn: "Войти",
   accountSignOut: "Выйти",

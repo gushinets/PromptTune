@@ -394,6 +394,10 @@ function authFixture() {
     if (path === "/v1/config")
       return new Response(JSON.stringify({ prompt_input_max_chars: 30000 }));
     if (path === "/v1/auth/start") return start();
+    if (path === "/v1/paid-access" || path === "/v1/paid-limits")
+      return new Response(JSON.stringify({ detail: { code: "paid_access_denied" } }), {
+        status: 403,
+      });
     if (path === "/v1/auth/exchange")
       return new Response(
         JSON.stringify({

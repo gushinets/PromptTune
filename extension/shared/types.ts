@@ -47,6 +47,19 @@ export interface ImproveResponse {
   rate_limit?: RateLimitInfo;
 }
 
+export interface PaidOperation {
+  operation_id: string;
+  idempotency_key: string;
+  allowance_id: string;
+  status: "pending" | "succeeded" | "failed" | "cancelled" | "expired";
+  created_at: string;
+  expires_at: string;
+  original_text: string;
+  audience_mode: AudienceMode;
+  goal: ImproveGoal;
+  result: ImproveResponse | null;
+}
+
 export interface SavePromptRequest {
   installation_id: string;
   client: string;
@@ -69,6 +82,7 @@ export interface PromptInputLimit {
 }
 
 export interface RateLimitInfo {
+  quota_source?: "installation" | "paid";
   pending_improvements?: number;
   exhausted?: boolean | null;
   email_bonus_outcome?: "awarded" | "already_claimed" | null;

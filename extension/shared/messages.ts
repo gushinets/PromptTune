@@ -5,6 +5,12 @@ export const IMPROVE_OWNER_PORT = "prompttune-improve-owner";
 
 export type Message =
   | { type: "AUTH_STATUS" | "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
+  | {
+      type: "PAID_HISTORY";
+      account_epoch: string;
+      before?: { created_at: string; operation_id: string };
+    }
+  | { type: "PAID_REOPEN"; account_epoch: string; operation_id: string }
   | { type: "GET_PENDING_PANEL_HANDOFFS"; windowId: number }
   | { type: "CONFIRM_PANEL_HANDOFF"; windowId: number; id: string }
   | {
@@ -31,7 +37,7 @@ export type Message =
         };
       };
     }
-  | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string } }
+  | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string; cancel_paid?: boolean } }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
   | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }

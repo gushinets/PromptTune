@@ -20,6 +20,7 @@ class ImproveRequest(BaseModel):
 
 
 class RateLimitInfo(BaseModel):
+    quota_source: Literal["installation", "paid"] = "installation"
     pending_improvements: int = 0
     exhausted: bool | None = None
     email_bonus_outcome: Literal["awarded", "already_claimed"] | None = None
@@ -45,6 +46,23 @@ class ImproveResponse(BaseModel):
     model: str | None = Field(default=None, max_length=128)
     latency_ms: int | None = None
     rate_limit: RateLimitInfo | None = None
+
+
+class PaidImproveRequest(ImproveRequest):
+    idempotency_key: str = Field(..., min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class PaidOperationResponse(BaseModel):
+    operation_id: str
+    idempotency_key: str
+    allowance_id: str | None
+    status: Literal["pending", "succeeded", "failed", "cancelled", "expired"]
+    created_at: datetime
+    expires_at: datetime
+    original_text: str
+    audience_mode: AudienceMode
+    goal: ImproveGoal
+    result: ImproveResponse | None
 
 
 class SavePromptRequest(BaseModel):

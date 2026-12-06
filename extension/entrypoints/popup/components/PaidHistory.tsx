@@ -1,0 +1,120 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import browser from "webextension-polyfill";
+import { useT } from "@shared/i18n";
+import type { PaidOperation } from "@shared/types";
+
+export function PaidHistory({
+  epoch,
+  disabled = false,
+  onOpen,
+}: {
+  epoch: string;
+  disabled?: boolean;
+  onOpen: (operation: PaidOperation) => void;
+}) {
+  const t = useT();
+  const [operations, setOperations] = useState<PaidOperation[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const revision = useRef(0);
+  const invalidate = useCallback(() => {
+    revision.current++;
+  }, []);
+  useEffect(() => {
+    invalidate();
+    setOperations(null);
+    setHasMore(false);
+    setFailed(false);
+    setBusy(false);
+    return () => {
+      invalidate();
+    };
+  }, [epoch, invalidate]);
+
+  const load = async (operationId?: string, more = false) => {
+    const ticket = ++revision.current;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const response = (await browser.runtime.sendMessage(
+        operationId
+          ? { type: "PAID_REOPEN", account_epoch: epoch, operation_id: operationId }
+          : {
+              type: "PAID_HISTORY",
+              account_epoch: epoch,
+              ...(more
+                ? {
+                    before: {
+                      created_at: operations!.at(-1)!.created_at,
+                      operation_id: operations!.at(-1)!.operation_id,
+                    },
+                  }
+                : {}),
+            },
+      )) as
+        | {
+            account_epoch?: string;
+            operations?: PaidOperation[];
+            operation?: PaidOperation;
+          }
+        | undefined;
+      if (ticket !== revision.current) return;
+      if (!response || response.account_epoch !== epoch) throw new Error("History unavailable");
+      if (operationId) {
+        if (response.operation?.status !== "succeeded" || !response.operation.result)
+          throw new Error("Result unavailable");
+        onOpen(response.operation);
+        setOperations(null);
+      } else {
+        if (!Array.isArray(response.operations)) throw new Error("History unavailable");
+        setHasMore(response.operations.length === 50);
+        setOperations(more ? [...(operations ?? []), ...response.operations] : response.operations);
+      }
+    } catch {
+      if (ticket === revision.current) setFailed(true);
+    } finally {
+      if (ticket === revision.current) setBusy(false);
+    }
+  };
+
+  return (
+    <div className="paid-history">
+      <button type="button" disabled={disabled || busy} onClick={() => void load()}>
+        {t.paidHistory}
+      </button>
+      {operations && (
+        <div>
+          {operations.filter((op) => op.status === "succeeded").length === 0 && (
+            <p role="status">{t.paidHistoryEmpty}</p>
+          )}
+          <ul>
+            {operations
+              .filter((op) => op.status === "succeeded")
+              .map((op) => (
+                <li key={op.operation_id}>
+                  <button
+                    type="button"
+                    disabled={disabled || busy}
+                    onClick={() => void load(op.operation_id)}
+                  >
+                    {op.original_text.slice(0, 100)}
+                  </button>
+                </li>
+              ))}
+          </ul>
+          {hasMore && (
+            <button
+              type="button"
+              disabled={disabled || busy}
+              onClick={() => void load(undefined, true)}
+            >
+              {t.paidHistoryOlder}
+            </button>
+          )}
+        </div>
+      )}
+      {failed && <p role="status">{t.paidHistoryError}</p>}
+    </div>
+  );
+}

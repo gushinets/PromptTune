@@ -1,4 +1,7 @@
 import { portalHeaders } from "./portal-session";
+import { paidImprovements } from "./paid-improvements";
+import { ApiError } from "./api-error";
+export { ApiError } from "./api-error";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
   API_BASE_URL,
@@ -15,19 +18,6 @@ import type {
   SavePromptResponse,
 } from "./types";
 import type { AnalyticsEventOut } from "./analytics-types";
-
-export class ApiError extends Error {
-  readonly status: number;
-  readonly detail: string;
-
-  constructor(status: number, detail: string) {
-    const safeDetail = detail.trim() || "Request failed";
-    super(`API ${status}: ${safeDetail}`);
-    this.name = "ApiError";
-    this.status = status;
-    this.detail = safeDetail;
-  }
-}
 
 function extractErrorDetail(raw: string, fallback: string): string {
   const text = raw.trim();
@@ -198,6 +188,8 @@ export const apiClient = {
     signal?.throwIfAborted();
     apiClient.validateImproveInput(req.text);
     try {
+      const paid = await paidImprovements.improve(req, signal, expectedEpoch);
+      if (paid) return paid;
       return await post<ImproveRequest, ImproveResponse>("/v1/improve", req, signal, expectedEpoch);
     } catch (error) {
       rememberInputLengthError(error);
@@ -234,7 +226,7 @@ export const apiClient = {
     );
   },
 
-  limits(installation_id: string): Promise<RateLimitInfo> {
+  async limits(installation_id: string): Promise<RateLimitInfo> {
     if (BACKEND_MODE !== "fastapi") {
       return Promise.resolve({
         per_minute_remaining: 0,
@@ -244,7 +236,8 @@ export const apiClient = {
       });
     }
 
-    return get("/v1/limits", { installation_id });
+    const paid = await paidImprovements.limits();
+    return paid ?? get("/v1/limits", { installation_id });
   },
 
   requestEmailBonus(installation_id: string, email: string): Promise<{ sent: boolean }> {

@@ -1252,3 +1252,22 @@ textarea.improved-textarea {
 .account-control p {
   margin: 6px 0;
 }
+.paid-history {
+  margin-top: 6px;
+}
+.paid-history ul {
+  list-style: none;
+  margin: 6px 0;
+  padding: 0;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.paid-history li button {
+  display: block;
+  width: 100%;
+  margin: 4px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}

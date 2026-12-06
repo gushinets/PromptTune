@@ -2,6 +2,8 @@ import browser from "webextension-polyfill";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "@shared/i18n";
 import { BACKEND_MODE } from "@shared/constants";
+import type { PaidOperation } from "@shared/types";
+import { PaidHistory } from "./PaidHistory";
 
 interface Status {
   enabled: boolean | null;
@@ -11,7 +13,15 @@ interface Status {
   userId?: string;
 }
 
-export function AccountControl({ disabled = false }: { disabled?: boolean }) {
+export function AccountControl({
+  disabled = false,
+  epoch,
+  onOpenPaid,
+}: {
+  disabled?: boolean;
+  epoch?: string;
+  onOpenPaid?: (operation: PaidOperation) => void;
+}) {
   const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
   const [busy, setBusy] = useState(false);
@@ -165,6 +175,14 @@ export function AccountControl({ disabled = false }: { disabled?: boolean }) {
             ? ` ${t.accountGuestContinue}`
             : ""}
         </p>
+      )}
+      {status?.signedIn && epoch !== undefined && onOpenPaid && (
+        <PaidHistory
+          key={`${epoch}:${status.userId}`}
+          epoch={epoch}
+          disabled={disabled || busy || status.pending}
+          onOpen={onOpenPaid}
+        />
       )}
     </div>
   );

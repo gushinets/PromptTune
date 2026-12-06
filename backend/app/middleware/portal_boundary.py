@@ -22,7 +22,11 @@ class PortalBoundaryMiddleware:
             )
             await response(scope, receive, send)
             return
-        if not internal and scope["path"] != "/v1/paid-access":
+        if (
+            not internal
+            and scope["path"] not in ("/v1/paid-access", "/v1/paid-limits")
+            and not scope["path"].startswith("/v1/paid-improvements")
+        ):
             await self.app(scope, receive, send)
             return
 

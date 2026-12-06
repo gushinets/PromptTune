@@ -16,6 +16,7 @@ import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
 import { apiClient, ApiError } from "@shared/api-client";
+import { paidImprovements, USER_CANCELLED_IMPROVEMENT } from "@shared/paid-improvements";
 import { serializeBackgroundError } from "@shared/background-error";
 import { ANALYTICS_ENABLED, BACKEND_MODE, STORAGE_KEYS, WELCOME_PAGE_URL } from "@shared/constants";
 import { getInstallationId } from "@shared/storage";
@@ -603,8 +604,30 @@ export default defineBackground(() => {
         return apiClient.promptInputLimit(true);
       }
 
+      case "PAID_HISTORY":
+      case "PAID_REOPEN": {
+        try {
+          await preparePortalView();
+          await assertAccountEpoch(msg.account_epoch);
+          const value =
+            msg.type === "PAID_HISTORY"
+              ? { operations: await paidImprovements.history(msg.account_epoch, msg.before) }
+              : { operation: await paidImprovements.reopen(msg.operation_id, msg.account_epoch) };
+          await withPortalAccountLock(() => assertAccountEpoch(msg.account_epoch));
+          return { ...value, account_epoch: msg.account_epoch };
+        } catch (error) {
+          return serializeBackgroundError(error);
+        }
+      }
+
       case "CANCEL_IMPROVE": {
-        pendingRequests.get(msg.payload.client_request_id)?.abort();
+        pendingRequests
+          .get(msg.payload.client_request_id)
+          ?.abort(
+            msg.payload.cancel_paid
+              ? new DOMException(USER_CANCELLED_IMPROVEMENT, "AbortError")
+              : undefined,
+          );
         return { canceled: true };
       }
 
@@ -781,6 +804,7 @@ export default defineBackground(() => {
       }
       case "GET_LIMITS": {
         try {
+          await preparePortalView();
           await registerInstallation();
           const installationId = await getInstallationId();
           const rate_limit = await apiClient.limits(installationId);

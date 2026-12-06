@@ -1,6 +1,10 @@
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 export const en = {
+  paidHistory: "Paid improvement history",
+  paidHistoryOlder: "Older results",
+  paidHistoryEmpty: "No completed paid improvements yet.",
+  paidHistoryError: "Could not load paid results. Try again.",
   accountInitError: "Could not initialize your account. Retry to open the editor.",
   accountSignIn: "Sign in",
   accountSignOut: "Sign out",
