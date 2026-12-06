@@ -16,6 +16,7 @@ import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
 import { apiClient, ApiError } from "@shared/api-client";
+import { allowsPaidWork } from "@shared/paid-context";
 import { paidImprovements, USER_CANCELLED_IMPROVEMENT } from "@shared/paid-improvements";
 import { serializeBackgroundError } from "@shared/background-error";
 import { ANALYTICS_ENABLED, BACKEND_MODE, STORAGE_KEYS, WELCOME_PAGE_URL } from "@shared/constants";
@@ -651,6 +652,8 @@ export default defineBackground(() => {
 
       case "HAS_PAID_RECOVERY": {
         try {
+          if (!(await allowsPaidWork(sender)))
+            return { recoverable: false, account_epoch: msg.account_epoch };
           await assertAccountEpoch(msg.account_epoch);
           const recoverable = await paidImprovements.hasRecovery(msg, msg.account_epoch);
           await assertAccountEpoch(msg.account_epoch);
@@ -676,6 +679,7 @@ export default defineBackground(() => {
         const authEpoch = msg.payload.account_epoch ?? "";
         pendingRequestEpochs.set(requestKey, authEpoch);
         try {
+          const allowPaid = await allowsPaidWork(sender);
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
           if (BACKEND_MODE === "fastapi") {
@@ -686,7 +690,7 @@ export default defineBackground(() => {
               if (
                 !(error instanceof ApiError) ||
                 error.status !== 422 ||
-                sender?.tab?.incognito === true ||
+                !allowPaid ||
                 !(await paidImprovements.hasRecovery(
                   { ...msg.payload, text: msg.payload.text.trim() },
                   authEpoch,
@@ -758,7 +762,7 @@ export default defineBackground(() => {
               },
               controller.signal,
               typeof authEpoch === "string" ? authEpoch : "",
-              { allowPaid: sender?.tab?.incognito !== true },
+              { allowPaid },
             );
 
             controller.signal.throwIfAborted();
@@ -851,7 +855,9 @@ export default defineBackground(() => {
           await preparePortalView();
           await registerInstallation();
           const installationId = await getInstallationId();
-          const rate_limit = await apiClient.limits(installationId);
+          const rate_limit = await apiClient.limits(installationId, {
+            allowPaid: msg.installation_only !== true && (await allowsPaidWork(sender)),
+          });
           return { type: "LIMITS_RESULT", payload: { rate_limit } };
         } catch (error) {
           return serializeBackgroundError(error, "LIMITS_ERROR");

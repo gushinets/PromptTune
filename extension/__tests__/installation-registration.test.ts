@@ -101,7 +101,7 @@ it.each([true, false])(
     await expect(handle({ type: "GET_LIMITS" }, {}, vi.fn())).resolves.toMatchObject({
       type: "LIMITS_RESULT",
     });
-    expect(limits).toHaveBeenCalledWith("installed");
+    expect(limits).toHaveBeenCalledWith("installed", { allowPaid: false });
     expect(request).not.toHaveBeenCalled();
   },
 );
@@ -173,7 +173,7 @@ it("waits for installation registration before the first quota lookup", async ()
   expect(limits).not.toHaveBeenCalled();
   finish({ registered: true });
   await result;
-  expect(limits).toHaveBeenCalledWith("installed");
+  expect(limits).toHaveBeenCalledWith("installed", { allowPaid: false });
 });
 
 it("keeps registration and first quota access on the same ID during a concurrent analytics lookup", async () => {
@@ -211,7 +211,7 @@ it("keeps registration and first quota access on the same ID during a concurrent
   const id = await analyticsId;
   expect(id).toEqual(expect.any(String));
   expect(request).toHaveBeenCalledWith(id, "2026-01-31T20:59:59.000Z");
-  expect(limits).toHaveBeenCalledWith(id);
+  expect(limits).toHaveBeenCalledWith(id, { allowPaid: false });
   expect(state.installation_id).toBe(id);
 });
 

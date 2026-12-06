@@ -233,17 +233,24 @@ to another page still recover the original saved request. Failed storage prevent
 network/abort outcomes retain the key across worker restarts. Matching retries
 reuse the exact saved request and bypass current-package lookup; pending replies
 are polled by operation ID. Successful terminal journals retain a delivery
-receipt across worker shutdown and failed handoff. The popup acknowledges after
-accepting the result; native insertion acknowledges only after successful
+receipt across worker shutdown and failed handoff. The popup acknowledges from
+its committed-view autosave effect only after the matching result draft write
+succeeds and while that effect remains active. Closing the view or failing the
+draft write retains recovery. Native insertion acknowledges only after successful
 insertion. `ACK_PAID_RESULT` checks the current owner/epoch and exact journal
 key, idempotency key and operation ID before removal. A lost or failed ACK leaves
 the receipt recoverable; an old ACK cannot clear newer work. A retry reopens the
 same operation through its authenticated owner-only GET. A new intentional
 improvement after acknowledged delivery gets a new key. Failed/cancelled/expired
 operations release their journals after the terminal outcome is confirmed.
+The optional full operation copy in browser storage is best-effort: a rejected
+completion-cache write never prevents delivery of a result already saved and
+charged by the server. The original journal/key remains sufficient for replay.
+After the result draft is persisted, an owner/key ACK may reconcile that journal
+even when its operation cache is absent or still pending.
 Account epoch and verified owner checks surround network/storage boundaries.
 History reopening acknowledges delivery with `ACK_PAID_HISTORY` only after the
-editor accepts the operation. Matching uses the verified owner and original
+editor commits and persists the matching result draft. Matching uses the verified owner and original
 input/context plus idempotency key, so a journal whose first POST response was
 lost can be reconciled even without a saved operation ID. A known mismatched ID
 or key never retires another journal. Native insertion waits for controlled
@@ -252,8 +259,15 @@ composer reconciliation and verifies the actual live field before ACK.
 Native hotkey work from a trusted incognito sender tab uses the existing
 installation route, bypassing paid authority lookup and durable paid storage.
 The routing decision comes from `sender.tab.incognito`, never from message
-payload assertions. Private composer text and page URL cannot enter the shared
-paid journal or account-wide paid history through this path.
+payload assertions. Popup/sidepanel messages without a tab are matched by the
+trusted sender's document ID against
+[`runtime.getContexts`](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-getContexts)
+and its browser-owned `incognito` metadata. A verified normal document keeps
+paid-first work; private or unresolved contexts use installation work and do not
+admit paid recovery. Private quota-only windows explicitly request
+`GET_LIMITS` with `installation_only=true`; normal verified optimizer contexts
+retain paid-first limits. Private input cannot enter the shared paid journal or
+account-wide paid history through these routes.
 
 Overlapping calls with the same owner/input share in-flight work before the
 authority lookup. A disconnected caller does not cancel work still awaited by
@@ -266,11 +280,17 @@ lowered size limit; the popup allows that exact saved input to be resumed. New
 paid and installation-quota executions still obey the current limit. Returned
 paid results use fresh paid limits rather than the stored quota snapshot. An
 outage or missing current package does not hide an already paid result; its
-quota is omitted and may be refreshed independently.
+quota is omitted and may be refreshed independently. Enrichment has its own
+two-second deadline, combined with the caller's abort signal and racing the
+entire lookup, so a stalled transport cannot hold a paid result indefinitely.
 The explicit Cancel action requests a server cancellation fence with a separate
 bounded request; it closes its owner port after dispatching the cancellation
 signal. Lost connections and document closure alone remain unknown outcomes.
 If the cancellation cannot be confirmed, the journal retains the original key.
+An explicit cancellation made while a retry waits for a disconnected flight
+waits for that flight's cleanup and fences its captured original journal key.
+It never targets a newer journal for the same input; plain disconnect alone
+still does not assert server cancellation.
 Cancellation fences do not enforce the current new-work text limit: a request
 accepted by an older instance can still be cancelled on an instance with a
 lower limit during rollout.

@@ -248,6 +248,136 @@ describe("App", () => {
     });
   });
 
+  it.each(["result", "history"])(
+    "acknowledges %s delivery only after the committed draft write finishes",
+    async (source) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const requestId = source === "history" ? "history-op" : "paid-op";
+      vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+        if (
+          Object.values(values).some(
+            (value) => (value as { lastRequestId?: string })?.lastRequestId === requestId,
+          )
+        )
+          await gate;
+      });
+      if (source === "history") {
+        await mountPaidHistory();
+        await act(async () => findButton(container, "history prompt").click());
+      } else {
+        const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+        vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+          (message as { type: string }).type === "IMPROVE_REQUEST"
+            ? {
+                request_id: "paid-op",
+                improved_text: "paid draft result",
+                paid_receipt: {
+                  journal_key: "paid_operation_owner_input",
+                  idempotency_key: "key",
+                  operation_id: "paid-op",
+                },
+              }
+            : normal(message),
+        );
+        await act(async () => root.render(<App />));
+        await flushEffects();
+        await setOriginalPrompt(container, "original");
+        await act(async () => getImproveButton(container).click());
+      }
+      const ack = expect.objectContaining({
+        type: source === "history" ? "ACK_PAID_HISTORY" : "ACK_PAID_RESULT",
+      });
+      try {
+        expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+      } finally {
+        await act(async () => release());
+      }
+      await flushEffects();
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack);
+    },
+  );
+
+  it("retains the paid receipt if the popup closes before its draft write finishes", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      if (
+        Object.values(values).some(
+          (value) => (value as { lastRequestId?: string })?.lastRequestId === "paid-op",
+        )
+      )
+        await gate;
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+      (message as { type: string }).type === "IMPROVE_REQUEST"
+        ? {
+            request_id: "paid-op",
+            improved_text: "paid draft result",
+            paid_receipt: {
+              journal_key: "paid_operation_owner_input",
+              idempotency_key: "key",
+              operation_id: "paid-op",
+            },
+          }
+        : normal(message),
+    );
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    await act(async () => getImproveButton(container).click());
+    try {
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    } finally {
+      await act(async () => release());
+    }
+    await flushEffects();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  });
+
+  it("retains the paid receipt when its committed result draft cannot be saved", async () => {
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      if (
+        Object.values(values).some(
+          (value) => (value as { lastRequestId?: string })?.lastRequestId === "paid-op",
+        )
+      )
+        throw new DOMException("full", "QuotaExceededError");
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+      (message as { type: string }).type === "IMPROVE_REQUEST"
+        ? {
+            request_id: "paid-op",
+            improved_text: "paid draft result",
+            paid_receipt: {
+              journal_key: "paid_operation_owner_input",
+              idempotency_key: "key",
+              operation_id: "paid-op",
+            },
+          }
+        : normal(message),
+    );
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    await act(async () => getImproveButton(container).click());
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "paid draft result",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  });
+
   it("allows an over-limit paid recovery while blocking new oversized input", async () => {
     let submitted = 0;
     const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;

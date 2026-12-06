@@ -418,17 +418,20 @@ it("background admission preserves paid recovery after lowering the input limit"
     (main as unknown as () => void)();
     const handle = vi
       .mocked(browser.runtime.onMessage.addListener)
-      .mock.calls.at(-1)![0] as unknown as (message: unknown) => Promise<unknown>;
-    const result = await handle({
-      type: "IMPROVE_REQUEST",
-      payload: {
-        text: savedInput.text,
-        audience_mode: "ai",
-        goal: "general",
-        client_request_id: "recovery",
-        account_epoch: "epoch-a",
+      .mock.calls.at(-1)![0] as unknown as (message: unknown, sender?: unknown) => Promise<unknown>;
+    const result = await handle(
+      {
+        type: "IMPROVE_REQUEST",
+        payload: {
+          text: savedInput.text,
+          audience_mode: "ai",
+          goal: "general",
+          client_request_id: "recovery",
+          account_epoch: "epoch-a",
+        },
       },
-    });
+      { tab: { id: 42, incognito: false } },
+    );
     expect(result).toMatchObject({
       type: "IMPROVE_RESULT",
       payload: { improved_text: "paid result", paid_receipt: { idempotency_key: originalKey } },
@@ -665,3 +668,186 @@ it("keeps signed-in incognito hotkey input out of durable paid storage using the
     browser.runtime.getPlatformInfo = priorPlatform;
   }
 });
+
+it("delivers a paid result even when the completion cache exceeds storage quota", async () => {
+  network(async (key) => reply(operation(key)));
+  vi.mocked(browser.storage.local.set).mockImplementation(async (value) => {
+    if (
+      Object.values(value).some(
+        (item) => (item as { operation?: { status?: string } })?.operation?.status === "succeeded",
+      )
+    )
+      throw new DOMException("full", "QuotaExceededError");
+    Object.assign(local, value);
+  });
+  const first = await apiClient.improve(req, undefined, "epoch-a");
+  expect(first.improved_text).toBe("paid result");
+  const key = keys[0];
+  expect((await apiClient.improve(req, undefined, "epoch-a")).improved_text).toBe("paid result");
+  expect(keys).toEqual([key, key]);
+  await paidImprovements.acknowledge(first.paid_receipt!, "epoch-a");
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+});
+
+it("bounds quota enrichment even when its transport never settles", async () => {
+  vi.useFakeTimers();
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-limits") {
+        entered();
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      }
+      return previous(url, init);
+    }),
+  );
+  let delivered: Awaited<ReturnType<typeof apiClient.improve>> | undefined;
+  const work = apiClient
+    .improve({ ...req, text: "quota timeout" }, undefined, "epoch-a")
+    .then((value) => {
+      delivered = value;
+      return value;
+    });
+  try {
+    await waiting;
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(delivered?.improved_text).toBe("paid result");
+    expect(delivered?.rate_limit).toBeUndefined();
+    expect(delivered?.paid_receipt).toBeDefined();
+  } finally {
+    release(reply({ remaining: 0 }));
+    await work.catch(() => undefined);
+    vi.useRealTimers();
+  }
+});
+
+it("carries explicit cancellation through a prior disconnected flight to its original key", async () => {
+  const original = new AbortController();
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const cleanup = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  network(async () => {
+    entered();
+    return new Promise<Response>((_resolve, reject) =>
+      original.signal.addEventListener(
+        "abort",
+        () => {
+          void cleanup.then(() => reject(original.signal.reason));
+        },
+        { once: true },
+      ),
+    );
+  });
+  const previous = global.fetch;
+  const cancellations: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-improvements/cancel") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        cancellations.push(key);
+        return reply(operation(key, "cancelled"));
+      }
+      return previous(url, init);
+    }),
+  );
+  const first = apiClient.improve(
+    { ...req, text: "cancel during cleanup" },
+    original.signal,
+    "epoch-a",
+  );
+  const disconnected = expect(first).rejects.toThrow("Disconnected");
+  await waiting;
+  original.abort(new DOMException("Disconnected", "AbortError"));
+  await disconnected;
+  const retryController = new AbortController();
+  const retry = apiClient.improve(
+    { ...req, text: "cancel during cleanup" },
+    retryController.signal,
+    "epoch-a",
+  );
+  const cancelled = expect(retry).rejects.toThrow("User cancelled");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  retryController.abort(new DOMException("User cancelled improvement", "AbortError"));
+  release();
+  await cancelled;
+  expect(cancellations).toEqual([keys[0]]);
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+});
+
+it.each(["normal", "private", "unknown"])(
+  "routes a tab-less %s popup using trusted runtime context metadata",
+  async (mode) => {
+    network(async (key) => reply(operation(key)));
+    const previous = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) =>
+        new URL(url).pathname === "/v1/improve"
+          ? reply({ request_id: "legacy-popup", improved_text: "installation result" })
+          : previous(url, init),
+      ),
+    );
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+    const priorPlatform = browser.runtime.getPlatformInfo,
+      priorContexts = browser.runtime.getContexts;
+    Object.assign(browser.runtime, {
+      onInstalled: { addListener: vi.fn() },
+      getPlatformInfo: vi.fn().mockResolvedValue({ os: "mac", arch: "arm", nacl_arch: "arm" }),
+      getContexts: vi.fn().mockResolvedValue(
+        mode === "unknown"
+          ? []
+          : [
+              {
+                documentId: "popup-document",
+                documentUrl: browser.runtime.getURL("popup.html"),
+                incognito: mode === "private",
+              },
+            ],
+      ),
+    });
+    try {
+      const { default: main } = await import("../entrypoints/background/index");
+      (main as unknown as () => void)();
+      const handle = vi
+        .mocked(browser.runtime.onMessage.addListener)
+        .mock.calls.at(-1)![0] as unknown as (
+        message: unknown,
+        sender: unknown,
+      ) => Promise<unknown>;
+      const value = await handle(
+        {
+          type: "IMPROVE_REQUEST",
+          payload: { text: "popup sensitive input", account_epoch: "epoch-a", incognito: false },
+        },
+        { documentId: "popup-document", url: browser.runtime.getURL("popup.html") },
+      );
+      expect(value).toMatchObject({
+        type: "IMPROVE_RESULT",
+        payload: { request_id: mode === "normal" ? "op-one" : "legacy-popup" },
+      });
+      if (mode !== "normal") {
+        expect(keys).toHaveLength(0);
+        expect(JSON.stringify(local)).not.toContain("popup sensitive input");
+      }
+    } finally {
+      browser.runtime.getPlatformInfo = priorPlatform;
+      browser.runtime.getContexts = priorContexts;
+    }
+  },
+);

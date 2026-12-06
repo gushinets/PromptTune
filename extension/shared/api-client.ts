@@ -232,7 +232,10 @@ export const apiClient = {
     );
   },
 
-  async limits(installation_id: string): Promise<RateLimitInfo> {
+  async limits(
+    installation_id: string,
+    options: { allowPaid?: boolean } = {},
+  ): Promise<RateLimitInfo> {
     if (BACKEND_MODE !== "fastapi") {
       return Promise.resolve({
         per_minute_remaining: 0,
@@ -242,7 +245,7 @@ export const apiClient = {
       });
     }
 
-    const paid = await paidImprovements.limits();
+    const paid = options.allowPaid === false ? null : await paidImprovements.limits();
     return paid ?? get("/v1/limits", { installation_id });
   },
 

@@ -56,6 +56,21 @@ async function generate(viewMode: "popup" | "sidepanel" = "popup") {
   });
   await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
 }
+
+it("keeps private quota-only refreshes on installation limits", async () => {
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    const request = message as { type: string; installation_only?: boolean };
+    if (request.type === "GET_LIMITS") return quota(request.installation_only ? 0 : 7);
+    return { ok: true };
+  });
+  await act(async () => root.render(<App quotaOnly initialQuota={quota(0)} />));
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+    type: "GET_LIMITS",
+    installation_only: true,
+  });
+  expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(host.textContent).not.toContain("7 improvements available");
+});
 it.each(["popup", "sidepanel"] as const)(
   "opens offer on last success and preserves result/library on %s",
   async (viewMode) => {

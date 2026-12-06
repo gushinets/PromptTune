@@ -46,6 +46,8 @@ import type {
   ImproveGoal,
   PromptInputLimit,
   OptimizerRequestContext,
+  ImproveResponse,
+  PaidHistoryReceipt,
 } from "@shared/types";
 
 import { resolveBrowserTarget } from "@shared/browser-target";
@@ -304,6 +306,12 @@ function OptimizerApp({
   const [editingOriginal, setEditingOriginal] = useState(false);
   const activeRequestRef = useRef<string | null>(null);
   const activeOwnerRef = useRef<ImproveOwner | null>(null);
+  const pendingPaidDelivery = useRef<{
+    id: string;
+    text: string;
+    result?: ImproveResponse;
+    history?: PaidHistoryReceipt;
+  } | null>(null);
   const [error, setError] = useState<ErrorInfo | null>(() =>
     selectionLaunchFailed ? { type: "generic", message: t.errorSelectionUnavailable } : null,
   );
@@ -660,7 +668,31 @@ function OptimizerApp({
       if (!sessionDraft.original && !sessionDraft.improved) return;
       maySaveSelectionDraftRef.current = true;
     }
-    void setPopupSessionDraft(sessionDraft).catch(() => undefined);
+    let active = true;
+    const delivery = pendingPaidDelivery.current;
+    void (async () => {
+      try {
+        await setPopupSessionDraft(sessionDraft);
+      } catch {
+        return;
+      }
+      if (
+        !active ||
+        !delivery ||
+        pendingPaidDelivery.current !== delivery ||
+        sessionDraft.lastRequestId !== delivery.id ||
+        sessionDraft.improved !== delivery.text
+      )
+        return;
+      if (delivery.result)
+        await acknowledgePaidResult(delivery.result, sessionDraft.accountEpoch ?? "");
+      if (delivery.history)
+        await acknowledgePaidHistory(delivery.history, sessionDraft.accountEpoch ?? "");
+      if (pendingPaidDelivery.current === delivery) pendingPaidDelivery.current = null;
+    })();
+    return () => {
+      active = false;
+    };
   }, [sessionDraftLoaded, sessionDraft, saveOnEditOnly]);
 
   useEffect(() => {
@@ -1006,6 +1038,9 @@ function OptimizerApp({
 
       if (result) {
         if (!result.improved_text.trim()) throw new Error(t.errorEmptyResponse);
+        pendingPaidDelivery.current = result.paid_receipt
+          ? { id: result.request_id, text: result.improved_text, result }
+          : null;
         if (sourceTabId === undefined && !standaloneTarget && surfaceTarget) {
           // A result generated here keeps the borrowed launch target across surface transfers.
           setStandaloneTarget(surfaceTarget);
@@ -1045,7 +1080,6 @@ function OptimizerApp({
         } else if (result.paid_receipt) {
           recoverQuota();
         }
-        void acknowledgePaidResult(result, accountEpoch ?? "");
       } else {
         throw new Error(describeUnexpectedBackgroundResponse(response));
       }
@@ -1387,6 +1421,18 @@ function OptimizerApp({
           )
             return;
           const result = operation.result;
+          pendingPaidDelivery.current = {
+            id: result.request_id,
+            text: result.improved_text,
+            history: {
+              operation_id: operation.operation_id,
+              idempotency_key: operation.idempotency_key,
+              original_text: operation.original_text,
+              audience_mode: operation.audience_mode,
+              goal: operation.goal,
+              status: operation.status,
+            },
+          };
           setOriginal(operation.original_text);
           setImproved(result.improved_text);
           setAudienceModeState(operation.audience_mode);
@@ -1407,17 +1453,6 @@ function OptimizerApp({
           setSourceSessionId(undefined);
           setError(null);
           setActiveTab("improve");
-          void acknowledgePaidHistory(
-            {
-              operation_id: operation.operation_id,
-              idempotency_key: operation.idempotency_key,
-              original_text: operation.original_text,
-              audience_mode: operation.audience_mode,
-              goal: operation.goal,
-              status: operation.status,
-            },
-            accountEpoch ?? "",
-          );
         }}
       />
 

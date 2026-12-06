@@ -33,7 +33,7 @@ export function QuotaOnlyWindow({
       const request = ++revision.current;
       try {
         const info = extractRateLimitResponse(
-          await browser.runtime.sendMessage({ type: "GET_LIMITS" }),
+          await browser.runtime.sendMessage({ type: "GET_LIMITS", installation_only: true }),
         );
         if (!active || request !== revision.current || !info) return;
         setQuota(info);

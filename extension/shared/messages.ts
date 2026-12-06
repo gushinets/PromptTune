@@ -58,7 +58,7 @@ export type Message =
   | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
-  | { type: "GET_LIMITS" }
+  | { type: "GET_LIMITS"; installation_only?: boolean }
   | {
       type: "SHOW_QUOTA";
       payload: {

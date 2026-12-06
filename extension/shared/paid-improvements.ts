@@ -167,8 +167,69 @@ interface Flight {
   controller: AbortController;
   waiters: number;
   promise: Promise<ImproveResponse | null>;
+  journal?: Journal;
 }
 const flights = new Map<string, Flight>();
+
+async function quotaForResult(
+  owner: string,
+  epoch: string | undefined,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const controller = new AbortController();
+  let rejectDeadline!: (reason: unknown) => void;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    rejectDeadline = reject;
+  });
+  const abort = (reason: unknown) => {
+    controller.abort(reason);
+    rejectDeadline(reason);
+  };
+  const onAbort = () => abort(signal.reason);
+  const timer = setTimeout(
+    () => abort(new DOMException("Quota lookup timed out", "TimeoutError")),
+    2000,
+  );
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
+  try {
+    return await Promise.race([call("/v1/paid-limits", owner, epoch, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function cancelJournal(
+  journal: Journal,
+  owner: string,
+  storageKey: string,
+  epoch?: string,
+): Promise<void> {
+  try {
+    const cancelled = parseOperation(
+      await call("/v1/paid-improvements/cancel", owner, epoch, AbortSignal.timeout(5000), {
+        ...journal.request,
+        idempotency_key: journal.key,
+      }),
+    );
+    if (
+      cancelled.idempotency_key === journal.key &&
+      cancelled.status !== "pending" &&
+      cancelled.status !== "succeeded"
+    ) {
+      await withPortalAccountLock(async () => {
+        if (epoch !== undefined) await assertAccountEpoch(epoch);
+        const saved = (await browser.storage.local.get(storageKey))[storageKey] as
+          | Journal
+          | undefined;
+        if (saved?.key === journal.key) await browser.storage.local.remove(storageKey);
+      });
+    }
+  } catch {
+    /* An unconfirmed cancellation keeps this exact journal recoverable. */
+  }
+}
 
 function waitForCleanup(flight: Flight, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -229,6 +290,7 @@ async function runPaid(
   signal: AbortSignal,
   epoch: string | undefined,
   validateNew: () => void,
+  recordJournal: (journal: Journal) => void,
 ): Promise<ImproveResponse | null> {
   let journal = await withPortalAccountLock(async () => {
     await assertAccountReady();
@@ -250,11 +312,13 @@ async function runPaid(
         | undefined;
       if (saved) return saved;
       const created: Journal = { key: crypto.randomUUID(), request: req };
+      recordJournal(created);
       // A failed journal write MUST prevent the execution POST.
       await browser.storage.local.set({ [storageKey]: created });
       return created;
     });
   }
+  recordJournal(journal);
   try {
     let operation =
       journal.operation?.status === "succeeded"
@@ -281,8 +345,13 @@ async function runPaid(
         const saved = (await browser.storage.local.get(storageKey))[storageKey] as
           | Journal
           | undefined;
-        if (saved?.key === journal.key)
-          await browser.storage.local.set({ [storageKey]: { ...journal, operation } });
+        if (saved?.key === journal.key) {
+          try {
+            await browser.storage.local.set({ [storageKey]: { ...journal, operation } });
+          } catch {
+            /* The original durable key still recovers this result from the server. */
+          }
+        }
         if (
           saved?.key === journal.key &&
           operation.status !== "pending" &&
@@ -314,7 +383,7 @@ async function runPaid(
     // A receipt's stored quota belongs to its completion time, not this read.
     // An unavailable or expired package must not hide an already paid result.
     try {
-      const limits = await call("/v1/paid-limits", auth.owner, epoch, signal);
+      const limits = await quotaForResult(auth.owner, epoch, signal);
       if (limits) result.rate_limit = limits as RateLimitInfo;
     } catch {
       /* Leave quota absent; the caller can refresh independently. */
@@ -337,29 +406,7 @@ async function runPaid(
       });
     }
     if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {
-      try {
-        const cancelled = parseOperation(
-          await call("/v1/paid-improvements/cancel", auth.owner, epoch, AbortSignal.timeout(5000), {
-            ...journal.request,
-            idempotency_key: journal.key,
-          }),
-        );
-        if (
-          cancelled.idempotency_key === journal.key &&
-          cancelled.status !== "pending" &&
-          cancelled.status !== "succeeded"
-        ) {
-          await withPortalAccountLock(async () => {
-            if (epoch !== undefined) await assertAccountEpoch(epoch);
-            const saved = (await browser.storage.local.get(storageKey))[storageKey] as
-              | Journal
-              | undefined;
-            if (saved?.key === journal.key) await browser.storage.local.remove(storageKey);
-          });
-        }
-      } catch {
-        /* Unconfirmed cancellation retains the key for outcome recovery. */
-      }
+      await cancelJournal(journal, auth.owner, storageKey, epoch);
     }
     throw error;
   }
@@ -422,8 +469,7 @@ export const paidImprovements = {
         | undefined;
       if (
         saved?.key === receipt.idempotency_key &&
-        saved.operation?.status === "succeeded" &&
-        saved.operation.operation_id === receipt.operation_id
+        (!saved.operation || saved.operation.operation_id === receipt.operation_id)
       )
         await browser.storage.local.remove(receipt.journal_key);
     });
@@ -441,7 +487,16 @@ export const paidImprovements = {
     const key = await journalKey(auth.owner, req);
     let flight = flights.get(key);
     while (flight?.controller.signal.aborted) {
-      await waitForCleanup(flight, signal);
+      const previous = flight;
+      try {
+        await waitForCleanup(previous, signal);
+      } catch (error) {
+        if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {
+          await previous.promise.catch(() => undefined);
+          if (previous.journal) await cancelJournal(previous.journal, auth.owner, key, epoch);
+        }
+        throw error;
+      }
       signal?.throwIfAborted();
       await credentials(epoch, auth.owner);
       flight = flights.get(key);
@@ -450,7 +505,11 @@ export const paidImprovements = {
       const controller = new AbortController();
       const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };
       created.promise = Promise.resolve()
-        .then(() => runPaid(req, auth, key, controller.signal, epoch, validateNew))
+        .then(() =>
+          runPaid(req, auth, key, controller.signal, epoch, validateNew, (journal) => {
+            created.journal = journal;
+          }),
+        )
         .finally(() => {
           if (flights.get(key) === created) flights.delete(key);
         });
