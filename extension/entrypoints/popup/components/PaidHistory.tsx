@@ -31,6 +31,12 @@ export function PaidHistory({
       invalidate();
     };
   }, [epoch, invalidate]);
+  useEffect(() => {
+    if (disabled) {
+      invalidate();
+      setBusy(false);
+    }
+  }, [disabled, invalidate]);
 
   const load = async (operationId?: string, more = false) => {
     const ticket = ++revision.current;

@@ -229,10 +229,27 @@ client version/site/page metadata, so extension updates and moving the same inpu
 to another page still recover the original saved request. Failed storage prevents the execution POST. Unknown
 network/abort outcomes retain the key across worker restarts. Matching retries
 reuse the exact saved request and bypass current-package lookup; pending replies
-are polled by operation ID. Confirmed terminal journals are removed so results
-do not accumulate against the shared browser storage budget. A new intentional
-improvement after a known terminal outcome gets a new key. Account epoch and
-verified owner checks surround network/storage boundaries.
+are polled by operation ID. Successful terminal journals retain a delivery
+receipt across worker shutdown and failed handoff. The popup acknowledges after
+accepting the result; native insertion acknowledges only after successful
+insertion. `ACK_PAID_RESULT` checks the current owner/epoch and exact journal
+key, idempotency key and operation ID before removal. A lost or failed ACK leaves
+the receipt recoverable; an old ACK cannot clear newer work. A retry reopens the
+same operation through its authenticated owner-only GET. A new intentional
+improvement after acknowledged delivery gets a new key. Failed/cancelled/expired
+operations release their journals after the terminal outcome is confirmed.
+Account epoch and verified owner checks surround network/storage boundaries.
+
+Overlapping calls with the same owner/input share in-flight work before the
+authority lookup. A disconnected caller does not cancel work still awaited by
+another surface; explicit user cancellation fences their shared logical operation.
+The in-flight entry is cleared when work settles. Both the API and background
+admission check for existing paid recovery before rejecting input under a newly
+lowered size limit; the popup allows that exact saved input to be resumed. New
+paid and installation-quota executions still obey the current limit. Returned
+paid results use fresh paid limits rather than the stored quota snapshot. An
+outage or missing current package does not hide an already paid result; its
+quota is omitted and may be refreshed independently.
 The explicit Cancel action requests a server cancellation fence with a separate
 bounded request; it closes its owner port after dispatching the cancellation
 signal. Lost connections and document closure alone remain unknown outcomes.

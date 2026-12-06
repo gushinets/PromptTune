@@ -8,7 +8,13 @@ import {
   getPortalSession,
   withPortalAccountLock,
 } from "./portal-session";
-import type { ImproveRequest, ImproveResponse, PaidOperation, RateLimitInfo } from "./types";
+import type {
+  ImproveRequest,
+  ImproveResponse,
+  PaidOperation,
+  PaidReceipt,
+  RateLimitInfo,
+} from "./types";
 
 interface Journal {
   key: string;
@@ -125,121 +131,262 @@ function pause(signal?: AbortSignal): Promise<void> {
   });
 }
 
+type LogicalInput = Pick<ImproveRequest, "text" | "audience_mode" | "goal">;
+
+async function journalKey(owner: string, req: LogicalInput): Promise<string> {
+  const input = JSON.stringify([req.text, req.audience_mode ?? "ai", req.goal ?? "general"]);
+  return `paid_operation_${await digest(owner)}_${await digest(input)}`;
+}
+
+interface Flight {
+  controller: AbortController;
+  waiters: number;
+  promise: Promise<ImproveResponse | null>;
+}
+const flights = new Map<string, Flight>();
+
+function subscribe(flight: Flight, signal?: AbortSignal): Promise<ImproveResponse | null> {
+  flight.waiters++;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const release = () => {
+      if (settled) return false;
+      settled = true;
+      signal?.removeEventListener("abort", abort);
+      flight.waiters--;
+      return true;
+    };
+    const abort = () => {
+      if (!release()) return;
+      if (flight.waiters === 0 || signal?.reason?.message === USER_CANCELLED_IMPROVEMENT)
+        flight.controller.abort(signal?.reason);
+      // Await explicit cancellation's server fence before reporting completion.
+      if (signal?.reason?.message === USER_CANCELLED_IMPROVEMENT)
+        void flight.promise.then(
+          () => reject(signal.reason),
+          () => reject(signal.reason),
+        );
+      else reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    flight.promise.then(
+      (value) => {
+        if (release()) resolve(value);
+      },
+      (error) => {
+        if (release()) reject(error);
+      },
+    );
+  });
+}
+
+async function runPaid(
+  req: ImproveRequest,
+  auth: { owner: string },
+  storageKey: string,
+  signal: AbortSignal,
+  epoch: string | undefined,
+  validateNew: () => void,
+): Promise<ImproveResponse | null> {
+  let journal = await withPortalAccountLock(async () => {
+    await assertAccountReady();
+    if (epoch !== undefined) await assertAccountEpoch(epoch);
+    const saved = (await browser.storage.local.get(storageKey))[storageKey] as Journal | undefined;
+    return saved;
+  });
+  if (!journal) {
+    validateNew();
+    const authority = await call("/v1/paid-access", auth.owner, epoch, signal);
+    if (authority === null) return null;
+    if (!authority || typeof (authority as { allowance_id?: unknown }).allowance_id !== "string")
+      throw new ApiError(503, "Purchased access is unavailable");
+    journal = await withPortalAccountLock(async () => {
+      await assertAccountReady();
+      if (epoch !== undefined) await assertAccountEpoch(epoch);
+      const saved = (await browser.storage.local.get(storageKey))[storageKey] as
+        | Journal
+        | undefined;
+      if (saved) return saved;
+      const created: Journal = { key: crypto.randomUUID(), request: req };
+      // A failed journal write MUST prevent the execution POST.
+      await browser.storage.local.set({ [storageKey]: created });
+      return created;
+    });
+  }
+  try {
+    let operation =
+      journal.operation?.status === "succeeded"
+        ? parseOperation(
+            await call(
+              `/v1/paid-improvements/${encodeURIComponent(journal.operation.operation_id)}`,
+              auth.owner,
+              epoch,
+              signal,
+            ),
+          )
+        : parseOperation(
+            await call("/v1/paid-improvements", auth.owner, epoch, signal, {
+              ...journal.request,
+              idempotency_key: journal.key,
+            }),
+          );
+    while (true) {
+      if (operation.idempotency_key !== journal.key)
+        throw new ApiError(502, "Paid operation key mismatch");
+      await credentials(epoch, auth.owner);
+      await withPortalAccountLock(async () => {
+        if (epoch !== undefined) await assertAccountEpoch(epoch);
+        const saved = (await browser.storage.local.get(storageKey))[storageKey] as
+          | Journal
+          | undefined;
+        if (saved?.key === journal.key)
+          await browser.storage.local.set({ [storageKey]: { ...journal, operation } });
+        if (
+          saved?.key === journal.key &&
+          operation.status !== "pending" &&
+          operation.status !== "succeeded"
+        ) {
+          // Unsuccessful terminal work cannot incur another charge.
+          await browser.storage.local.remove(storageKey);
+        }
+      });
+      if (operation.status !== "pending") break;
+      await pause(signal);
+      operation = parseOperation(
+        await call(
+          `/v1/paid-improvements/${encodeURIComponent(operation.operation_id)}`,
+          auth.owner,
+          epoch,
+          signal,
+        ),
+      );
+    }
+    if (operation.status !== "succeeded" || !operation.result)
+      throw new ApiError(
+        409,
+        `Paid improvement ${operation.status}; retry to start a new operation`,
+      );
+    signal?.throwIfAborted();
+    const result = { ...operation.result };
+    delete result.rate_limit;
+    // A receipt's stored quota belongs to its completion time, not this read.
+    // An unavailable or expired package must not hide an already paid result.
+    try {
+      const limits = await call("/v1/paid-limits", auth.owner, epoch, signal);
+      if (limits) result.rate_limit = limits as RateLimitInfo;
+    } catch {
+      /* Leave quota absent; the caller can refresh independently. */
+    }
+    signal?.throwIfAborted();
+    result.paid_receipt = {
+      journal_key: storageKey,
+      idempotency_key: journal.key,
+      operation_id: operation.operation_id,
+    };
+    return result;
+  } catch (error) {
+    if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {
+      try {
+        const cancelled = parseOperation(
+          await call("/v1/paid-improvements/cancel", auth.owner, epoch, AbortSignal.timeout(5000), {
+            ...journal.request,
+            idempotency_key: journal.key,
+          }),
+        );
+        if (
+          cancelled.idempotency_key === journal.key &&
+          cancelled.status !== "pending" &&
+          cancelled.status !== "succeeded"
+        ) {
+          await withPortalAccountLock(async () => {
+            if (epoch !== undefined) await assertAccountEpoch(epoch);
+            const saved = (await browser.storage.local.get(storageKey))[storageKey] as
+              | Journal
+              | undefined;
+            if (saved?.key === journal.key) await browser.storage.local.remove(storageKey);
+          });
+        }
+      } catch {
+        /* Unconfirmed cancellation retains the key for outcome recovery. */
+      }
+    }
+    throw error;
+  }
+}
+
 export const paidImprovements = {
   async limits(epoch?: string): Promise<RateLimitInfo | null> {
     const auth = await credentials(epoch);
     if (!auth) return null;
     return (await call("/v1/paid-limits", auth.owner, epoch)) as RateLimitInfo | null;
   },
+  async hasRecovery(req: LogicalInput, epoch?: string): Promise<boolean> {
+    const auth = await credentials(epoch);
+    if (!auth) return false;
+    const key = await journalKey(auth.owner, req);
+    return withPortalAccountLock(async () => {
+      if (epoch !== undefined) await assertAccountEpoch(epoch);
+      const saved = (await browser.storage.local.get(key))[key] as Journal | undefined;
+      return (
+        !!saved &&
+        (!saved.operation ||
+          saved.operation.status === "pending" ||
+          saved.operation.status === "succeeded")
+      );
+    });
+  },
+
+  async acknowledge(receipt: PaidReceipt, epoch: string): Promise<void> {
+    const auth = await credentials(epoch);
+    if (!auth) throw new ApiError(401, "Sign in required");
+    const prefix = `paid_operation_${await digest(auth.owner)}_`;
+    if (
+      !receipt ||
+      !receipt.journal_key.startsWith(prefix) ||
+      !/^[a-f0-9]{64}$/.test(receipt.journal_key.slice(prefix.length))
+    )
+      throw new Error("Invalid paid receipt");
+    await withPortalAccountLock(async () => {
+      await assertAccountEpoch(epoch);
+      const saved = (await browser.storage.local.get(receipt.journal_key))[receipt.journal_key] as
+        | Journal
+        | undefined;
+      if (
+        saved?.key === receipt.idempotency_key &&
+        saved.operation?.status === "succeeded" &&
+        saved.operation.operation_id === receipt.operation_id
+      )
+        await browser.storage.local.remove(receipt.journal_key);
+    });
+  },
+
   async improve(
     req: ImproveRequest,
     signal?: AbortSignal,
     epoch?: string,
+    validateNew: () => void = () => {},
   ): Promise<ImproveResponse | null> {
+    signal?.throwIfAborted();
     const auth = await credentials(epoch);
     if (!auth) return null;
-    const input = JSON.stringify([req.text, req.audience_mode ?? "ai", req.goal ?? "general"]);
-    const storageKey = `paid_operation_${await digest(auth.owner)}_${await digest(input)}`;
-    let journal = await withPortalAccountLock(async () => {
-      await assertAccountReady();
-      if (epoch !== undefined) await assertAccountEpoch(epoch);
-      const saved = (await browser.storage.local.get(storageKey))[storageKey] as
-        | Journal
-        | undefined;
-      return saved && (!saved.operation || saved.operation.status === "pending")
-        ? saved
-        : undefined;
-    });
-    if (!journal) {
-      const authority = await call("/v1/paid-access", auth.owner, epoch, signal);
-      if (authority === null) return null;
-      if (!authority || typeof (authority as { allowance_id?: unknown }).allowance_id !== "string")
-        throw new ApiError(503, "Purchased access is unavailable");
-      journal = await withPortalAccountLock(async () => {
-        await assertAccountReady();
-        if (epoch !== undefined) await assertAccountEpoch(epoch);
-        const saved = (await browser.storage.local.get(storageKey))[storageKey] as
-          | Journal
-          | undefined;
-        if (saved && (!saved.operation || saved.operation.status === "pending")) return saved;
-        const created: Journal = { key: crypto.randomUUID(), request: req };
-        // A failed journal write MUST prevent the execution POST.
-        await browser.storage.local.set({ [storageKey]: created });
-        return created;
-      });
-    }
-    try {
-      let operation = parseOperation(
-        await call("/v1/paid-improvements", auth.owner, epoch, signal, {
-          ...journal.request,
-          idempotency_key: journal.key,
-        }),
-      );
-      while (true) {
-        if (operation.idempotency_key !== journal.key)
-          throw new ApiError(502, "Paid operation key mismatch");
-        await credentials(epoch, auth.owner);
-        await withPortalAccountLock(async () => {
-          if (epoch !== undefined) await assertAccountEpoch(epoch);
-          const saved = (await browser.storage.local.get(storageKey))[storageKey] as
-            | Journal
-            | undefined;
-          if (saved?.key === journal.key)
-            await browser.storage.local.set({ [storageKey]: { ...journal, operation } });
-          if (saved?.key === journal.key && operation.status !== "pending") {
-            // Server history is the durable result store. Do not accumulate paid
-            // prompts/results against the extension's shared storage budget.
-            await browser.storage.local.remove(storageKey);
-          }
+    const key = await journalKey(auth.owner, req);
+    let flight = flights.get(key);
+    if (!flight) {
+      const controller = new AbortController();
+      const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };
+      created.promise = Promise.resolve()
+        .then(() => runPaid(req, auth, key, controller.signal, epoch, validateNew))
+        .finally(() => {
+          if (flights.get(key) === created) flights.delete(key);
         });
-        if (operation.status !== "pending") break;
-        await pause(signal);
-        operation = parseOperation(
-          await call(
-            `/v1/paid-improvements/${encodeURIComponent(operation.operation_id)}`,
-            auth.owner,
-            epoch,
-            signal,
-          ),
-        );
-      }
-      if (operation.status !== "succeeded" || !operation.result)
-        throw new ApiError(
-          409,
-          `Paid improvement ${operation.status}; retry to start a new operation`,
-        );
-      signal?.throwIfAborted();
-      return operation.result;
-    } catch (error) {
-      if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {
-        try {
-          const cancelled = parseOperation(
-            await call(
-              "/v1/paid-improvements/cancel",
-              auth.owner,
-              epoch,
-              AbortSignal.timeout(5000),
-              {
-                ...journal.request,
-                idempotency_key: journal.key,
-              },
-            ),
-          );
-          if (cancelled.idempotency_key === journal.key && cancelled.status !== "pending") {
-            await withPortalAccountLock(async () => {
-              if (epoch !== undefined) await assertAccountEpoch(epoch);
-              const saved = (await browser.storage.local.get(storageKey))[storageKey] as
-                | Journal
-                | undefined;
-              if (saved?.key === journal.key) await browser.storage.local.remove(storageKey);
-            });
-          }
-        } catch {
-          /* Unconfirmed cancellation retains the key for outcome recovery. */
-        }
-      }
-      throw error;
+      flight = created;
+      flights.set(key, flight);
     }
+    const result = await subscribe(flight, signal);
+    signal?.throwIfAborted();
+    await credentials(epoch, auth.owner);
+    return result ? { ...result } : null;
   },
 
   async history(

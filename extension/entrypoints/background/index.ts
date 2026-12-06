@@ -631,7 +631,28 @@ export default defineBackground(() => {
         return { canceled: true };
       }
 
+      case "ACK_PAID_RESULT": {
+        try {
+          await paidImprovements.acknowledge(msg.receipt, msg.account_epoch);
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+
+      case "HAS_PAID_RECOVERY": {
+        try {
+          await assertAccountEpoch(msg.account_epoch);
+          const recoverable = await paidImprovements.hasRecovery(msg, msg.account_epoch);
+          await assertAccountEpoch(msg.account_epoch);
+          return { recoverable, account_epoch: msg.account_epoch };
+        } catch {
+          return { recoverable: false };
+        }
+      }
+
       case "IMPROVE_REQUEST": {
+        // Paid receipts are acknowledged separately by the receiving surface.
         const requestKey = msg.payload.client_request_id ?? crypto.randomUUID();
         if (pendingRequests.has(requestKey)) throw new Error("Duplicate improve request");
         const owner = msg.payload.owner_required ? requestOwners.get(requestKey) : undefined;
@@ -650,7 +671,19 @@ export default defineBackground(() => {
           await assertAccountEpoch(authEpoch);
           if (BACKEND_MODE === "fastapi") {
             await apiClient.promptInputLimit(true);
-            apiClient.validateImproveInput(msg.payload.text);
+            try {
+              apiClient.validateImproveInput(msg.payload.text);
+            } catch (error) {
+              if (
+                !(error instanceof ApiError) ||
+                error.status !== 422 ||
+                !(await paidImprovements.hasRecovery(
+                  { ...msg.payload, text: msg.payload.text.trim() },
+                  authEpoch,
+                ))
+              )
+                throw error;
+            }
           }
           controller.signal.throwIfAborted();
 

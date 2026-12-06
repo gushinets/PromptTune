@@ -1,4 +1,10 @@
-import type { AudienceMode, ImproveGoal, ImproveResponse, RateLimitInfo } from "./types";
+import type {
+  AudienceMode,
+  ImproveGoal,
+  ImproveResponse,
+  RateLimitInfo,
+  PaidReceipt,
+} from "./types";
 import type { AnalyticsTrackPayload, AnalyticsTrackContext } from "./analytics-types";
 
 export const IMPROVE_OWNER_PORT = "prompttune-improve-owner";
@@ -11,6 +17,14 @@ export type Message =
       before?: { created_at: string; operation_id: string };
     }
   | { type: "PAID_REOPEN"; account_epoch: string; operation_id: string }
+  | { type: "ACK_PAID_RESULT"; account_epoch: string; receipt: PaidReceipt }
+  | {
+      type: "HAS_PAID_RECOVERY";
+      account_epoch: string;
+      text: string;
+      audience_mode?: AudienceMode;
+      goal?: ImproveGoal;
+    }
   | { type: "GET_PENDING_PANEL_HANDOFFS"; windowId: number }
   | { type: "CONFIRM_PANEL_HANDOFF"; windowId: number; id: string }
   | {

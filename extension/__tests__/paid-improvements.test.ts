@@ -2,6 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { AUTH_EPOCH_KEY, AUTH_OWNER_KEY, AUTH_SESSION_KEY } from "@shared/portal-session";
 import { apiClient } from "@shared/api-client";
+import { paidImprovements } from "@shared/paid-improvements";
 
 const identity = {
   consumer_id: "prompt-optimizer",
@@ -65,7 +66,24 @@ function network(paid: (key: string) => Promise<Response>) {
       const path = new URL(url).pathname;
       paths.push(path);
       if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+      if (path === "/v1/events")
+        return reply({
+          accepted: JSON.parse(init?.body as string).events.length,
+          deduplicated: 0,
+          rejected: [],
+        });
       if (path === "/v1/paid-access") return reply({ allowance_id: "package-one" });
+      if (path === "/v1/paid-limits")
+        return reply({
+          quota_source: "paid",
+          remaining: 0,
+          total: 1,
+          per_minute_remaining: 0,
+          per_minute_total: 1,
+          per_day_remaining: 0,
+          per_day_total: 1,
+        });
+      if (path === "/v1/paid-improvements/op-one") return reply(operation(keys.at(-1)!));
       if (path === "/v1/paid-improvements") {
         expect(init?.headers).toMatchObject({ Authorization: "Bearer token-a" });
         const body = JSON.parse(init?.body as string);
@@ -103,6 +121,8 @@ it("keeps a durable key through a lost response and worker reload", async () => 
     ).improved_text,
   ).toBe("paid result");
   expect(keys).toEqual([firstKey, firstKey]);
+  const delivered = await restarted.improve(req, undefined, "epoch-a");
+  await paidImprovements.acknowledge(delivered.paid_receipt!, "epoch-a");
   // An intentional new improvement after a known success gets a new key.
   await restarted.improve(req, undefined, "epoch-a");
   expect(keys[2]).not.toBe(firstKey);
@@ -170,10 +190,165 @@ it("polls the same pending operation and only returns the saved result", async (
   expect(keys).toHaveLength(1);
 });
 
-it("reclaims the request journal once a terminal result is confirmed", async () => {
+it("keeps a terminal receipt until the caller acknowledges delivery", async () => {
   network(async (key) => reply(operation(key)));
   await apiClient.improve(req, undefined, "epoch-a");
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(1);
+  vi.resetModules();
+  const restarted = (await import("@shared/api-client")).apiClient;
+  const recovered = await restarted.improve(req, undefined, "epoch-a");
+  expect(recovered.improved_text).toBe("paid result");
+  expect(keys).toHaveLength(1);
+  await paidImprovements.acknowledge(recovered.paid_receipt!, "epoch-a");
   expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+});
+
+it("replays a receipt when acknowledgement storage removal failed", async () => {
+  network(async (key) => reply(operation(key)));
+  const first = await apiClient.improve(req, undefined, "epoch-a");
+  vi.mocked(browser.storage.local.remove).mockRejectedValueOnce(new Error("storage unavailable"));
+  await expect(paidImprovements.acknowledge(first.paid_receipt!, "epoch-a")).rejects.toThrow(
+    "storage unavailable",
+  );
+  const replay = await apiClient.improve(req, undefined, "epoch-a");
+  expect(replay.request_id).toBe(first.request_id);
+  expect(keys).toHaveLength(1);
+  await paidImprovements.acknowledge(replay.paid_receipt!, "epoch-a");
+  await apiClient.improve(req, undefined, "epoch-a");
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).not.toBe(keys[0]);
+  // An old ACK cannot delete the new operation's receipt.
+  await paidImprovements.acknowledge(first.paid_receipt!, "epoch-a");
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(1);
+});
+
+it("coalesces overlapping calls while authority lookup waits", async () => {
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let lookups = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-access" && ++lookups === 1) {
+        entered();
+        await gate;
+      }
+      return previous(url, init);
+    }),
+  );
+  const first = apiClient.improve(req, undefined, "epoch-a");
+  await waiting;
+  const second = apiClient.improve(req, undefined, "epoch-a");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  release();
+  const results = await Promise.all([first, second]);
+  expect(results[0].request_id).toBe(results[1].request_id);
+  expect(lookups).toBe(1);
+  expect(keys).toHaveLength(1);
+});
+
+it("resumes paid work after the current input limit decreases while rejecting new oversized work", async () => {
+  network(async () => {
+    throw new TypeError("lost");
+  });
+  const long = { ...req, text: "x".repeat(1500) };
+  await expect(apiClient.improve(long, undefined, "epoch-a")).rejects.toThrow("lost");
+  const key = keys[0];
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) =>
+      new URL(url).pathname === "/v1/config"
+        ? reply({ prompt_input_max_chars: 1000 })
+        : previous(url, init),
+    ),
+  );
+  await apiClient.promptInputLimit(true);
+  expect((await apiClient.improve(long, undefined, "epoch-a")).improved_text).toBe("paid result");
+  expect(keys).toEqual([key, key]);
+  await expect(
+    apiClient.improve({ ...long, text: "y".repeat(1500) }, undefined, "epoch-a"),
+  ).rejects.toThrow("422");
+  expect(keys).toHaveLength(2);
+});
+
+it("uses current paid limits instead of the saved result's old quota snapshot", async () => {
+  network(async (key) =>
+    reply({
+      ...operation(key),
+      result: {
+        request_id: "op-one",
+        improved_text: "paid result",
+        rate_limit: { remaining: 9, total: 10 },
+      },
+    }),
+  );
+  const value = await apiClient.improve(req, undefined, "epoch-a");
+  expect(value.rate_limit?.remaining).toBe(0);
+});
+
+it("keeps a paid result available when the current paid limits lookup is unavailable", async () => {
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) =>
+      new URL(url).pathname === "/v1/paid-limits"
+        ? reply({ detail: "outage" }, 503)
+        : previous(url, init),
+    ),
+  );
+  const value = await apiClient.improve(req, undefined, "epoch-a");
+  expect(value.improved_text).toBe("paid result");
+  expect(value.rate_limit).toBeUndefined();
+  expect(value.paid_receipt).toBeDefined();
+});
+
+it("does not cancel shared work when one of its two callers disconnects", async () => {
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  network(async (key) => {
+    entered();
+    await gate;
+    return reply(operation(key));
+  });
+  const first = apiClient.improve(req, undefined, "epoch-a");
+  await waiting;
+  const controller = new AbortController();
+  const second = apiClient.improve(req, controller.signal, "epoch-a");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  controller.abort(new DOMException("Disconnected", "AbortError"));
+  await expect(second).rejects.toThrow("Disconnected");
+  release();
+  expect((await first).improved_text).toBe("paid result");
+  expect(keys).toHaveLength(1);
+});
+
+it("rejects acknowledging another owner's receipt", async () => {
+  network(async (key) => reply(operation(key)));
+  const result = await apiClient.improve(req, undefined, "epoch-a");
+  session = {
+    [AUTH_SESSION_KEY]: { session_token: "token-a", identity: { ...identity, user_id: "owner-b" } },
+  };
+  await expect(paidImprovements.acknowledge(result.paid_receipt!, "epoch-a")).rejects.toThrow(
+    "Invalid paid receipt",
+  );
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(1);
 });
 
 it("explicit cancellation persists a server fence using the unresolved key", async () => {
@@ -209,4 +384,57 @@ it("explicit cancellation persists a server fence using the unresolved key", asy
   await expect(work).rejects.toThrow("User cancelled");
   expect(cancelledKey).toBe(keys[0]);
   expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+});
+
+it("background admission preserves paid recovery after lowering the input limit", async () => {
+  network(async () => {
+    throw new TypeError("lost response");
+  });
+  await apiClient.promptInputLimit(true);
+  const savedInput = { ...req, text: "x".repeat(1500) };
+  await expect(apiClient.improve(savedInput, undefined, "epoch-a")).rejects.toThrow(
+    "lost response",
+  );
+  const originalKey = keys[0];
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) =>
+      new URL(url).pathname === "/v1/config"
+        ? reply({ prompt_input_max_chars: 1000 })
+        : previous(url, init),
+    ),
+  );
+  vi.stubGlobal("defineBackground", (main: () => void) => main);
+  Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+  const priorPlatform = browser.runtime.getPlatformInfo;
+  Object.assign(browser.runtime, {
+    onInstalled: { addListener: vi.fn() },
+    getPlatformInfo: vi.fn().mockResolvedValue({ os: "mac", arch: "arm", nacl_arch: "arm" }),
+  });
+  try {
+    const { default: main } = await import("../entrypoints/background/index");
+    (main as unknown as () => void)();
+    const handle = vi
+      .mocked(browser.runtime.onMessage.addListener)
+      .mock.calls.at(-1)![0] as unknown as (message: unknown) => Promise<unknown>;
+    const result = await handle({
+      type: "IMPROVE_REQUEST",
+      payload: {
+        text: savedInput.text,
+        audience_mode: "ai",
+        goal: "general",
+        client_request_id: "recovery",
+        account_epoch: "epoch-a",
+      },
+    });
+    expect(result).toMatchObject({
+      type: "IMPROVE_RESULT",
+      payload: { improved_text: "paid result", paid_receipt: { idempotency_key: originalKey } },
+    });
+    expect(keys).toEqual([originalKey, originalKey]);
+  } finally {
+    browser.runtime.getPlatformInfo = priorPlatform;
+  }
 });

@@ -10,6 +10,7 @@ import { OptimizerResult } from "./components/OptimizerResult";
 import { ActionBar } from "./components/ActionBar";
 import { SiteIcons } from "./components/SiteIcons";
 import { AccountControl } from "./components/AccountControl";
+import { acknowledgePaidResult } from "@shared/paid-result";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
@@ -788,6 +789,53 @@ function OptimizerApp({
 
   // ── Derived state ────────────────────────────────────────────────────────────
   const isExhausted = BACKEND_MODE === "fastapi" && limitsLoaded ? rateLimit.remaining <= 0 : false;
+  const recoveryInputKey = JSON.stringify([original.trim(), audienceMode, goal]);
+  const [recoverablePaidInput, setRecoverablePaidInput] = useState<string | null>(null);
+  const canRecoverPaid = recoverablePaidInput === recoveryInputKey;
+  useEffect(() => {
+    let active = true;
+    if (
+      BACKEND_MODE !== "fastapi" ||
+      (!isOriginalOverLimit && !isExhausted) ||
+      !original.trim() ||
+      !audienceMode
+    ) {
+      setRecoverablePaidInput(null);
+      return;
+    }
+    void browser.runtime
+      .sendMessage({
+        type: "HAS_PAID_RECOVERY",
+        account_epoch: accountEpoch ?? "",
+        text: original.trim(),
+        audience_mode: audienceMode,
+        goal,
+      })
+      .then((value) => {
+        const response = value as { recoverable?: boolean; account_epoch?: string } | undefined;
+        if (active)
+          setRecoverablePaidInput(
+            response?.recoverable && response.account_epoch === (accountEpoch ?? "")
+              ? recoveryInputKey
+              : null,
+          );
+      })
+      .catch(() => {
+        if (active) setRecoverablePaidInput(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    accountEpoch,
+    audienceMode,
+    goal,
+    original,
+    recoveryInputKey,
+    loading,
+    isOriginalOverLimit,
+    isExhausted,
+  ]);
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
   const isWarning =
     BACKEND_MODE === "fastapi" && limitsLoaded
@@ -885,7 +933,7 @@ function OptimizerApp({
     if (
       siteContextPendingRef.current ||
       !sourceContextReady ||
-      isOriginalOverLimit ||
+      (isOriginalOverLimit && !canRecoverPaid) ||
       activeRequestRef.current ||
       layoutTransitionRef.current
     )
@@ -909,7 +957,7 @@ function OptimizerApp({
     let owner: ImproveOwner | null = null;
     let submitted = false;
     try {
-      if (isExhausted && quotaInfo?.quota_source !== "paid") {
+      if (isExhausted && quotaInfo?.quota_source !== "paid" && !canRecoverPaid) {
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
         const isCurrent = startQuotaLookup();
@@ -994,7 +1042,10 @@ function OptimizerApp({
           applyQuota(result.rate_limit, true);
           setLimitsUnavailable(false);
           setLimitsLoaded(true);
+        } else if (result.paid_receipt) {
+          recoverQuota();
         }
+        void acknowledgePaidResult(result, accountEpoch ?? "");
       } else {
         throw new Error(describeUnexpectedBackgroundResponse(response));
       }
@@ -1026,6 +1077,7 @@ function OptimizerApp({
     quotaInfo?.quota_source,
     startQuotaLookup,
     isOriginalOverLimit,
+    canRecoverPaid,
     lastRequestId,
     lastRequestContextKey,
     mapErrorToToast,
@@ -1327,12 +1379,19 @@ function OptimizerApp({
         disabled={loading || saving || layoutTransition}
         epoch={accountEpoch}
         onOpenPaid={(operation) => {
-          if (!operation.result || loading || saving || layoutTransition) return;
+          if (
+            !operation.result ||
+            activeRequestRef.current ||
+            saveInFlightRef.current ||
+            layoutTransitionRef.current
+          )
+            return;
           const result = operation.result;
           setOriginal(operation.original_text);
           setImproved(result.improved_text);
           setAudienceModeState(operation.audience_mode);
           setGoal(operation.goal);
+          setGoalIsUserSelected(true);
           setResultContext({ mode: operation.audience_mode, goal: operation.goal });
           setChanges(result.changes ?? []);
           setLastRequestId(result.request_id);
@@ -1408,12 +1467,16 @@ function OptimizerApp({
                 <PromptForm
                   original={original}
                   maxInputChars={BACKEND_MODE === "fastapi" ? promptInputMaxChars : null}
+                  allowRecovery={canRecoverPaid}
                   mode={audienceMode}
                   goal={goal}
                   loading={loading || layoutTransition}
                   submitDisabled={
                     !sourceContextReady ||
-                    (isExhausted && !isQuotaPending && quotaInfo?.quota_source !== "paid")
+                    (isExhausted &&
+                      !isQuotaPending &&
+                      quotaInfo?.quota_source !== "paid" &&
+                      !canRecoverPaid)
                   }
                   hidden={loading || Boolean(improved && !editingOriginal)}
                   onGoalChange={handleGoalChange}

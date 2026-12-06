@@ -186,10 +186,12 @@ export const apiClient = {
     }
     await apiClient.promptInputLimit();
     signal?.throwIfAborted();
-    apiClient.validateImproveInput(req.text);
     try {
-      const paid = await paidImprovements.improve(req, signal, expectedEpoch);
+      const paid = await paidImprovements.improve(req, signal, expectedEpoch, () =>
+        apiClient.validateImproveInput(req.text),
+      );
       if (paid) return paid;
+      apiClient.validateImproveInput(req.text);
       return await post<ImproveRequest, ImproveResponse>("/v1/improve", req, signal, expectedEpoch);
     } catch (error) {
       rememberInputLengthError(error);

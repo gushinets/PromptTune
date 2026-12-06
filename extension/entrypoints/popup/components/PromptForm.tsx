@@ -11,6 +11,7 @@ interface PromptFormProps {
   goal: ImproveGoal;
   loading: boolean;
   submitDisabled?: boolean;
+  allowRecovery?: boolean;
   hidden?: boolean;
   onGoalChange: (goal: ImproveGoal) => void;
   onOriginalChange: (text: string) => void;
@@ -24,6 +25,7 @@ export function PromptForm({
   goal,
   loading,
   submitDisabled = false,
+  allowRecovery = false,
   hidden,
   onGoalChange,
   onOriginalChange,
@@ -96,7 +98,7 @@ export function PromptForm({
         <button
           className="btn-improve"
           onClick={onImprove}
-          disabled={overLimit || !original.trim() || loading || submitDisabled}
+          disabled={(overLimit && !allowRecovery) || !original.trim() || loading || submitDisabled}
         >
           {t.btnImprove}
         </button>

@@ -36,6 +36,7 @@ export interface ImproveRequest {
 }
 
 export interface ImproveResponse {
+  paid_receipt?: PaidReceipt;
   account_epoch?: string;
   /** Extension receipt time of the successful generation, in milliseconds. */
   completed_at?: number;
@@ -47,10 +48,16 @@ export interface ImproveResponse {
   rate_limit?: RateLimitInfo;
 }
 
+export interface PaidReceipt {
+  journal_key: string;
+  idempotency_key: string;
+  operation_id: string;
+}
+
 export interface PaidOperation {
   operation_id: string;
   idempotency_key: string;
-  allowance_id: string;
+  allowance_id: string | null;
   status: "pending" | "succeeded" | "failed" | "cancelled" | "expired";
   created_at: string;
   expires_at: string;

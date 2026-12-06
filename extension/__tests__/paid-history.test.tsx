@@ -46,7 +46,20 @@ it("reopens a historical result through owner-checked background messages", asyn
 
 it("discards a history response that belongs to a different account epoch", async () => {
   vi.mocked(browser.runtime.sendMessage).mockResolvedValue({
-    operations: [{ original_text: "foreign private prompt" }],
+    operations: [
+      {
+        operation_id: "foreign-op",
+        idempotency_key: "foreign-key",
+        allowance_id: "foreign-package",
+        status: "succeeded",
+        original_text: "foreign private prompt",
+        audience_mode: "ai",
+        goal: "general",
+        created_at: "2026-12-01T10:00:00Z",
+        expires_at: "2026-12-01T10:15:00Z",
+        result: { request_id: "foreign-op", improved_text: "foreign result" },
+      },
+    ],
     account_epoch: "foreign",
   });
   const host = document.createElement("div");

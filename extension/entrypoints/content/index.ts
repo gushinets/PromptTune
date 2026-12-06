@@ -5,6 +5,7 @@ import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
 import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response-utils";
 import { ApiError } from "@shared/api-client";
+import { acknowledgePaidResult } from "@shared/paid-result";
 import { throwIfBackgroundFailed, backgroundAccountEpoch } from "@shared/background-error";
 import type { Message } from "@shared/messages";
 import type { ImproveGoal } from "@shared/types";
@@ -182,6 +183,7 @@ export default defineContentScript({
               },
             ).catch(() => false);
             if (inserted) {
+              void acknowledgePaidResult(result, result.account_epoch ?? submittedEpoch);
               void trackEvent(
                 "result_displayed",
                 {
