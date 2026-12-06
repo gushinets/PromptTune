@@ -640,6 +640,15 @@ export default defineBackground(() => {
         }
       }
 
+      case "ACK_PAID_HISTORY": {
+        try {
+          await paidImprovements.acknowledgeHistory(msg.receipt, msg.account_epoch);
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+
       case "HAS_PAID_RECOVERY": {
         try {
           await assertAccountEpoch(msg.account_epoch);
@@ -677,6 +686,7 @@ export default defineBackground(() => {
               if (
                 !(error instanceof ApiError) ||
                 error.status !== 422 ||
+                sender?.tab?.incognito === true ||
                 !(await paidImprovements.hasRecovery(
                   { ...msg.payload, text: msg.payload.text.trim() },
                   authEpoch,
@@ -748,6 +758,7 @@ export default defineBackground(() => {
               },
               controller.signal,
               typeof authEpoch === "string" ? authEpoch : "",
+              { allowPaid: sender?.tab?.incognito !== true },
             );
 
             controller.signal.throwIfAborted();

@@ -281,7 +281,9 @@ class PortalAccessService:
     async def admit(self, identity: PortalIdentity, revision: int) -> PaidAuthority:
         """Refresh and inspect. Execution must recheck under its reservation transaction."""
         if not settings.portal_paid_access_enabled:
-            raise unavailable()
+            raise HTTPException(
+                503, {"code": "paid_access_disabled", "message": "Paid execution is disabled"}
+            )
         if type(revision) is not int or revision != identity.policy_revision:
             raise unavailable()
         revision = identity.policy_revision

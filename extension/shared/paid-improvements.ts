@@ -13,6 +13,7 @@ import type {
   ImproveResponse,
   PaidOperation,
   PaidReceipt,
+  PaidHistoryReceipt,
   RateLimitInfo,
 } from "./types";
 
@@ -20,6 +21,16 @@ interface Journal {
   key: string;
   request: ImproveRequest;
   operation?: PaidOperation;
+}
+
+class AdmissionRefused extends ApiError {
+  constructor(
+    status: number,
+    message: string,
+    readonly key: string,
+  ) {
+    super(status, message);
+  }
 }
 
 export const USER_CANCELLED_IMPROVEMENT = "User cancelled improvement";
@@ -81,15 +92,29 @@ async function call(
     try {
       const data = await response.json();
       if (typeof data.detail === "string") detail = data.detail;
-      else if (data.detail && typeof data.detail === "object") code = data.detail.code;
-    } catch {
+      else if (data.detail && typeof data.detail === "object") {
+        code = data.detail.code;
+        if (typeof data.detail.message === "string") detail = data.detail.message;
+        if (
+          path === "/v1/paid-improvements" &&
+          [403, 422, 429, 503].includes(response.status) &&
+          code === "paid_admission_refused" &&
+          data.detail.key_retired === true &&
+          typeof data.detail.idempotency_key === "string" &&
+          data.detail.idempotency_key === (body as { idempotency_key?: string })?.idempotency_key
+        ) {
+          throw new AdmissionRefused(response.status, detail, data.detail.idempotency_key);
+        }
+      }
+    } catch (error) {
+      if (error instanceof AdmissionRefused) throw error;
       /* A non-JSON outage is still an outage. */
     }
     // Only the explicit verified-absence code permits legacy installation quota.
     if (
       ["/v1/paid-access", "/v1/paid-limits"].includes(path) &&
-      response.status === 403 &&
-      code === "paid_access_denied"
+      ((response.status === 403 && code === "paid_access_denied") ||
+        (response.status === 503 && code === "paid_access_disabled"))
     )
       return null;
     throw new ApiError(response.status, detail);
@@ -144,6 +169,22 @@ interface Flight {
   promise: Promise<ImproveResponse | null>;
 }
 const flights = new Map<string, Flight>();
+
+function waitForCleanup(flight: Flight, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      signal?.removeEventListener("abort", abort);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    const settled = () => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    };
+    void flight.promise.then(settled, settled);
+  });
+}
 
 function subscribe(flight: Flight, signal?: AbortSignal): Promise<ImproveResponse | null> {
   flight.waiters++;
@@ -286,6 +327,15 @@ async function runPaid(
     };
     return result;
   } catch (error) {
+    if (error instanceof AdmissionRefused && error.key === journal.key) {
+      await withPortalAccountLock(async () => {
+        if (epoch !== undefined) await assertAccountEpoch(epoch);
+        const saved = (await browser.storage.local.get(storageKey))[storageKey] as
+          | Journal
+          | undefined;
+        if (saved?.key === journal.key) await browser.storage.local.remove(storageKey);
+      });
+    }
     if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {
       try {
         const cancelled = parseOperation(
@@ -316,6 +366,24 @@ async function runPaid(
 }
 
 export const paidImprovements = {
+  async acknowledgeHistory(receipt: PaidHistoryReceipt, epoch: string): Promise<void> {
+    const auth = await credentials(epoch);
+    if (!auth || receipt.status !== "succeeded") return;
+    const key = await journalKey(auth.owner, {
+      text: receipt.original_text,
+      audience_mode: receipt.audience_mode,
+      goal: receipt.goal,
+    });
+    await withPortalAccountLock(async () => {
+      await assertAccountEpoch(epoch);
+      const saved = (await browser.storage.local.get(key))[key] as Journal | undefined;
+      if (
+        saved?.key === receipt.idempotency_key &&
+        (!saved.operation || saved.operation.operation_id === receipt.operation_id)
+      )
+        await browser.storage.local.remove(key);
+    });
+  },
   async limits(epoch?: string): Promise<RateLimitInfo | null> {
     const auth = await credentials(epoch);
     if (!auth) return null;
@@ -372,6 +440,12 @@ export const paidImprovements = {
     if (!auth) return null;
     const key = await journalKey(auth.owner, req);
     let flight = flights.get(key);
+    while (flight?.controller.signal.aborted) {
+      await waitForCleanup(flight, signal);
+      signal?.throwIfAborted();
+      await credentials(epoch, auth.owner);
+      flight = flights.get(key);
+    }
     if (!flight) {
       const controller = new AbortController();
       const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };

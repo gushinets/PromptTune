@@ -182,7 +182,17 @@ export default defineContentScript({
                 return true;
               },
             ).catch(() => false);
-            if (inserted) {
+            if (inserted) await new Promise((resolve) => setTimeout(resolve, 0));
+            const retained =
+              inserted &&
+              canInsertIntoField(field) &&
+              adapter.getText(field) === result.improved_text;
+            if (retained) {
+              try {
+                await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);
+              } catch {
+                return;
+              }
               void acknowledgePaidResult(result, result.account_epoch ?? submittedEpoch);
               void trackEvent(
                 "result_displayed",

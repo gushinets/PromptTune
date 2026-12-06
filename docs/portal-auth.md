@@ -156,7 +156,9 @@ The observational route returns:
 - 401: missing/invalid/expired user session;
 - 403 with `detail.code=paid_access_denied`: verified absence of a usable package,
   expired grant or zero purchased quantity;
-- 503 with `detail.code=paid_access_unavailable`: disabled integration, failed
+- 503 with `detail.code=paid_access_disabled`: paid execution is explicitly disabled;
+  signed-in new work may use the installation quota while login remains enabled;
+- 503 with `detail.code=paid_access_unavailable`: failed
   service read/storage, malformed/foreign/expired snapshot, stale P/R or semantic
   conflict. This is distinct from quota exhaustion (429 in the execution layer).
 
@@ -220,8 +222,9 @@ cannot reach PostgreSQL, the lease retains this recovery guarantee after restart
 An HTTP disconnect alone is an unknown outcome; a client abort does not assert
 that work was cancelled. A successful result can be recovered by key or history.
 
-The extension checks purchased access for signed-in work. Only an explicit
-`paid_access_denied` absence permits installation quota; outages, malformed
+The extension checks purchased access for signed-in work. An explicit
+`paid_access_denied` absence or `paid_access_disabled` capability signal permits
+installation quota for new work; outages, malformed
 authority and paid exhaustion never fall back silently. Before sending paid
 work, the extension saves a random key and exact request under a scoped input
 digest in local storage. This lookup uses text/mode/goal rather than incidental
@@ -239,11 +242,25 @@ same operation through its authenticated owner-only GET. A new intentional
 improvement after acknowledged delivery gets a new key. Failed/cancelled/expired
 operations release their journals after the terminal outcome is confirmed.
 Account epoch and verified owner checks surround network/storage boundaries.
+History reopening acknowledges delivery with `ACK_PAID_HISTORY` only after the
+editor accepts the operation. Matching uses the verified owner and original
+input/context plus idempotency key, so a journal whose first POST response was
+lost can be reconciled even without a saved operation ID. A known mismatched ID
+or key never retires another journal. Native insertion waits for controlled
+composer reconciliation and verifies the actual live field before ACK.
+
+Native hotkey work from a trusted incognito sender tab uses the existing
+installation route, bypassing paid authority lookup and durable paid storage.
+The routing decision comes from `sender.tab.incognito`, never from message
+payload assertions. Private composer text and page URL cannot enter the shared
+paid journal or account-wide paid history through this path.
 
 Overlapping calls with the same owner/input share in-flight work before the
 authority lookup. A disconnected caller does not cancel work still awaited by
 another surface; explicit user cancellation fences their shared logical operation.
-The in-flight entry is cleared when work settles. Both the API and background
+The in-flight entry is cleared when work settles. A retry that encounters an
+already-aborted flight waits for its cancellation/recovery cleanup, then checks
+the journal again instead of inheriting the prior caller's abort. Both the API and background
 admission check for existing paid recovery before rejecting input under a newly
 lowered size limit; the popup allows that exact saved input to be resumed. New
 paid and installation-quota executions still obey the current limit. Returned
@@ -254,6 +271,17 @@ The explicit Cancel action requests a server cancellation fence with a separate
 bounded request; it closes its owner port after dispatching the cancellation
 signal. Lost connections and document closure alone remain unknown outcomes.
 If the cancellation cannot be confirmed, the journal retains the original key.
+Cancellation fences do not enforce the current new-work text limit: a request
+accepted by an older instance can still be cancelled on an instance with a
+lower limit during rollout.
+
+A definitive package absence/disabled capability or exhaustion refusal may
+return `detail.code=paid_admission_refused`, `key_retired=true` and the matching
+`idempotency_key`. The server first serializes with admission under the owner
+coherence lock. If the operation already exists it replays that state; otherwise
+it commits a terminal cancellation fence without a reservation before publishing
+the refusal. The client can then retire that exact unused journal safely.
+Transport failures, unmarked refusals and mismatched keys retain recovery state.
 
 The account control exposes paid history and reopening, including older pages;
 this uses authenticated background messages and works on another device after

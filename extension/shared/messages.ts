@@ -4,6 +4,7 @@ import type {
   ImproveResponse,
   RateLimitInfo,
   PaidReceipt,
+  PaidHistoryReceipt,
 } from "./types";
 import type { AnalyticsTrackPayload, AnalyticsTrackContext } from "./analytics-types";
 
@@ -18,6 +19,7 @@ export type Message =
     }
   | { type: "PAID_REOPEN"; account_epoch: string; operation_id: string }
   | { type: "ACK_PAID_RESULT"; account_epoch: string; receipt: PaidReceipt }
+  | { type: "ACK_PAID_HISTORY"; account_epoch: string; receipt: PaidHistoryReceipt }
   | {
       type: "HAS_PAID_RECOVERY";
       account_epoch: string;

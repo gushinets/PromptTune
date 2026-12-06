@@ -117,7 +117,17 @@ class PaidImprovementService:
         validate_improve_text_length(req.text)
         if not req.text.strip():
             raise HTTPException(422, "Prompt text is required")
-        authority = await PortalAccessService(self.db).admit(identity, identity.policy_revision)
+        try:
+            authority = await PortalAccessService(self.db).admit(identity, identity.policy_revision)
+        except HTTPException as error:
+            if isinstance(error.detail, dict) and error.detail.get("code") in (
+                "paid_access_denied",
+                "paid_access_disabled",
+            ):
+                return await self._retire_refused_key(
+                    identity, key, req, error.status_code, error.detail["message"]
+                )
+            raise
         try:
             access = PortalAccessService(self.db)
             await access.lock_admission(authority)
@@ -155,7 +165,9 @@ class PaidImprovementService:
             await self._recover(bucket, now)
             if bucket.consumed + bucket.reserved >= authority.quantity:
                 await self.db.commit()  # Retain recovered fences even on exhaustion.
-                raise HTTPException(429, "Purchased improvement quota exhausted or reserved")
+                return await self._retire_refused_key(
+                    identity, key, req, 429, "Purchased improvement quota exhausted or reserved"
+                )
             operation = PaidImprovement(
                 id=str(uuid.uuid4()),
                 **identity.as_dict(),
@@ -317,7 +329,6 @@ class PaidImprovementService:
             if existing is not None:
                 self._replay(existing, fingerprint)
                 return await self.cancel(identity, existing.id)
-            validate_improve_text_length(req.text)
             operation = PaidImprovement(
                 id=str(uuid.uuid4()),
                 **identity.as_dict(),
@@ -336,6 +347,31 @@ class PaidImprovementService:
         except BaseException:
             await self.db.rollback()
             raise
+
+    async def _retire_refused_key(self, identity, key, req, status, message):
+        """Publish proof of an unused key only after fencing concurrent admission."""
+        try:
+            await PortalAccessService(self.db)._locked(identity)
+            existing = await self._key(identity, key)
+            if existing is not None:
+                self._replay(existing, request_fingerprint(req))
+                await self.db.commit()
+                return await self.get(identity, existing.id), False
+            # The same lock as start/cancel excludes an admission racing this refusal.
+            # A terminal tombstone makes discarding the client key safe permanently.
+            await self.cancel_key(identity, key, req)
+        except BaseException:
+            await self.db.rollback()
+            raise
+        raise HTTPException(
+            status,
+            {
+                "code": "paid_admission_refused",
+                "key_retired": True,
+                "idempotency_key": key,
+                "message": message,
+            },
+        )
 
     async def execute(self, identity, operation):
         """No database transaction or connection is held during provider I/O."""

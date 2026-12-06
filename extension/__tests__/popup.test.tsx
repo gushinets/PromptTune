@@ -184,7 +184,10 @@ describe("App", () => {
   }
 
   it("preserves a reopened operation's saved goal across a mode change", async () => {
-    await mountPaidHistory();
+    const saved = await mountPaidHistory();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
     await act(async () => findButton(container, "history prompt").click());
     expect(
       (container.querySelector('input[value="seo_article"]') as HTMLInputElement).checked,
@@ -192,6 +195,18 @@ describe("App", () => {
     expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
       "history result",
     );
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+      type: "ACK_PAID_HISTORY",
+      account_epoch: "",
+      receipt: {
+        operation_id: saved.operation_id,
+        idempotency_key: saved.idempotency_key,
+        original_text: saved.original_text,
+        audience_mode: saved.audience_mode,
+        goal: saved.goal,
+        status: saved.status,
+      },
+    });
   });
 
   it("acknowledges a paid result only after receiving and applying it", async () => {
@@ -281,6 +296,9 @@ describe("App", () => {
     await act(async () => reopen({ operation: saved, account_epoch: "" }));
     expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
       "fresh prompt B",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
     );
     await act(async () =>
       complete({

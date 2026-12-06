@@ -217,6 +217,51 @@ it("does not acknowledge a React-controlled composer that rejects the change", a
   }
 });
 
+it.each([true, false])(
+  "acknowledges a paid hotkey only when the controlled composer accepts it (%s)",
+  async (accepted) => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    function Composer() {
+      const [value, setValue] = useState("Original");
+      return createElement("textarea", {
+        id: "prompt-textarea",
+        value,
+        onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+          if (accepted) setValue(event.target.value);
+        },
+      });
+    }
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
+      return { ok: true };
+    });
+    try {
+      await act(async () => root.render(createElement(Composer)));
+      const field = host.querySelector("textarea")!;
+      field.focus();
+      await act(async () => {
+        await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+      });
+      expect(field.value).toBe(accepted ? "Improved" : "Original");
+      const ack = expect.objectContaining({ type: "ACK_PAID_RESULT" });
+      if (accepted) expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack);
+      else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  },
+);
+
 it.each(["password", "email", "tel", "url"])(
   "preserves a focused %s field when the supported site has no composer",
   async (type) => {

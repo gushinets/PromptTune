@@ -460,6 +460,7 @@ async def test_key_cancellation_fences_request_still_fetching_authority(
     try:
         await asyncio.wait_for(entered.wait(), 5)
         async with quota_sessions() as db:
+            monkeypatch.setattr(settings, "prompt_input_max_chars", 1)
             cancelled = await PaidImprovementService(db).cancel_key(paid_owner, key, request())
             assert cancelled.status == "cancelled"
         resume.set()
@@ -467,6 +468,134 @@ async def test_key_cancellation_fences_request_still_fetching_authority(
         assert not fresh and operation.status == "cancelled"
         async with quota_sessions() as db:
             assert (await db.execute(select(PaidAllowance))).scalars().all() == []
+    finally:
+        resume.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_login_only_capability_is_distinct_from_paid_outage_and_keeps_replay(
+    paid_api, paid_owner, quota_sessions, monkeypatch
+):
+    from app.services.paid_improvements import PaidImprovementService
+
+    key = str(uuid4())
+    op, _ = await start(quota_sessions, paid_owner, key)
+    async with quota_sessions() as db:
+        await PaidImprovementService(db).finish(paid_owner, op.id, result(op.id))
+    monkeypatch.setattr(settings, "portal_paid_access_enabled", False)
+    for path in ("/v1/paid-access", "/v1/paid-limits"):
+        response = await paid_api.get(path)
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "paid_access_disabled"
+    replay = await paid_api.post(
+        "/v1/paid-improvements", json={**request().model_dump(), "idempotency_key": key}
+    )
+    assert replay.status_code == 200 and replay.json()["status"] == "succeeded"
+
+
+async def test_exhaustion_refusal_retires_key_before_client_can_discard_it(
+    paid_api, mock_litellm, quota_sessions, paid_owner
+):
+    from app.db.models import PaidImprovement
+
+    assert (
+        await paid_api.post(
+            "/v1/paid-improvements",
+            json={**request().model_dump(), "idempotency_key": str(uuid4())},
+        )
+    ).status_code == 200
+    key = str(uuid4())
+    payload = {**request().model_dump(), "idempotency_key": key}
+    response = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert response.status_code == 429
+    assert response.json()["detail"] == {
+        "code": "paid_admission_refused",
+        "key_retired": True,
+        "idempotency_key": key,
+        "message": "Purchased improvement quota exhausted or reserved",
+    }
+    replay = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert replay.status_code == 200 and replay.json()["status"] == "cancelled"
+    async with quota_sessions() as db:
+        op = (
+            await db.execute(select(PaidImprovement).where(PaidImprovement.idempotency_key == key))
+        ).scalar_one()
+        assert op.bucket_id is None and op.result is None
+    assert mock_litellm.await_count == 1
+
+
+async def test_retired_refusal_fences_a_delayed_admission_after_capacity_is_freed(
+    quota_sessions, paid_owner, monkeypatch
+):
+    from app.db.models import PaidAllowance
+    from app.services import portal_access
+    from app.services.paid_improvements import PaidImprovementService
+
+    reserved, _ = await start(quota_sessions, paid_owner, str(uuid4()))
+    entered, resume = asyncio.Event(), asyncio.Event()
+    fetch = portal_access.fetch_snapshot
+    first = True
+
+    async def delayed(identity):
+        nonlocal first
+        value = await fetch(identity)
+        if first:
+            first = False
+            entered.set()
+            await resume.wait()
+        return value
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", delayed)
+    key = str(uuid4())
+    pending = asyncio.create_task(start(quota_sessions, paid_owner, key))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        with pytest.raises(HTTPException) as refused:
+            await start(quota_sessions, paid_owner, key)
+        assert refused.value.detail["key_retired"] is True
+        async with quota_sessions() as db:
+            await PaidImprovementService(db).cancel(paid_owner, reserved.id)
+        resume.set()
+        operation, fresh = await asyncio.wait_for(pending, 5)
+        assert not fresh and operation.status == "cancelled"
+        async with quota_sessions() as db:
+            bucket = (await db.execute(select(PaidAllowance))).scalar_one()
+            assert (bucket.consumed, bucket.reserved) == (0, 0)
+    finally:
+        resume.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_admission_refusal_replays_existing_operation_instead_of_retiring_it(
+    quota_sessions, paid_owner, monkeypatch
+):
+    from app.services import portal_access
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    fetch = portal_access.fetch_snapshot
+    first = True
+
+    async def delayed_denial(identity):
+        nonlocal first
+        if first:
+            first = False
+            entered.set()
+            await resume.wait()
+            return snapshot(access_revision=8, grants=[], allowances=[])
+        return await fetch(identity)
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", delayed_denial)
+    key = str(uuid4())
+    pending = asyncio.create_task(start(quota_sessions, paid_owner, key))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        accepted, fresh = await start(quota_sessions, paid_owner, key)
+        assert fresh
+        resume.set()
+        replay, fresh = await asyncio.wait_for(pending, 5)
+        assert not fresh and replay.id == accepted.id and replay.status == "pending"
     finally:
         resume.set()
         pending.cancel()

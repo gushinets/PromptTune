@@ -10,7 +10,7 @@ import { OptimizerResult } from "./components/OptimizerResult";
 import { ActionBar } from "./components/ActionBar";
 import { SiteIcons } from "./components/SiteIcons";
 import { AccountControl } from "./components/AccountControl";
-import { acknowledgePaidResult } from "@shared/paid-result";
+import { acknowledgePaidResult, acknowledgePaidHistory } from "@shared/paid-result";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
@@ -1407,6 +1407,17 @@ function OptimizerApp({
           setSourceSessionId(undefined);
           setError(null);
           setActiveTab("improve");
+          void acknowledgePaidHistory(
+            {
+              operation_id: operation.operation_id,
+              idempotency_key: operation.idempotency_key,
+              original_text: operation.original_text,
+              audience_mode: operation.audience_mode,
+              goal: operation.goal,
+              status: operation.status,
+            },
+            accountEpoch ?? "",
+          );
         }}
       />
 

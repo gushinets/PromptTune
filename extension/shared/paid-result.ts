@@ -1,5 +1,5 @@
 import browser from "webextension-polyfill";
-import type { ImproveResponse } from "./types";
+import type { ImproveResponse, PaidHistoryReceipt } from "./types";
 
 /** Called by the receiving UI only after accepting the paid result. */
 export async function acknowledgePaidResult(result: ImproveResponse, epoch: string): Promise<void> {
@@ -12,5 +12,16 @@ export async function acknowledgePaidResult(result: ImproveResponse, epoch: stri
     });
   } catch {
     /* Lost acknowledgement keeps the receipt recoverable. */
+  }
+}
+
+export async function acknowledgePaidHistory(
+  receipt: PaidHistoryReceipt,
+  epoch: string,
+): Promise<void> {
+  try {
+    await browser.runtime.sendMessage({ type: "ACK_PAID_HISTORY", account_epoch: epoch, receipt });
+  } catch {
+    /* The original journal remains recoverable if this ACK is lost. */
   }
 }

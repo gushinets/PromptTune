@@ -67,6 +67,11 @@ export interface PaidOperation {
   result: ImproveResponse | null;
 }
 
+export type PaidHistoryReceipt = Pick<
+  PaidOperation,
+  "operation_id" | "idempotency_key" | "original_text" | "audience_mode" | "goal" | "status"
+>;
+
 export interface SavePromptRequest {
   installation_id: string;
   client: string;

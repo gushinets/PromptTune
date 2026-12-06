@@ -179,6 +179,7 @@ export const apiClient = {
     req: ImproveRequest,
     signal?: AbortSignal,
     expectedEpoch?: string,
+    options: { allowPaid?: boolean } = {},
   ): Promise<ImproveResponse> {
     signal?.throwIfAborted();
     if (BACKEND_MODE === "n8n") {
@@ -187,9 +188,12 @@ export const apiClient = {
     await apiClient.promptInputLimit();
     signal?.throwIfAborted();
     try {
-      const paid = await paidImprovements.improve(req, signal, expectedEpoch, () =>
-        apiClient.validateImproveInput(req.text),
-      );
+      const paid =
+        options.allowPaid === false
+          ? null
+          : await paidImprovements.improve(req, signal, expectedEpoch, () =>
+              apiClient.validateImproveInput(req.text),
+            );
       if (paid) return paid;
       apiClient.validateImproveInput(req.text);
       return await post<ImproveRequest, ImproveResponse>("/v1/improve", req, signal, expectedEpoch);

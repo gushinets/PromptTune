@@ -438,3 +438,230 @@ it("background admission preserves paid recovery after lowering the input limit"
     browser.runtime.getPlatformInfo = priorPlatform;
   }
 });
+
+it("keeps login-only signed-in improvement and quota on installation endpoints", async () => {
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  const quota = {
+    remaining: 7,
+    total: 50,
+    per_minute_remaining: 7,
+    per_minute_total: 50,
+    per_day_remaining: 7,
+    per_day_total: 50,
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (["/v1/paid-access", "/v1/paid-limits"].includes(path))
+        return reply({ detail: { code: "paid_access_disabled" } }, 503);
+      if (path === "/v1/improve")
+        return reply({ request_id: "legacy", improved_text: "installation result" });
+      if (path === "/v1/limits") return reply(quota);
+      return previous(url, init);
+    }),
+  );
+  expect((await apiClient.improve(req, undefined, "epoch-a")).request_id).toBe("legacy");
+  expect((await apiClient.limits("device")).remaining).toBe(7);
+  expect(keys).toHaveLength(0);
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+});
+
+it("recovers an existing paid journal rather than falling back when paid capability is disabled", async () => {
+  network(async () => {
+    throw new TypeError("lost response");
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("lost response");
+  const key = keys[0];
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) =>
+      ["/v1/paid-access", "/v1/paid-limits"].includes(new URL(url).pathname)
+        ? reply({ detail: { code: "paid_access_disabled" } }, 503)
+        : previous(url, init),
+    ),
+  );
+  expect((await apiClient.improve(req, undefined, "epoch-a")).improved_text).toBe("paid result");
+  expect(keys).toEqual([key, key]);
+  expect(paths).not.toContain("/v1/improve");
+});
+
+it("retires only a server-fenced unused key so later input can use installation quota", async () => {
+  network(async (key) =>
+    reply(
+      {
+        detail: {
+          code: "paid_admission_refused",
+          key_retired: true,
+          idempotency_key: key,
+          message: "exhausted",
+        },
+      },
+      429,
+    ),
+  );
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("429");
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+  network(async () => {
+    throw new Error("must not execute paid work");
+  });
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/v1/paid-access") return reply({ detail: { code: "paid_access_denied" } }, 403);
+      if (path === "/v1/improve")
+        return reply({ request_id: "legacy", improved_text: "fallback result" });
+      return previous(url, init);
+    }),
+  );
+  expect((await apiClient.improve(req, undefined, "epoch-a")).request_id).toBe("legacy");
+});
+
+it("does not discard a journal on an ambiguous or mismatched refusal", async () => {
+  network(async () =>
+    reply(
+      {
+        detail: {
+          code: "paid_admission_refused",
+          key_retired: true,
+          idempotency_key: "foreign-key",
+        },
+      },
+      429,
+    ),
+  );
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("429");
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(1);
+});
+
+it("acknowledges history delivery by owner and key even when the POST reply was lost", async () => {
+  network(async () => {
+    throw new TypeError("lost response");
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("lost response");
+  const key = keys[0]!;
+  await paidImprovements.acknowledgeHistory(
+    {
+      operation_id: "op-one",
+      idempotency_key: key,
+      original_text: req.text,
+      audience_mode: "ai",
+      goal: "general",
+      status: "succeeded",
+    },
+    "epoch-a",
+  );
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+  network(async (key) => reply(operation(key)));
+  await apiClient.improve(req, undefined, "epoch-a");
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).not.toBe(key);
+});
+
+it("waits for a cancelled flight to settle before starting an immediate retry", async () => {
+  const controller = new AbortController();
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let posts = 0;
+  network(async (key) => {
+    if (++posts === 1) {
+      entered();
+      return new Promise<Response>((_resolve, reject) =>
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+          once: true,
+        }),
+      );
+    }
+    return reply(operation(key));
+  });
+  let cancelEntered!: () => void;
+  const cancelling = new Promise<void>((resolve) => {
+    cancelEntered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-improvements/cancel") {
+        cancelEntered();
+        await gate;
+        return reply(operation(JSON.parse(init?.body as string).idempotency_key, "cancelled"));
+      }
+      return previous(url, init);
+    }),
+  );
+  const first = apiClient.improve(req, controller.signal, "epoch-a");
+  const firstRejected = expect(first).rejects.toThrow("User cancelled");
+  await waiting;
+  controller.abort(new DOMException("User cancelled improvement", "AbortError"));
+  await cancelling;
+  const retry = apiClient.improve(req, undefined, "epoch-a");
+  const retried = expect(retry).resolves.toMatchObject({ improved_text: "paid result" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(keys).toHaveLength(1);
+  release();
+  await firstRejected;
+  await retried;
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).not.toBe(keys[0]);
+});
+
+it("keeps signed-in incognito hotkey input out of durable paid storage using the trusted sender", async () => {
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) =>
+      new URL(url).pathname === "/v1/improve"
+        ? reply({ request_id: "private-legacy", improved_text: "private result" })
+        : previous(url, init),
+    ),
+  );
+  vi.stubGlobal("defineBackground", (main: () => void) => main);
+  Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+  const priorPlatform = browser.runtime.getPlatformInfo;
+  Object.assign(browser.runtime, {
+    onInstalled: { addListener: vi.fn() },
+    getPlatformInfo: vi.fn().mockResolvedValue({ os: "mac", arch: "arm", nacl_arch: "arm" }),
+  });
+  try {
+    const { default: main } = await import("../entrypoints/background/index");
+    (main as unknown as () => void)();
+    const handle = vi
+      .mocked(browser.runtime.onMessage.addListener)
+      .mock.calls.at(-1)![0] as unknown as (message: unknown, sender: unknown) => Promise<unknown>;
+    const result = await handle(
+      {
+        type: "IMPROVE_REQUEST",
+        payload: {
+          text: "private unique composer input",
+          page_url: "https://example.test/private/path",
+          account_epoch: "epoch-a",
+          incognito: false,
+        },
+      },
+      { tab: { id: 42, incognito: true } },
+    );
+    expect(result).toMatchObject({
+      type: "IMPROVE_RESULT",
+      payload: { request_id: "private-legacy" },
+    });
+    expect(keys).toHaveLength(0);
+    expect(paths).not.toContain("/v1/paid-access");
+    expect(JSON.stringify(local)).not.toContain("private unique composer input");
+    expect(JSON.stringify(local)).not.toContain("https://example.test/private/path");
+  } finally {
+    browser.runtime.getPlatformInfo = priorPlatform;
+  }
+});
