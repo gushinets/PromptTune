@@ -68,11 +68,14 @@ it.each(["PAID_HISTORY", "PAID_REOPEN"])(
     ).toHaveBeenCalledOnce();
   },
 );
-async function owner(id: string, accepted = true) {
+async function owner(id: string, accepted = true, capture = true) {
   const { client, server } = createPortPair();
   Object.assign(server, { sender });
   vi.mocked(browser.runtime.onConnect.addListener).mock.calls.at(-1)![0](server);
-  client.postMessage({ client_request_id: id });
+  client.postMessage({
+    client_request_id: id,
+    ...(capture ? { recovery_input: { text: " original ", account_epoch: "epoch-a" } } : {}),
+  });
   await Promise.resolve();
   if (accepted)
     expect(server.postMessage).toHaveBeenCalledWith({ ready: true, client_request_id: id });
@@ -110,12 +113,11 @@ it("binds and invokes journal cancellation when explicit Cancel precedes delayed
   expect(config).not.toHaveBeenCalled();
   expect(result).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
 });
-it("does not bind journal cancellation after an ordinary owner disconnect", async () => {
+it("does not invoke captured journal cancellation after an ordinary owner disconnect", async () => {
   const port = await owner("closed");
   port.disconnect();
   await Promise.resolve();
   await expect(handle(improve("closed"), sender)).rejects.toThrow("owner unavailable");
-  expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
   expect(cancelJournal).not.toHaveBeenCalled();
 });
 it("does not retain an explicit cancellation from another document", async () => {
@@ -156,7 +158,7 @@ it("does not consume another document's retained cancellation", async () => {
   expect(cancelJournal).toHaveBeenCalledOnce();
 });
 
-it("does not bind a retained cancellation under a stale account epoch", async () => {
+it("does not execute a retained cancellation under a stale account epoch", async () => {
   const port = await owner("stale");
   await handle(cancel("stale"), sender);
   port.disconnect();
@@ -169,7 +171,6 @@ it("does not bind a retained cancellation under a stale account epoch", async ()
     error: { kind: "aborted" },
   });
   expect(cancelJournal).not.toHaveBeenCalled();
-  expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
 });
 
 it("bounds retained owner entries without evicting an authorized cancellation", async () => {
@@ -230,3 +231,47 @@ it.each(["PAID_HISTORY", "PAID_REOPEN"])(
     expect(preparePortalView).not.toHaveBeenCalled();
   },
 );
+
+it.each(["text", "audience_mode", "goal", "account_epoch"])(
+  "does not consume the captured owner when submission changes %s",
+  async (field) => {
+    const port = await owner("input-custody");
+    await handle(cancel("input-custody"), sender);
+    const request = improve("input-custody");
+    Object.assign(request.payload, {
+      [field]: field === "audience_mode" ? "content" : field === "goal" ? "chatgpt" : "different",
+    });
+    await expect(handle(request, sender)).rejects.toThrow("owner unavailable");
+    expect(cancelJournal).not.toHaveBeenCalled();
+    expect(await handle(improve("input-custody"), sender)).toMatchObject({
+      type: "IMPROVE_ERROR",
+      error: { kind: "aborted" },
+    });
+    expect(cancelJournal).toHaveBeenCalledOnce();
+    port.disconnect();
+  },
+);
+
+it("does not bind a late legacy Cancel to a newer journal when the claim had no input", async () => {
+  const port = await owner("legacy-cancel", true, false);
+  await handle(cancel("legacy-cancel"), sender);
+  expect(await handle(improve("legacy-cancel"), sender)).toMatchObject({
+    type: "IMPROVE_ERROR",
+    error: { kind: "aborted" },
+  });
+  expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
+  expect(cancelJournal).not.toHaveBeenCalled();
+  port.disconnect();
+});
+
+it("does not invoke a captured cancellation in a private hosting window", async () => {
+  const port = await owner("private-cancel");
+  await handle(cancel("private-cancel"), sender);
+  vi.mocked(browser.windows.get).mockResolvedValue({ id: 21, incognito: true } as never);
+  expect(await handle(improve("private-cancel"), sender)).toMatchObject({
+    type: "IMPROVE_ERROR",
+    error: { kind: "aborted" },
+  });
+  expect(cancelJournal).not.toHaveBeenCalled();
+  port.disconnect();
+});

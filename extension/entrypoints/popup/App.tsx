@@ -924,6 +924,7 @@ function OptimizerApp({
     isOriginalOverLimit,
     isExhausted,
   ]);
+  const isPaidQuota = quotaInfo?.quota_source === "paid";
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
   const isWarning =
     BACKEND_MODE === "fastapi" && limitsLoaded
@@ -938,7 +939,9 @@ function OptimizerApp({
         ? limitsUnavailable
           ? t.rateLimitUnavailable
           : t.rateLimitLoading
-        : t.rateLimitToday(rateLimit.remaining, rateLimit.total);
+        : isPaidQuota
+          ? t.quotaAvailable(rateLimit.remaining)
+          : t.rateLimitToday(rateLimit.remaining, rateLimit.total);
 
   const handleTooltipBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
     const nextTarget = event.relatedTarget as Node | null;
@@ -1068,7 +1071,12 @@ function OptimizerApp({
           return;
         }
       }
-      owner = createImproveOwner(requestKey);
+      owner = createImproveOwner(requestKey, {
+        text: trimmed,
+        audience_mode: audienceMode,
+        goal,
+        account_epoch: accountEpoch ?? "",
+      });
       activeOwnerRef.current = owner;
       await owner.ready;
       if (activeRequestRef.current !== requestKey) return;
@@ -1452,6 +1460,10 @@ function OptimizerApp({
                   <p>{t.tooltipLoading}</p>
                 ) : !limitsLoaded ? (
                   <p>{t.tooltipUnavailable}</p>
+                ) : isPaidQuota ? (
+                  <p>
+                    <strong>{t.quotaAvailable(rateLimit.remaining)}</strong>
+                  </p>
                 ) : (
                   <>
                     <p>
@@ -1554,9 +1566,17 @@ function OptimizerApp({
           <>
             {isExhausted && (
               <div className="upgrade-banner">
-                <p>{isQuotaPending ? t.quotaPending : t.exhaustedTitle}</p>
-                {emailBonusNotice && <p role="status">{t.emailBonusAlreadyClaimed}</p>}
-                {!isQuotaPending && (
+                <p>
+                  {isQuotaPending
+                    ? t.quotaPending
+                    : isPaidQuota
+                      ? t.paidQuotaExhausted
+                      : t.exhaustedTitle}
+                </p>
+                {!isPaidQuota && emailBonusNotice && (
+                  <p role="status">{t.emailBonusAlreadyClaimed}</p>
+                )}
+                {!isQuotaPending && !isPaidQuota && (
                   <>
                     <p>{renewalMessage}</p>
                     {!quotaInfo?.bonus_claimed && (

@@ -22,6 +22,8 @@ import { serializeBackgroundError } from "@shared/background-error";
 import { ANALYTICS_ENABLED, BACKEND_MODE, STORAGE_KEYS, WELCOME_PAGE_URL } from "@shared/constants";
 import { getInstallationId } from "@shared/storage";
 import type { Message } from "@shared/messages";
+import type { ImproveOwnerInput } from "@shared/improve-owner";
+import { isOptimizerRequestContext } from "@shared/goal-options";
 import {
   openOptimizerPanel,
   closePanelForRollback,
@@ -83,6 +85,8 @@ export default defineBackground(() => {
     controller: AbortController;
     started: boolean;
     sender?: MessageSender;
+    recoveryInput?: ImproveOwnerInput;
+    recoverySnapshot?: Promise<{ cancel: () => Promise<void> } | { error: unknown }>;
   };
   // Refuse new ownership at capacity rather than evict an explicit cancellation
   // before its delayed submission can identify and fence the recovery journal.
@@ -133,11 +137,46 @@ export default defineBackground(() => {
         port.disconnect();
         return;
       }
+      const rawInput = (raw as { recovery_input?: unknown }).recovery_input;
+      let recoveryInput: ImproveOwnerInput | undefined;
+      if (rawInput !== undefined) {
+        const input = rawInput as Partial<ImproveOwnerInput> | null;
+        if (
+          !input ||
+          typeof input.text !== "string" ||
+          typeof input.account_epoch !== "string" ||
+          !isOptimizerRequestContext({
+            mode: input.audience_mode ?? "ai",
+            goal: input.goal ?? "general",
+          })
+        ) {
+          disconnected = true;
+          port.disconnect();
+          return;
+        }
+        recoveryInput = {
+          text: input.text.trim(),
+          account_epoch: input.account_epoch,
+          audience_mode: input.audience_mode ?? "ai",
+          goal: input.goal ?? "general",
+        };
+      }
       requestId = id;
       portOwner = {
         controller: new AbortController(),
         started: false,
         sender: port.sender,
+        recoveryInput,
+        // Capture even absence before ready/window resolution. Consume rejection
+        // immediately, but never execute cancellation before verified privacy.
+        recoverySnapshot: recoveryInput
+          ? paidImprovements
+              .bindRecoveryCancellation(recoveryInput, recoveryInput.account_epoch)
+              .then(
+                (cancel) => ({ cancel }),
+                (error: unknown) => ({ error }),
+              )
+          : undefined,
       };
       requestOwners.set(id, portOwner);
       port.postMessage({ ready: true, client_request_id: id });
@@ -720,6 +759,11 @@ export default defineBackground(() => {
           (!owner ||
             owner.started ||
             !ownsSender(owner, sender) ||
+            (owner.recoveryInput &&
+              (owner.recoveryInput.account_epoch !== (msg.payload.account_epoch ?? "") ||
+                owner.recoveryInput.text !== msg.payload.text.trim() ||
+                owner.recoveryInput.audience_mode !== (msg.payload.audience_mode ?? "ai") ||
+                owner.recoveryInput.goal !== (msg.payload.goal ?? "general"))) ||
             (owner.controller.signal.aborted && !isExplicitlyCancelled(owner)))
         )
           throw new Error("Improve request owner unavailable");
@@ -733,10 +777,21 @@ export default defineBackground(() => {
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
           if (allowPaid) {
-            const cancel = await paidImprovements.bindRecoveryCancellation(
-              { ...msg.payload, text: msg.payload.text.trim() },
-              authEpoch,
-            );
+            let cancel: () => Promise<void>;
+            if (owner?.recoverySnapshot) {
+              const snapshot = await owner.recoverySnapshot;
+              if ("error" in snapshot) throw snapshot.error;
+              cancel = snapshot.cancel;
+            } else if (owner && isExplicitlyCancelled(owner)) {
+              // An old protocol claim supplied no original target. Never let a
+              // retained Cancel discover and cancel a newer operation now.
+              cancel = async () => {};
+            } else {
+              cancel = await paidImprovements.bindRecoveryCancellation(
+                { ...msg.payload, text: msg.payload.text.trim() },
+                authEpoch,
+              );
+            }
             pendingPaidCancellations.set(requestKey, cancel);
             if (
               controller.signal.aborted &&

@@ -7,6 +7,7 @@ import { ApiError, apiClient } from "@shared/api-client";
 import { isPopupSessionDraft, type PopupSessionDraft } from "@shared/storage";
 import { FEATURES, LIMITS } from "@shared/constants";
 import { App } from "../entrypoints/popup/App";
+import { createPortPair } from "./port-mock";
 
 function flushEffects() {
   return act(async () => {
@@ -135,6 +136,135 @@ describe("App", () => {
     vi.useRealTimers();
   });
 
+  it("registers recovery input before a delayed window lookup can submit the improvement", async () => {
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await selectMode(container, "content");
+    await act(async () => selectGoal(container, "seo_article"));
+    await setOriginalPrompt(container, "  recover this article  ");
+    await flushEffects();
+
+    const { client, server } = createPortPair();
+    const registrations: unknown[] = [];
+    server.onMessage.addListener((message: unknown) => {
+      registrations.push(message);
+      server.postMessage({
+        ready: true,
+        client_request_id: (message as { client_request_id: string }).client_request_id,
+      });
+    });
+    vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+    let releaseWindow!: () => void;
+    vi.mocked(browser.windows.getCurrent).mockClear();
+    vi.mocked(browser.windows.getCurrent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseWindow = () =>
+            resolve({ id: 7, incognito: false, focused: true, alwaysOnTop: false });
+        }),
+    );
+    await act(async () => getImproveButton(container).click());
+    await flushEffects();
+    expect(browser.windows.getCurrent).toHaveBeenCalledTimes(1);
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "IMPROVE_REQUEST" }),
+    );
+    expect(registrations).toEqual([
+      {
+        client_request_id: expect.any(String),
+        recovery_input: {
+          text: "recover this article",
+          audience_mode: "content",
+          goal: "seo_article",
+          account_epoch: "",
+        },
+      },
+    ]);
+    await act(async () => releaseWindow());
+    await flushEffects();
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "IMPROVE_REQUEST",
+        payload: expect.objectContaining({ text: "recover this article" }),
+      }),
+    );
+  });
+
+  it("describes available paid improvements without free monthly renewal copy", async () => {
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as { type: string }).type === "GET_LIMITS")
+        return {
+          type: "LIMITS_RESULT",
+          payload: {
+            rate_limit: {
+              quota_source: "paid",
+              remaining: 7,
+              total: 10,
+              next_reset_at: "2027-01-01T00:00:00Z",
+              per_day_remaining: 7,
+              per_day_total: 10,
+              per_minute_remaining: 4,
+              per_minute_total: 5,
+            },
+          },
+        };
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await act(async () =>
+      (container.querySelector(".rate-limit-badge") as HTMLButtonElement).focus(),
+    );
+    expect(container.querySelector(".rate-limit-badge")?.textContent).not.toContain("month");
+    const tooltip = container.querySelector(".rate-limit-tooltip");
+    expect(tooltip?.textContent).toContain("7 improvements available.");
+    expect(tooltip?.textContent).not.toMatch(/free|month|renew|2027/i);
+  });
+
+  it.each([0, 1])(
+    "shows purchased balance copy for an initial exhausted paid balance with %s pending reservations",
+    async (pending) => {
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "GET_LIMITS")
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: "paid",
+                remaining: 0,
+                total: 10,
+                pending_improvements: pending,
+                exhausted: pending === 0,
+                per_day_remaining: 0,
+                per_day_total: 10,
+                per_minute_remaining: 4,
+                per_minute_total: 5,
+              },
+            },
+          };
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      const banner = container.querySelector(".upgrade-banner");
+      expect(banner?.textContent).toContain(
+        pending
+          ? "Improvements are still processing"
+          : "Your purchased improvements have been used",
+      );
+      expect(banner?.textContent).not.toMatch(/free|month|Get 50 more/i);
+      expect(banner?.querySelector(".btn-upgrade")).toBeNull();
+      await act(async () =>
+        (container.querySelector(".rate-limit-badge") as HTMLButtonElement).focus(),
+      );
+      const tooltip = container.querySelector(".rate-limit-tooltip");
+      expect(tooltip?.textContent).toContain("0 improvements available.");
+      expect(tooltip?.textContent).not.toMatch(/free|month|renew/i);
+    },
+  );
+
   it.each([0, 1])(
     "refreshes a typed paid refusal and distinguishes %s pending reservations",
     async (pending) => {
@@ -153,7 +283,6 @@ describe("App", () => {
                 total: 1,
                 pending_improvements: limits === 1 ? 0 : pending,
                 exhausted: limits > 1 && pending === 0,
-                bonus_claimed: true,
                 per_day_remaining: limits === 1 ? 1 : 0,
                 per_day_total: 1,
                 per_minute_remaining: 1,
@@ -187,6 +316,14 @@ describe("App", () => {
           ? "Improvements are still processing"
           : "Your purchased improvements have been used",
       );
+      const banner = container.querySelector(".upgrade-banner");
+      expect(banner?.textContent).toContain(
+        pending
+          ? "Improvements are still processing"
+          : "Your purchased improvements have been used",
+      );
+      expect(banner?.textContent).not.toMatch(/free|month|Get 50 more/i);
+      expect(banner?.querySelector(".btn-upgrade")).toBeNull();
       expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("original");
     },
   );

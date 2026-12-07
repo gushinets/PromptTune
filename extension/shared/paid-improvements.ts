@@ -49,20 +49,22 @@ function identityKey(identity: {
   ]);
 }
 
+async function credentialsUnlocked(epoch?: string, owner?: string) {
+  await assertAccountReady();
+  if (epoch !== undefined) await assertAccountEpoch(epoch);
+  const session = await getPortalSession();
+  if (!session) {
+    if (owner || (await browser.storage.local.get(AUTH_OWNER_KEY))[AUTH_OWNER_KEY])
+      throw new ApiError(401, "Sign in again to recover paid improvements");
+    return null;
+  }
+  const current = identityKey(session.identity);
+  if (owner !== undefined && owner !== current) throw new Error("Account changed");
+  return { owner: current, headers: { Authorization: `Bearer ${session.session_token}` } };
+}
+
 async function credentials(epoch?: string, owner?: string) {
-  return withPortalAccountLock(async () => {
-    await assertAccountReady();
-    if (epoch !== undefined) await assertAccountEpoch(epoch);
-    const session = await getPortalSession();
-    if (!session) {
-      if (owner || (await browser.storage.local.get(AUTH_OWNER_KEY))[AUTH_OWNER_KEY])
-        throw new ApiError(401, "Sign in again to recover paid improvements");
-      return null;
-    }
-    const current = identityKey(session.identity);
-    if (owner !== undefined && owner !== current) throw new Error("Account changed");
-    return { owner: current, headers: { Authorization: `Bearer ${session.session_token}` } };
-  });
+  return withPortalAccountLock(() => credentialsUnlocked(epoch, owner));
 }
 
 async function digest(value: string): Promise<string> {
@@ -468,13 +470,17 @@ async function runPaid(
 
 export const paidImprovements = {
   async bindRecoveryCancellation(req: LogicalInput, epoch: string): Promise<() => Promise<void>> {
-    const auth = await credentials(epoch);
-    if (!auth) return async () => {};
-    const key = await journalKey(auth.owner, req);
-    const journal = await withPortalAccountLock(async () => {
-      await assertAccountEpoch(epoch);
-      return (await browser.storage.local.get(key))[key] as Journal | undefined;
+    // Enqueue the entire snapshot before yielding: later journal creation must
+    // not overtake auth/hash reads and become this cancellation's target.
+    const captured = await withPortalAccountLock(async () => {
+      const auth = await credentialsUnlocked(epoch);
+      if (!auth) return null;
+      const key = await journalKey(auth.owner, req);
+      const journal = (await browser.storage.local.get(key))[key] as Journal | undefined;
+      return { auth, key, journal };
     });
+    if (!captured) return async () => {};
+    const { auth, key, journal } = captured;
     return journal
       ? () =>
           withCancellationFence(key, journal.key, async () => {

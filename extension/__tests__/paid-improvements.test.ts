@@ -1356,3 +1356,174 @@ it("does not attach a cancellation delayed by input hashing to a replacement fli
   expect(cancellations).toEqual([]);
   expect(keys).toHaveLength(1);
 });
+
+it.each([false, true])(
+  "keeps delayed owner cancellation bound to the registration snapshot (existing=%s)",
+  async (existing) => {
+    const input = { ...req, text: "snapshot cancellation target" };
+    network(async (key) => reply(operation(key)));
+    let originalKey: string | undefined;
+    if (existing) {
+      await apiClient.improve(input, undefined, "epoch-a");
+      originalKey = keys[0];
+    }
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+    Object.assign(browser.runtime, {
+      onInstalled: { addListener: vi.fn() },
+      onConnect: { addListener: vi.fn() },
+    });
+    const priorGet = browser.windows.get;
+    const priorPlatform = browser.runtime.getPlatformInfo;
+    browser.runtime.getPlatformInfo = vi
+      .fn()
+      .mockResolvedValue({ os: "mac", arch: "arm", nacl_arch: "arm" });
+    browser.windows.get = vi.fn().mockResolvedValue({ id: 21, incognito: false });
+    const { default: main } = await import("../entrypoints/background/index");
+    (main as unknown as () => void)();
+    const handle = vi
+      .mocked(browser.runtime.onMessage.addListener)
+      .mock.calls.at(-1)![0] as unknown as (message: unknown, sender?: unknown) => Promise<unknown>;
+    const sender = { url: browser.runtime.getURL("sidepanel.html") };
+    const { client, server } = createPortPair();
+    Object.assign(server, { sender });
+    vi.mocked(browser.runtime.onConnect.addListener).mock.calls.at(-1)![0](server);
+    client.postMessage({
+      client_request_id: "old-window-wait",
+      recovery_input: {
+        text: input.text,
+        audience_mode: "ai",
+        goal: "general",
+        account_epoch: "epoch-a",
+      },
+    });
+    await Promise.resolve();
+    // Registration must capture before this subsequently queued account operation.
+    await (await import("@shared/portal-session")).withPortalAccountLock(async () => {});
+    await handle(
+      {
+        type: "CANCEL_IMPROVE",
+        payload: { client_request_id: "old-window-wait", cancel_paid: true },
+      },
+      sender,
+    );
+    client.disconnect();
+    await Promise.resolve();
+    if (existing) {
+      const journalKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
+      await paidImprovements.acknowledge(
+        { journal_key: journalKey, idempotency_key: originalKey!, operation_id: "op-one" },
+        "epoch-a",
+      );
+    }
+    const entered = checkpoint();
+    const finish = checkpoint();
+    const cancellations: string[] = [];
+    const previous = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/paid-improvements/cancel") {
+          const key = JSON.parse(init?.body as string).idempotency_key;
+          cancellations.push(key);
+          return reply(operation(key, "cancelled"));
+        }
+        if (path === "/v1/paid-improvements") {
+          const key = JSON.parse(init?.body as string).idempotency_key;
+          keys.push(key);
+          entered.resolve();
+          await Promise.race([
+            finish.promise,
+            new Promise<void>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+            }),
+          ]);
+          return reply(operation(key));
+        }
+        return previous(url, init);
+      }),
+    );
+    const replacement = handle(
+      {
+        type: "IMPROVE_REQUEST",
+        payload: { ...input, account_epoch: "epoch-a", client_request_id: "hotkey-replacement" },
+      },
+      { tab: { id: 42, incognito: false } },
+    );
+    try {
+      await entered.promise;
+      expect(
+        await handle(
+          {
+            type: "IMPROVE_REQUEST",
+            source_window_id: 21,
+            payload: {
+              ...input,
+              account_epoch: "epoch-a",
+              client_request_id: "old-window-wait",
+              owner_required: true,
+            },
+          },
+          sender,
+        ),
+      ).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+      expect(cancellations).toEqual(existing ? [originalKey] : []);
+    } finally {
+      finish.resolve();
+      browser.windows.get = priorGet;
+      browser.runtime.getPlatformInfo = priorPlatform;
+    }
+    expect(await replacement).toMatchObject({
+      type: "IMPROVE_RESULT",
+      payload: { improved_text: "paid result" },
+    });
+  },
+);
+
+it("snapshots absence under the account lock before later journal creation can pass hashing", async () => {
+  const paid = (await import("@shared/paid-improvements")).paidImprovements;
+  const { withPortalAccountLock } = await import("@shared/portal-session");
+  const input = { ...req, text: "atomic snapshot absence" };
+  network(async (key) => reply(operation(key)));
+  const first = await paid.improve(input, undefined, "epoch-a");
+  if (!first?.paid_receipt) throw new Error("receipt missing");
+  const storageKey = first.paid_receipt.journal_key;
+  await paid.acknowledge(first.paid_receipt, "epoch-a");
+  const hashEntered = checkpoint();
+  const releaseHash = checkpoint();
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(async (...args) => {
+    hashEntered.resolve();
+    await releaseHash.promise;
+    return digest(...args);
+  });
+  const snapshot = paid.bindRecoveryCancellation(input, "epoch-a");
+  await hashEntered.promise;
+  const later = withPortalAccountLock(async () => {
+    await browser.storage.local.set({
+      [storageKey]: { key: "new-key-after-snapshot", request: input },
+    });
+  });
+  releaseHash.resolve();
+  const cancel = await snapshot;
+  await later;
+  const previous = global.fetch;
+  const cancellations: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-improvements/cancel") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        cancellations.push(key);
+        return reply(operation(key, "cancelled"));
+      }
+      return previous(url, init);
+    }),
+  );
+  await cancel();
+  expect(cancellations).toEqual([]);
+  expect(local[storageKey]).toMatchObject({ key: "new-key-after-snapshot" });
+});

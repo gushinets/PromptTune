@@ -301,9 +301,17 @@ still does not assert server cancellation. The background binds an existing
 owner/input journal before configuration lookup so explicit Cancel during that
 preflight also fences the captured original key. Explicit Cancel received before
 the toolbar submits its window-resolved request remains attached to the
-registered request owner, including after port disconnect. A delayed matching
-submission validates sender and epoch, fences recovery and exits before model
-execution. Ordinary closure does not retain a server-cancellation intent. Owner
+registered request owner, including after port disconnect. Owner registration
+includes normalized input, mode, goal and account epoch. It immediately queues
+an atomic local snapshot under the account lock, holding it through authority
+reads, input hashing and journal lookup. A missing journal is captured as a
+permanent no-op; later work cannot become that cancellation's target. The owner
+ready message does not wait for snapshot completion or hosting-window lookup.
+Snapshot failure is retained safely rather than replaced by a later lookup.
+A delayed matching submission validates sender, input/context and epoch, then
+cancels only the captured operation in a verified normal context and exits before
+model execution. Older claims without input metadata cannot late-bind an explicit
+Cancel to a new journal. Ordinary closure does not retain a server-cancellation intent. Owner
 registrations are capped at 128; capacity rejects new claims instead of evicting
 an outstanding explicit cancellation. Later retries share the same
 cancellation barrier. Cancellation promises coalesce only for the same captured
@@ -350,7 +358,10 @@ validation before acknowledging; a late editor rollback retains recovery.
 A typed paid 429 refreshes the popup's balance; fresh paid limits distinguish a
 fully used package from units temporarily reserved by pending improvements. The
 lookup can update an error only if it still belongs to the refusal that started
-that lookup, preserving errors from newer requests.
+that lookup, preserving errors from newer requests. Purchased balances use
+package-specific exhausted copy in the banner, with no free monthly renewal or
+email bonus offer. Paid tooltip and accessible balance text likewise omit
+monthly installation-quota descriptions.
 
 Optional page URL, site and client version metadata are omitted when they exceed
 backend field limits, before a new exact request is journaled. Retries preserve
