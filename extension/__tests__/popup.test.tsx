@@ -909,8 +909,10 @@ describe("App", () => {
     expect(findButton(container, "Paid improvement history").disabled).toBe(false);
     await act(async () => findButton(container, "Paid improvement history").click());
     await act(async () => findButton(container, "history prompt").click());
-    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
-      "history result",
+    await waitForEffects(() =>
+      expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "history result",
+      ),
     );
   });
 
