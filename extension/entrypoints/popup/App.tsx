@@ -373,7 +373,7 @@ function OptimizerApp({
           const info = extractRateLimitResponse(response);
           if (info) {
             applyQuota(info, true, "lookup");
-            if (paidRefusal && info.quota_source === "paid") {
+            if (paidRefusal) {
               setError((current) =>
                 current !== refusalError
                   ? current
@@ -382,7 +382,9 @@ function OptimizerApp({
                     : {
                         type: "rate-limit",
                         message: isPeriodQuotaExhausted(info)
-                          ? t.paidQuotaExhausted
+                          ? info.quota_source === "paid"
+                            ? t.paidQuotaExhausted
+                            : t.errorRateLimitMessage(info.total ?? info.per_day_total)
                           : t.quotaPending,
                       },
               );

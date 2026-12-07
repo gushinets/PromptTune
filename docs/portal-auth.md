@@ -363,7 +363,9 @@ other operations remain pending. A reservation without confirmed exhaustion
 still shows the pending message. Banner and refusal toast share this rule. A
 zero-balance Improve preflight also selects its message from the refreshed
 quota source, including a transition from installation quota to a restored
-purchased package. The
+purchased package. A paid-refusal refresh can also fall back to installation
+quota after package access ends: available capacity clears that refusal, while
+zero availability uses the refreshed source's exhausted or pending message. The
 lookup can update an error only if it still belongs to the refusal that started
 that lookup, preserving errors from newer requests. Purchased balances use
 package-specific exhausted copy in the banner, with no free monthly renewal or

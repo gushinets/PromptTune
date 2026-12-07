@@ -394,58 +394,124 @@ describe("App", () => {
     },
   );
 
-  it("keeps a newer network error when an older paid refusal refresh completes", async () => {
-    let release!: (value: unknown) => void;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    let lookups = 0;
-    let requests = 0;
-    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
-    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
-      const { type } = message as { type: string };
-      if (type === "GET_LIMITS" && ++lookups > 1) return gate;
-      if (type === "IMPROVE_REQUEST") {
-        if (++requests === 1)
+  it.each([
+    { remaining: 4, pending: 0, exhausted: false, expected: null },
+    {
+      remaining: 0,
+      pending: 0,
+      exhausted: true,
+      expected: "You've used all 5 improvements this month.",
+    },
+    { remaining: 0, pending: 1, exhausted: false, expected: "Improvements are still processing" },
+  ])(
+    "reconciles a paid refusal with refreshed installation balance $remaining/5 and $pending pending",
+    async ({ remaining, pending, exhausted, expected }) => {
+      let lookups = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const { type } = message as { type: string };
+        if (type === "GET_LIMITS") {
+          lookups++;
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: lookups === 1 ? "paid" : "installation",
+                remaining: lookups === 1 ? 1 : remaining,
+                total: lookups === 1 ? 1 : 5,
+                pending_improvements: lookups === 1 ? 0 : pending,
+                exhausted: lookups > 1 && exhausted,
+                bonus_claimed: true,
+                per_day_remaining: lookups === 1 ? 1 : remaining,
+                per_day_total: lookups === 1 ? 1 : 5,
+                per_minute_remaining: 1,
+                per_minute_total: 1,
+              },
+            },
+          };
+        }
+        if (type === "IMPROVE_REQUEST")
           return {
             type: "IMPROVE_ERROR",
             error: {
               kind: "api",
               status: 429,
-              detail: "Reserved",
+              detail: "Paid quota exhausted",
               quota_source: "paid",
             },
           };
-        throw new Error("Failed to fetch");
-      }
-      return normal(message);
-    });
-    await act(async () => root.render(<App />));
-    await flushEffects();
-    await setOriginalPrompt(container, "original");
-    await act(async () => getImproveButton(container).click());
-    await act(async () => getImproveButton(container).click());
-    expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
-    await act(async () =>
-      release({
-        type: "LIMITS_RESULT",
-        payload: {
-          rate_limit: {
-            quota_source: "paid",
-            remaining: 7,
-            total: 10,
-            per_day_remaining: 7,
-            per_day_total: 10,
-            per_minute_remaining: 4,
-            per_minute_total: 5,
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(lookups).toBe(2);
+      if (expected)
+        expect(container.querySelector(".error-toast")?.textContent).toContain(expected);
+      else expect(container.querySelector(".error-toast")).toBeNull();
+      expect(container.querySelector(".rate-limit-badge")?.textContent).toContain(`${remaining}/5`);
+      expect(getImproveButton(container).disabled).toBe(remaining === 0 && exhausted);
+      expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("original");
+    },
+  );
+
+  it.each(["paid", "installation"])(
+    "keeps a newer network error when an older paid refusal refresh returns %s quota",
+    async (source) => {
+      let release!: (value: unknown) => void;
+      const gate = new Promise((resolve) => {
+        release = resolve;
+      });
+      let lookups = 0;
+      let requests = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const { type } = message as { type: string };
+        if (type === "GET_LIMITS" && ++lookups > 1) return gate;
+        if (type === "IMPROVE_REQUEST") {
+          if (++requests === 1)
+            return {
+              type: "IMPROVE_ERROR",
+              error: {
+                kind: "api",
+                status: 429,
+                detail: "Reserved",
+                quota_source: "paid",
+              },
+            };
+          throw new Error("Failed to fetch");
+        }
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      await act(async () => getImproveButton(container).click());
+      await act(async () => getImproveButton(container).click());
+      expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+      await act(async () =>
+        release({
+          type: "LIMITS_RESULT",
+          payload: {
+            rate_limit: {
+              quota_source: source,
+              remaining: 7,
+              total: 10,
+              per_day_remaining: 7,
+              per_day_total: 10,
+              per_minute_remaining: 4,
+              per_minute_total: 5,
+            },
           },
-        },
-      }),
-    );
-    expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
-    expect(findButton(container, "Retry")).toBeTruthy();
-    expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("7/10");
-  });
+        }),
+      );
+      expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+      expect(findButton(container, "Retry")).toBeTruthy();
+      expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("7/10");
+    },
+  );
 
   async function mountPaidHistory(reopen?: () => Promise<unknown>) {
     const saved = {
