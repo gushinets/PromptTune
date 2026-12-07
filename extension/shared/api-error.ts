@@ -6,6 +6,7 @@ export class ApiError extends Error {
     status: number,
     detail: string,
     readonly quota_source?: "paid",
+    readonly code?: string,
   ) {
     const safeDetail = detail.trim() || "Request failed";
     super(`API ${status}: ${safeDetail}`);

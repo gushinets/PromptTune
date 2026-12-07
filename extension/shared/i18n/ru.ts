@@ -201,6 +201,8 @@ export const ru: TranslationKeys = {
   openAndPasteTitle: (site: string) => `Открыть и вставить в ${site}`,
 
   // Errors
+  errorPaidAccessMessage:
+    "Оплаченный пакет закончился или недоступен. Повторите запрос, чтобы использовать доступные сейчас улучшения.",
   errorAuthMessage: "Ваш логин недействителен. Обновите или переустановите расширение.",
   errorNetworkMessage: "Проверьте интернет-соединение и попробуйте снова.",
   errorServiceUnavailable: "Сервис временно недоступен. Попробуйте снова через несколько минут.",

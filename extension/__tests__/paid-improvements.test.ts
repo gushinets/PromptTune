@@ -4,6 +4,7 @@ import { AUTH_EPOCH_KEY, AUTH_OWNER_KEY, AUTH_SESSION_KEY } from "@shared/portal
 import { apiClient } from "@shared/api-client";
 import { paidImprovements } from "@shared/paid-improvements";
 import { createPortPair } from "./port-mock";
+import { serializeBackgroundError, throwIfBackgroundFailed } from "@shared/background-error";
 
 const identity = {
   consumer_id: "prompt-optimizer",
@@ -1556,4 +1557,158 @@ it("snapshots absence under the account lock before later journal creation can p
   await cancel();
   expect(cancellations).toEqual([]);
   expect(local[storageKey]).toMatchObject({ key: "new-key-after-snapshot" });
+});
+
+it("preserves a fenced paid admission refusal through the JSON background error channel", async () => {
+  network(async (key) =>
+    reply(
+      {
+        detail: {
+          code: "paid_admission_refused",
+          key_retired: true,
+          idempotency_key: key,
+          message: "Package expired",
+        },
+      },
+      403,
+    ),
+  );
+  const error = await apiClient.improve(req, undefined, "epoch-a").catch((error: unknown) => error);
+  expect(error).toMatchObject({ status: 403, code: "paid_admission_refused" });
+  const serialized = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+  expect(serialized.error).toMatchObject({
+    kind: "api",
+    status: 403,
+    code: "paid_admission_refused",
+  });
+  expect(() => throwIfBackgroundFailed(serialized)).toThrow(
+    expect.objectContaining({ status: 403, code: "paid_admission_refused" }),
+  );
+});
+
+it.each(["failed", "cancelled", "expired"])(
+  "releases the exact journal after committed %s proof",
+  async (status) => {
+    network(async (key) =>
+      reply(
+        {
+          detail: {
+            code: "paid_operation_terminal",
+            idempotency_key: key,
+            operation_id: "op-one",
+            status,
+            message: "Provider failed",
+          },
+        },
+        502,
+      ),
+    );
+    await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toMatchObject({
+      status: 502,
+    });
+    expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+  },
+);
+
+it.each(["unmarked", "wrong-key", "pending", "succeeded", "missing-id"])(
+  "retains recovery for %s terminal proof",
+  async (kind) => {
+    network(async (key) =>
+      reply(
+        {
+          detail: {
+            code: kind === "unmarked" ? "upstream_error" : "paid_operation_terminal",
+            idempotency_key: kind === "wrong-key" ? "other" : key,
+            operation_id: kind === "missing-id" ? undefined : "op-one",
+            status: kind === "pending" || kind === "succeeded" ? kind : "failed",
+            message: "Provider failed",
+          },
+        },
+        502,
+      ),
+    );
+    await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toMatchObject({
+      status: 502,
+    });
+    expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(1);
+  },
+);
+
+it("does not remove a replacement journal when older failure proof arrives", async () => {
+  network(async (key) => {
+    const storageKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
+    local[storageKey] = { key: "replacement-key", request: req };
+    return reply(
+      {
+        detail: {
+          code: "paid_operation_terminal",
+          idempotency_key: key,
+          operation_id: "op-one",
+          status: "failed",
+          message: "Provider failed",
+        },
+      },
+      502,
+    );
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toMatchObject({ status: 502 });
+  expect(Object.values(local)).toContainEqual({ key: "replacement-key", request: req });
+});
+
+it("keeps recovery if the owner epoch changes before failure proof arrives", async () => {
+  network(async (key) => {
+    local[AUTH_EPOCH_KEY] = "epoch-b";
+    return reply(
+      {
+        detail: {
+          code: "paid_operation_terminal",
+          idempotency_key: key,
+          operation_id: "op-one",
+          status: "failed",
+          message: "Provider failed",
+        },
+      },
+      502,
+    );
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow();
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(1);
+});
+
+it("keeps storage available after many confirmed failures with large CJK prompts", async () => {
+  vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+    const bytes = new TextEncoder().encode(JSON.stringify({ ...local, ...values })).byteLength;
+    if (bytes > 10 * 1024 * 1024)
+      throw new DOMException("Chrome storage quota exceeded", "QuotaExceededError");
+    Object.assign(local, values);
+  });
+  network(async (key) =>
+    reply(
+      {
+        detail: {
+          code: "paid_operation_terminal",
+          idempotency_key: key,
+          operation_id: "op-one",
+          status: "failed",
+          message: "Provider failed",
+        },
+      },
+      502,
+    ),
+  );
+  for (let index = 0; index < 115; index++) {
+    await expect(
+      paidImprovements.improve(
+        { ...req, text: `${index}:` + "文".repeat(29900) },
+        undefined,
+        "epoch-a",
+      ),
+    ).rejects.toMatchObject({ status: 502 });
+  }
+  expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+  network(async (key) => reply(operation(key)));
+  expect(
+    (await paidImprovements.improve({ ...req, text: "fresh request" }, undefined, "epoch-a"))
+      ?.improved_text,
+  ).toBe("paid result");
 });

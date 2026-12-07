@@ -9,6 +9,8 @@ import { FEATURES, LIMITS } from "@shared/constants";
 import { AccountBoundary } from "@shared/account-boundary";
 import { App } from "../entrypoints/popup/App";
 import { createPortPair } from "./port-mock";
+import { en } from "@shared/i18n/en";
+import { ru } from "@shared/i18n/ru";
 
 function flushEffects() {
   return act(async () => {
@@ -580,6 +582,136 @@ describe("App", () => {
     },
   );
 
+  it("retries typed paid admission refusals with the same input and a new request", async () => {
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    const requests: { payload: { client_request_id: string; text: string } }[] = [];
+    let lookups = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type } = message as { type: string };
+      if (type === "GET_LIMITS") lookups++;
+      if (type === "IMPROVE_REQUEST") {
+        requests.push(message as (typeof requests)[number]);
+        if (requests.length === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 403,
+              detail: "The paid package has expired",
+              code: "paid_admission_refused",
+            },
+          };
+        return {
+          type: "IMPROVE_RESULT",
+          payload: { request_id: "retried-free", improved_text: "Recovered result" },
+        };
+      }
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original retained");
+    await act(async () => getImproveButton(container).click());
+    expect(container.querySelector(".error-toast")?.textContent).toContain(
+      en.errorPaidAccessMessage,
+    );
+    expect(container.querySelector(".error-auth")).toBeNull();
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "original retained",
+    );
+    expect(lookups).toBe(2);
+    await act(async () =>
+      (container.querySelector(".error-toast-retry") as HTMLButtonElement).click(),
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.payload.client_request_id).not.toBe(requests[0]!.payload.client_request_id);
+    expect(requests[1]!.payload.text).toBe(requests[0]!.payload.text);
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "Recovered result",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "AUTH_LOGOUT" }),
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "AUTH_LOGIN" }),
+    );
+  });
+
+  it("keeps a newer error when paid admission limit recovery completes", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    let lookups = 0;
+    let requests = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type } = message as { type: string };
+      if (type === "GET_LIMITS" && ++lookups > 1) return pending;
+      if (type === "IMPROVE_REQUEST") {
+        if (++requests === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 403,
+              detail: "The paid package has expired",
+              code: "paid_admission_refused",
+            },
+          };
+        throw new Error("Failed to fetch");
+      }
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original retained");
+    await act(async () => getImproveButton(container).click());
+    await act(async () =>
+      (container.querySelector(".error-toast-retry") as HTMLButtonElement).click(),
+    );
+    expect(container.querySelector(".error-toast")?.textContent).toContain(en.errorNetworkMessage);
+    await act(async () =>
+      release({
+        type: "LIMITS_RESULT",
+        payload: {
+          rate_limit: {
+            quota_source: "installation",
+            remaining: 7,
+            total: 10,
+            per_day_remaining: 7,
+            per_day_total: 10,
+            per_minute_remaining: 4,
+            per_minute_total: 5,
+          },
+        },
+      }),
+    );
+    expect(container.querySelector(".error-toast")?.textContent).toContain(en.errorNetworkMessage);
+    expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("7/10");
+  });
+
+  it("keeps genuine untyped 403 responses as authentication errors", async () => {
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+      (message as { type: string }).type === "IMPROVE_REQUEST"
+        ? { type: "IMPROVE_ERROR", error: { kind: "api", status: 403, detail: "Login is invalid" } }
+        : normal(message),
+    );
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    await act(async () => getImproveButton(container).click());
+    expect(container.querySelector(".error-auth")?.textContent).toContain(en.errorAuthMessage);
+    expect(container.querySelector(".error-toast-retry")).toBeNull();
+  });
+
+  it.each([en, ru])("explains paid admission expiry and retry in each locale", (strings) => {
+    expect(strings.errorPaidAccessMessage).toMatch(/package|пакет/i);
+    expect(strings.errorPaidAccessMessage).toMatch(/try again|повтор/i);
+    expect(strings.errorPaidAccessMessage).not.toMatch(/login|reinstall|логин|переустанов/i);
+  });
+
   it.each(["paid", "installation"])(
     "keeps a newer network error when an older paid refusal refresh returns %s quota",
     async (source) => {
@@ -813,6 +945,34 @@ describe("App", () => {
       true,
     );
     expect(JSON.stringify(writes.at(-1))).not.toContain("history result");
+  });
+
+  it("keeps Library search when a delayed history reopen completes after tab navigation", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const saved = await mountPaidHistory(() => pending);
+    await act(async () => findButton(container, "history prompt").click());
+    await act(async () => findButton(container, "Library").click());
+    const search = container.querySelector(".search-bar input") as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        search,
+        "keep my search",
+      );
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      search.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => release({ operation: saved, account_epoch: "" }));
+    await flushEffects();
+    expect(container.querySelector(".tab.active")?.textContent).toContain("Library");
+    expect((container.querySelector(".search-bar input") as HTMLInputElement)?.value).toBe(
+      "keep my search",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
   });
 
   it("preserves a reopened operation's saved goal across a mode change", async () => {

@@ -20,7 +20,7 @@ from app.api.schemas import ImproveRequest, ImproveResponse, RateLimitInfo
 from app.api.validation import validate_improve_text_length
 from app.db.models import PaidAllowance, PaidImprovement
 from app.goals import normalize_goal_selection
-from app.services.errors import UpstreamBadResponseError
+from app.services.errors import PaidOperationTerminalError, UpstreamBadResponseError
 from app.services.llm import improve_text
 from app.services.portal_access import PortalAccessService, check_authority_deadlines
 from app.services.portal_auth import PortalIdentity, _invalid_session
@@ -411,10 +411,17 @@ class PaidImprovementService:
                 await self.db.rollback()
                 await self.cancel(identity, operation_id)
             raise
-        except Exception:
+        except Exception as error:
             # If a success commit's acknowledgement was lost, fail observes the
             # committed success and cannot refund or overwrite it.
             with anyio.CancelScope(shield=True):
                 await self.db.rollback()
-                await self.fail(identity, operation_id)
+                terminal = await self.fail(identity, operation_id)
+            if terminal.status in {"failed", "cancelled", "expired"}:
+                raise PaidOperationTerminalError(
+                    error,
+                    idempotency_key=terminal.idempotency_key,
+                    operation_id=terminal.id,
+                    status=terminal.status,
+                ) from error
             raise

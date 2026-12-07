@@ -199,6 +199,8 @@ export const en = {
   openAndPasteTitle: (site: string) => `Open & Paste in ${site}`,
 
   // Errors
+  errorPaidAccessMessage:
+    "This paid package has ended or is unavailable. Try again to use your current available improvements.",
   errorAuthMessage: "Your login is invalid. Try refreshing the extension or reinstalling.",
   errorNetworkMessage: "Check your internet and try again.",
   errorServiceUnavailable:

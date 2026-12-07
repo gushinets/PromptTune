@@ -414,6 +414,139 @@ async def test_paid_http_model_failure_refunds_and_replay_never_calls_model(
     assert generate.await_count == 1
 
 
+@pytest.mark.parametrize(
+    ("error_type", "status", "message"),
+    [
+        ("UpstreamBadResponseError", 502, "provider failure"),
+        ("UpstreamAuthError", 503, "provider failure"),
+        ("UpstreamRateLimitError", 429, "provider failure"),
+        ("UpstreamTimeoutError", 504, "provider failure"),
+        ("RuntimeError", 502, "Paid improvement failed"),
+    ],
+)
+async def test_paid_http_failure_proves_committed_terminal_owner_and_key(
+    paid_api, monkeypatch, quota_sessions, paid_owner, error_type, status, message
+):
+    from app.db.models import PaidAllowance
+    from app.main import app
+    from app.services import errors, paid_improvements
+    from app.services.portal_auth import optional_portal_identity
+
+    exception = RuntimeError if error_type == "RuntimeError" else getattr(errors, error_type)
+
+    async def fail_provider(*args, **kwargs):
+        raise exception("private internals" if error_type == "RuntimeError" else message)
+
+    monkeypatch.setattr(paid_improvements, "improve_text", fail_provider)
+    key = str(uuid4())
+    payload = {**request().model_dump(), "idempotency_key": key}
+    response = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert response.status_code == status
+    replay = await paid_api.post("/v1/paid-improvements", json=payload)
+    operation_id = replay.json()["operation_id"]
+    assert response.json()["detail"] == {
+        "code": "paid_operation_terminal",
+        "message": message,
+        "idempotency_key": key,
+        "operation_id": operation_id,
+        "status": "failed",
+    }
+    async with quota_sessions() as db:
+        bucket = (await db.execute(select(PaidAllowance))).scalar_one()
+        assert (bucket.consumed, bucket.reserved) == (0, 0)
+    app.dependency_overrides[optional_portal_identity] = lambda: replace(
+        paid_owner, user_id=str(uuid4())
+    )
+    assert (await paid_api.get(f"/v1/paid-improvements/{operation_id}")).status_code == 404
+
+
+async def test_failed_commit_never_proves_terminal_state(quota_sessions, paid_owner, monkeypatch):
+    from app.services import paid_improvements
+    from app.services.errors import UpstreamBadResponseError
+
+    async def fail_provider(*args, **kwargs):
+        raise UpstreamBadResponseError("provider failure")
+
+    monkeypatch.setattr(paid_improvements, "improve_text", fail_provider)
+    key = str(uuid4())
+    async with quota_sessions() as db:
+        service = paid_improvements.PaidImprovementService(db)
+        op, _ = await service.start(paid_owner, key, request())
+
+        async def rejected_commit():
+            raise RuntimeError("commit failed")
+
+        db.commit = rejected_commit
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await service.execute(paid_owner, op)
+    replay, fresh = await start(quota_sessions, paid_owner, key)
+    assert not fresh and replay.status == "pending"
+
+
+@pytest.mark.parametrize(
+    ("transition", "commit_applied", "expected_status", "expected_usage"),
+    [
+        ("finish", True, "succeeded", (1, 0)),
+        ("fail", True, "failed", (0, 0)),
+        ("fail", False, "pending", (0, 1)),
+    ],
+)
+async def test_paid_http_uncertain_commit_never_emits_terminal_proof(
+    paid_api,
+    mock_litellm,
+    monkeypatch,
+    quota_sessions,
+    transition,
+    commit_applied,
+    expected_status,
+    expected_usage,
+):
+    from httpx import ASGITransport, AsyncClient
+
+    from app.db.models import PaidAllowance
+    from app.main import app
+    from app.services import paid_improvements
+    from app.services.errors import UpstreamBadResponseError
+
+    service_type = paid_improvements.PaidImprovementService
+    original_transition = getattr(service_type, transition)
+
+    async def ambiguous_transition(self, *args, **kwargs):
+        original_commit = self.db.commit
+
+        async def commit():
+            if commit_applied:
+                await original_commit()
+            raise RuntimeError("commit acknowledgement unknown")
+
+        self.db.commit = commit
+        try:
+            return await original_transition(self, *args, **kwargs)
+        finally:
+            self.db.commit = original_commit
+
+    monkeypatch.setattr(service_type, transition, ambiguous_transition)
+    if transition == "fail":
+
+        async def fail_provider(*args, **kwargs):
+            raise UpstreamBadResponseError("provider failure")
+
+        monkeypatch.setattr(paid_improvements, "improve_text", fail_provider)
+    key = str(uuid4())
+    payload = {**request().model_dump(), "idempotency_key": key}
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/paid-improvements", json=payload)
+    assert response.status_code == 500
+    assert "paid_operation_terminal" not in response.text
+    replay = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert replay.json()["status"] == expected_status
+    async with quota_sessions() as db:
+        bucket = (await db.execute(select(PaidAllowance))).scalar_one()
+        assert (bucket.consumed, bucket.reserved) == expected_usage
+
+
 async def test_invalid_result_never_consumes_or_becomes_visible(quota_sessions, paid_owner):
     from app.db.models import PaidAllowance
     from app.services.paid_improvements import PaidImprovementService

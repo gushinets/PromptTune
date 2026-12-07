@@ -254,7 +254,8 @@ Account epoch and verified owner checks surround network/storage boundaries.
 History reopening acknowledges delivery with `ACK_PAID_HISTORY` only after the
 editor commits and persists the matching result draft. History controls and their
 open callback stay disabled until initial draft restoration finishes. A history
-response cannot replace edits made after its opening request began. Matching uses the verified owner and original
+response cannot replace edits or tab navigation made after its opening request
+began; switching to Library invalidates reopening and preserves its search. Matching uses the verified owner and original
 input/context plus idempotency key, so a journal whose first POST response was
 lost can be reconciled even without a saved operation ID. A known mismatched ID
 or key never retires another journal. Native insertion waits for controlled
@@ -344,6 +345,22 @@ coherence lock. If the operation already exists it replays that state; otherwise
 it commits a terminal cancellation fence without a reservation before publishing
 the refusal. The client can then retire that exact unused journal safely.
 Transport failures, unmarked refusals and mismatched keys retain recovery state.
+A fenced `403 paid_admission_refused` remains a paid-access outcome through the
+background JSON error channel. The popup explains that the package is no longer
+available, refreshes current quota, and offers Retry with the original input;
+a genuine untyped authentication 403 keeps its existing authentication behavior.
+
+When provider execution ends unsuccessfully and the terminal transaction is
+acknowledged, the paid POST returns a structured `paid_operation_terminal`
+error with the owner-scoped operation ID, idempotency key and failed/cancelled/
+expired status. Upstream HTTP status semantics remain unchanged. The extension
+accepts proof only for its exact posted key and removes only the matching
+journal under the current owner/epoch lock. A different saved key/operation or
+a known successful receipt is never retired by this proof. Generic errors,
+unknown commit outcomes, malformed proof and key mismatch retain recovery.
+Failure after a successful commit cannot emit unsuccessful proof. Confirmed
+terminal failures therefore release browser storage without waiting for the
+user to resubmit each original prompt.
 
 Idempotency belongs to the verified owner and the caller's original operation key,
 not to prompt text alone. The originating browser keeps that key in its durable

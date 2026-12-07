@@ -29,7 +29,18 @@ class AdmissionRefused extends ApiError {
     message: string,
     readonly key: string,
   ) {
-    super(status, message, status === 429 ? "paid" : undefined);
+    super(status, message, status === 429 ? "paid" : undefined, "paid_admission_refused");
+  }
+}
+
+class TerminalOperationFailure extends ApiError {
+  constructor(
+    status: number,
+    message: string,
+    readonly key: string,
+    readonly operationId: string,
+  ) {
+    super(status, message, undefined, "paid_operation_terminal");
   }
 }
 
@@ -99,6 +110,22 @@ async function call(
         if (typeof data.detail.message === "string") detail = data.detail.message;
         if (
           path === "/v1/paid-improvements" &&
+          code === "paid_operation_terminal" &&
+          ["failed", "cancelled", "expired"].includes(data.detail.status) &&
+          typeof data.detail.idempotency_key === "string" &&
+          data.detail.idempotency_key === (body as { idempotency_key?: string })?.idempotency_key &&
+          typeof data.detail.operation_id === "string" &&
+          data.detail.operation_id.trim()
+        ) {
+          throw new TerminalOperationFailure(
+            response.status,
+            detail,
+            data.detail.idempotency_key,
+            data.detail.operation_id,
+          );
+        }
+        if (
+          path === "/v1/paid-improvements" &&
           [403, 422, 429, 503].includes(response.status) &&
           code === "paid_admission_refused" &&
           data.detail.key_retired === true &&
@@ -109,7 +136,8 @@ async function call(
         }
       }
     } catch (error) {
-      if (error instanceof AdmissionRefused) throw error;
+      if (error instanceof AdmissionRefused || error instanceof TerminalOperationFailure)
+        throw error;
       /* A non-JSON outage is still an outage. */
     }
     // Only the explicit verified-absence code permits legacy installation quota.
@@ -451,13 +479,23 @@ async function runPaid(
     };
     return result;
   } catch (error) {
-    if (error instanceof AdmissionRefused && error.key === journal.key) {
+    if (
+      (error instanceof AdmissionRefused || error instanceof TerminalOperationFailure) &&
+      error.key === journal.key
+    ) {
       await withPortalAccountLock(async () => {
-        if (epoch !== undefined) await assertAccountEpoch(epoch);
+        await credentialsUnlocked(epoch, auth.owner);
         const saved = (await browser.storage.local.get(storageKey))[storageKey] as
           | Journal
           | undefined;
-        if (saved?.key === journal.key) await browser.storage.local.remove(storageKey);
+        if (
+          saved?.key === journal.key &&
+          (!(error instanceof TerminalOperationFailure) ||
+            !saved.operation ||
+            (saved.operation.operation_id === error.operationId &&
+              saved.operation.status !== "succeeded"))
+        )
+          await browser.storage.local.remove(storageKey);
       });
     }
     if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {

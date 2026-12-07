@@ -76,6 +76,7 @@ const ERROR_CONFIG: Record<
   Omit<ErrorConfig, "titleKey"> & { type: ErrorInfo["type"] }
 > = {
   "rate-limit": { className: "error-rate-limit", type: "rate-limit", Icon: AlertCircleIcon },
+  "paid-access": { className: "error-generic", type: "paid-access", Icon: AlertCircleIcon },
   auth: { className: "error-auth", type: "auth", Icon: AlertCircleIcon },
   network: { className: "error-network", type: "network", Icon: WifiOffIcon },
   generic: { className: "error-generic", type: "generic", Icon: AlertCircleIcon },
@@ -89,6 +90,7 @@ export function ErrorToast({ error, onDismiss, onRetry, announce = true }: Error
   const title = {
     "rate-limit": t.errorTitleRateLimit,
     auth: t.errorTitleAuth,
+    "paid-access": t.errorTitleGeneric,
     network: t.errorTitleNetwork,
     generic: t.errorTitleGeneric,
   }[error.type];

@@ -99,7 +99,7 @@ type TabId = "improve" | "library";
 export type ViewMode = "popup" | "sidepanel";
 
 export interface ErrorInfo {
-  type: "rate-limit" | "network" | "auth" | "generic";
+  type: "rate-limit" | "network" | "auth" | "paid-access" | "generic";
   message: string;
 }
 
@@ -991,6 +991,9 @@ function OptimizerApp({
         if (err.status === 429 && err.quota_source === "paid") {
           return { type: "rate-limit", message: t.quotaPending };
         }
+        if (err.status === 403 && err.code === "paid_admission_refused") {
+          return { type: "paid-access", message: t.errorPaidAccessMessage };
+        }
         if (err.status === 403 || err.detail.toLowerCase().includes("login is invalid")) {
           return { type: "auth", message: t.errorAuthMessage };
         }
@@ -1170,6 +1173,7 @@ function OptimizerApp({
         return;
       const info = mapErrorToToast(err);
       setError(info);
+      if (info.type === "paid-access") recoverQuota();
       if (info.type === "rate-limit") {
         recoverQuota(
           err instanceof ApiError && err.status === 429 && err.quota_source === "paid",
@@ -1570,7 +1574,9 @@ function OptimizerApp({
           className={`tab${activeTab === "improve" ? " active" : ""}`}
           disabled={layoutTransition}
           onClick={() => {
-            if (!layoutTransitionRef.current) setActiveTab("improve");
+            if (layoutTransitionRef.current) return;
+            if (activeTab !== "improve") draftRevision.current++;
+            setActiveTab("improve");
           }}
         >
           {t.tabImprove}
@@ -1580,6 +1586,7 @@ function OptimizerApp({
           disabled={layoutTransition}
           onClick={() => {
             if (layoutTransitionRef.current) return;
+            if (activeTab !== "library") draftRevision.current++;
             setActiveTab("library");
             refreshLibraryCount();
           }}
@@ -1595,7 +1602,9 @@ function OptimizerApp({
             error={error}
             onDismiss={handleDismissError}
             onRetry={
-              activeTab === "improve" && error.type === "network" ? handleImprove : undefined
+              activeTab === "improve" && (error.type === "network" || error.type === "paid-access")
+                ? handleImprove
+                : undefined
             }
           />
         )}
