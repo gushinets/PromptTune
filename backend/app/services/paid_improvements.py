@@ -189,7 +189,9 @@ class PaidImprovementService:
                 fingerprint=fingerprint,
                 bucket_id=bucket_id,
                 allowance_id=authority.allowance_id,
-                request=req.model_dump(),
+                # Client timestamps are optional telemetry, not execution input.
+                # Omit them so non-finite floats cannot make the JSONB write fail.
+                request=req.model_dump(exclude={"client_ts"}),
                 status="pending",
                 expires_at=now + OPERATION_LEASE,
             )

@@ -926,6 +926,7 @@ describe("App", () => {
       audience_mode: "content",
       goal: "seo_article",
       created_at: "2026-12-01T00:00:00Z",
+      finished_at: "2026-12-01T00:10:00Z",
       expires_at: "2026-12-01T00:15:00Z",
       result: { request_id: "history-op", improved_text: "history result" },
     };
@@ -1081,6 +1082,11 @@ describe("App", () => {
       expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
     );
     await act(async () => findButton(container, "history prompt").click());
+    await waitForEffects(() =>
+      expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "history result",
+      ),
+    );
     expect(
       (container.querySelector('input[value="seo_article"]') as HTMLInputElement).checked,
     ).toBe(true);
@@ -1183,6 +1189,11 @@ describe("App", () => {
     });
     await mountPaidHistory();
     await act(async () => findButton(container, "history prompt").click());
+    await waitForEffects(() =>
+      expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "history result",
+      ),
+    );
     const ack = expect.objectContaining({ type: "ACK_PAID_HISTORY" });
     expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
     failWrites = false;
@@ -1190,6 +1201,7 @@ describe("App", () => {
     await flushEffects();
     await waitForEffects(() => expect(committed?.goal).toBe("general"));
     expect(committed?.improved).toBe("history result");
+    expect(committed?.resultCompletedAt).toBe(Date.parse("2026-12-01T00:10:00Z"));
     expect(isPopupSessionDraft(committed)).toBe(true);
     expect(committed?.paidHistoryDelivery).toBeUndefined();
     expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);

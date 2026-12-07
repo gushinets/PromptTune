@@ -31,6 +31,7 @@ def present(operation):
         allowance_id=operation.allowance_id,
         status=operation.status,
         created_at=operation.created_at,
+        finished_at=operation.finished_at,
         expires_at=operation.expires_at,
         original_text=operation.request["text"],
         audience_mode=mode,

@@ -58,6 +58,7 @@ class PaidOperationResponse(BaseModel):
     allowance_id: str | None
     status: Literal["pending", "succeeded", "failed", "cancelled", "expired"]
     created_at: datetime
+    finished_at: datetime | None = None
     expires_at: datetime
     original_text: str
     audience_mode: AudienceMode

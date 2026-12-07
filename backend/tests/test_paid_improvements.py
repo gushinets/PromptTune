@@ -339,6 +339,9 @@ async def test_paid_http_success_replay_history_conflict_and_auth(
     value = first.json()
     assert value["status"] == "succeeded"
     assert value["result"]["improved_text"] == "better result"
+    assert datetime.fromisoformat(value["finished_at"]) >= datetime.fromisoformat(
+        value["created_at"]
+    )
     replay = await paid_api.post("/v1/paid-improvements", json=payload)
     assert replay.json() == value
     assert mock_litellm.await_count == 1
@@ -972,6 +975,26 @@ async def test_existing_key_replays_before_nul_metadata_validation(quota_session
         quota_sessions, paid_owner, key, request(installation_id="device\x00replacement")
     )
     assert not fresh and replay.id == accepted.id
+
+
+@pytest.mark.parametrize("client_ts", ["1e400", "-1e400", "NaN"])
+async def test_nonfinite_client_timestamp_is_not_persisted(
+    paid_api, quota_sessions, mock_litellm, client_ts
+):
+    from app.db.models import PaidImprovement
+
+    payload = {**request().model_dump(), "idempotency_key": str(uuid4())}
+    body = json.dumps(payload).replace('"client_ts": null', f'"client_ts": {client_ts}')
+    response = await paid_api.post(
+        "/v1/paid-improvements", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 200
+    async with quota_sessions() as db:
+        operation = (await db.execute(select(PaidImprovement))).scalar_one()
+        assert "client_ts" not in operation.request
+    replay = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert replay.json() == response.json()
+    assert mock_litellm.await_count == 1
 
 
 async def test_compact_fence_cap_is_atomic_and_keeps_known_operations_available(

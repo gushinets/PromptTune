@@ -687,7 +687,34 @@ export const paidImprovements = {
       : "";
     const value = await call(`/v1/paid-improvements${query}`, auth.owner, epoch);
     if (!Array.isArray(value)) throw new ApiError(502, "Invalid paid history");
-    return value.map(parseOperation);
+    const operations = value.map(parseOperation);
+    const terminal = new Map(
+      operations
+        .filter((operation) => ["failed", "cancelled", "expired"].includes(operation.status))
+        .map((operation) => [operation.idempotency_key, operation]),
+    );
+    if (terminal.size) {
+      const prefix = `paid_operation_${await digest(auth.owner)}_`;
+      await withPortalAccountLock(async () => {
+        await credentialsUnlocked(epoch, auth.owner);
+        const journals = await browser.storage.local.get(null);
+        const retired: string[] = [];
+        for (const [key, value] of Object.entries(journals)) {
+          if (!key.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(key.slice(prefix.length))) continue;
+          const saved = value as Journal | undefined;
+          const operation = saved && terminal.get(saved.key);
+          if (
+            operation &&
+            (!saved?.operation ||
+              (saved.operation.operation_id === operation.operation_id &&
+                saved.operation.status !== "succeeded"))
+          )
+            retired.push(key);
+        }
+        if (retired.length) await browser.storage.local.remove(retired);
+      });
+    }
+    return operations;
   },
 
   async reopen(operationId: string, epoch: string): Promise<PaidOperation> {

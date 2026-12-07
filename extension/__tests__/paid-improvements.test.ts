@@ -772,6 +772,71 @@ it("acknowledges history delivery by owner and key even when the POST reply was 
   expect(keys[1]).not.toBe(key);
 });
 
+it.each(["failed", "cancelled", "expired", "compact cancellation"])(
+  "reconciles an abandoned journal with a confirmed %s history entry",
+  async (status) => {
+    network(async () => {
+      throw new TypeError("lost response");
+    });
+    await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("lost response");
+    const key = keys[0]!;
+    const storageKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
+    // Another owner's journal and an entry outside this page remain recoverable.
+    const otherOwnerKey = `paid_operation_${"f".repeat(64)}_${storageKey.slice(-64)}`;
+    const unlistedKey = `${storageKey.slice(0, -64)}${"f".repeat(64)}`;
+    local[otherOwnerKey] = structuredClone(local[storageKey]);
+    local[unlistedKey] = { key: "unlisted", request: req };
+    const confirmed =
+      status === "compact cancellation"
+        ? { ...operation(key, "cancelled"), original_text: "" }
+        : operation(key, status);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply([confirmed])));
+    expect(await paidImprovements.history("epoch-a")).toHaveLength(1);
+    expect(local[storageKey]).toBeUndefined();
+    expect(local[otherOwnerKey]).toBeDefined();
+    expect(local[unlistedKey]).toBeDefined();
+    network(async (nextKey) => reply(operation(nextKey)));
+    await apiClient.improve(req, undefined, "epoch-a");
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).not.toBe(key);
+  },
+);
+
+it.each([
+  "pending",
+  "succeeded",
+  "replacement",
+  "operation mismatch",
+  "saved success",
+  "owner changed",
+  "malformed page",
+])("keeps the journal when history contains %s", async (kind) => {
+  network(async () => {
+    throw new TypeError("lost response");
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("lost response");
+  const key = keys[0]!;
+  const storageKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
+  const saved = local[storageKey] as { key: string; operation?: ReturnType<typeof operation> };
+  if (kind === "replacement") saved.key = "new-key";
+  if (kind === "operation mismatch")
+    saved.operation = { ...operation(key, "pending"), operation_id: "different-op" };
+  if (kind === "saved success") saved.operation = operation(key);
+  const snapshot = structuredClone(local[storageKey]);
+  const status = ["pending", "succeeded"].includes(kind) ? kind : "failed";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      if (kind === "owner changed") local[AUTH_EPOCH_KEY] = "epoch-b";
+      return reply([operation(key, status), ...(kind === "malformed page" ? [{}] : [])]);
+    }),
+  );
+  if (["owner changed", "malformed page"].includes(kind))
+    await expect(paidImprovements.history("epoch-a")).rejects.toThrow();
+  else await paidImprovements.history("epoch-a");
+  expect(local[storageKey]).toEqual(snapshot);
+});
+
 it("waits for a cancelled flight to settle before starting an immediate retry", async () => {
   const controller = new AbortController();
   let entered!: () => void;

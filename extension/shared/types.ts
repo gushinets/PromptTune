@@ -60,6 +60,7 @@ export interface PaidOperation {
   allowance_id: string | null;
   status: "pending" | "succeeded" | "failed" | "cancelled" | "expired";
   created_at: string;
+  finished_at?: string | null;
   expires_at: string;
   original_text: string;
   audience_mode: AudienceMode;

@@ -1605,7 +1605,7 @@ function OptimizerApp({
           );
           setLastModel(result.model ?? null);
           setLastLatencyMs(result.latency_ms ?? null);
-          setResultCompletedAt(Date.parse(operation.created_at));
+          setResultCompletedAt(Date.parse(operation.finished_at ?? operation.created_at));
           setEditingOriginal(false);
           setSaveOnEditOnly(false);
           setSourceTabId(undefined);
