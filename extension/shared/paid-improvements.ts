@@ -483,6 +483,7 @@ async function runPaid(
       );
     signal?.throwIfAborted();
     const result = { ...operation.result };
+    result.completed_at = Date.parse(operation.finished_at ?? operation.created_at);
     delete result.rate_limit;
     // A receipt's stored quota belongs to its completion time, not this read.
     // An unavailable or expired package must not hide an already paid result.

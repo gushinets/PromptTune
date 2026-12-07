@@ -44,6 +44,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
+it.each([
+  { window: undefined, installationOnly: false, paid: false, verified: false },
+  { window: 21, installationOnly: false, paid: false, verified: true },
+  { window: 21, installationOnly: true, paid: false, verified: false },
+  { window: 21, installationOnly: false, paid: true, verified: false },
+])("marks paid capability absence only after a permitted lookup: %j", async (context) => {
+  const limits = vi.spyOn(apiClient, "limits").mockResolvedValue({
+    quota_source: context.paid ? "paid" : "installation",
+    per_day_remaining: 4,
+    per_day_total: 5,
+    per_minute_remaining: 4,
+    per_minute_total: 5,
+  });
+  const response = await handle(
+    {
+      type: "GET_LIMITS",
+      source_window_id: context.window,
+      installation_only: context.installationOnly,
+    },
+    sender,
+  );
+  expect(limits).toHaveBeenCalledWith(expect.any(String), {
+    allowPaid: context.window !== undefined && !context.installationOnly,
+  });
+  expect(response).toMatchObject({
+    type: "LIMITS_RESULT",
+    payload: { rate_limit: { paid_capability_absent: context.verified } },
+  });
+});
 it.each(["PAID_HISTORY", "PAID_REOPEN"])(
   "blocks %s before touching paid operations in private or unknown contexts",
   async (type) => {

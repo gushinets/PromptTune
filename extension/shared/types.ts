@@ -38,7 +38,7 @@ export interface ImproveRequest {
 export interface ImproveResponse {
   paid_receipt?: PaidReceipt;
   account_epoch?: string;
-  /** Extension receipt time of the successful generation, in milliseconds. */
+  /** Server completion time for paid work, otherwise extension receipt time, in milliseconds. */
   completed_at?: number;
   request_id: string;
   improved_text: string;
@@ -96,6 +96,8 @@ export interface PromptInputLimit {
 
 export interface RateLimitInfo {
   quota_source?: "installation" | "paid";
+  /** Background checked paid capability and confirmed installation fallback applies. */
+  paid_capability_absent?: boolean;
   pending_improvements?: number;
   exhausted?: boolean | null;
   email_bonus_outcome?: "awarded" | "already_claimed" | null;

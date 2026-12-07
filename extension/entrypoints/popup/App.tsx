@@ -318,6 +318,7 @@ function OptimizerApp({
     result?: ImproveResponse;
     history?: PaidHistoryReceipt;
     compactHistory?: CompactPaidHistoryDelivery;
+    committed?: boolean;
   } | null>(null);
   const [error, setError] = useState<ErrorInfo | null>(() =>
     selectionLaunchFailed ? { type: "generic", message: t.errorSelectionUnavailable } : null,
@@ -355,7 +356,7 @@ function OptimizerApp({
       if (source === "mutation") quotaMutationVersion.current += 1;
       const remaining = info.remaining ?? info.per_day_remaining;
       const refusal = pendingPaidRefusal.current;
-      if (refusal) {
+      if (refusal && (info.quota_source === "paid" || info.paid_capability_absent === true)) {
         const exhausted = isPeriodQuotaExhausted(info);
         const next: ErrorInfo | null =
           remaining > 0
@@ -500,6 +501,9 @@ function OptimizerApp({
   }, [refreshLibraryCount]);
 
   useEffect(() => {
+    let cancelled = false;
+    const revisionAtLoad = draftRevision.current;
+    setSessionDraftLoaded(false);
     Promise.all([
       // The global preference must not block restoration of a transferred draft.
       getAudienceMode().catch(() => null),
@@ -512,6 +516,7 @@ function OptimizerApp({
             : getPopupSessionDraft(viewMode === "popup", { independent: true }),
     ])
       .then(async ([mode, draft]) => {
+        if (cancelled) return;
         if (viewEpoch !== undefined && draft && (draft.accountEpoch ?? "") !== viewEpoch)
           draft = null;
         const resultMode =
@@ -519,34 +524,50 @@ function OptimizerApp({
             ? draft.result_context.mode
             : null;
         const restoredMode = draft?.audienceMode ?? mode ?? resultMode;
-        setAudienceModeState(restoredMode);
-
-        if (initialSelection || !draft) return;
+        if (initialSelection || !draft) {
+          setAudienceModeState(restoredMode);
+          return;
+        }
 
         const restoredPaidResult = extractImproveResponse({
           request_id: draft.lastRequestId,
           improved_text: draft.improved,
           paid_receipt: draft.paidReceipt,
         });
-        const restoredHistoryReceipt = await getPopupPaidHistoryReceipt(draft);
-        const compactHistory = restoredHistoryReceipt
-          ? await compactPopupPaidHistoryDelivery(draft)
-          : undefined;
-        pendingPaidDelivery.current = restoredHistoryReceipt
-          ? {
-              id: draft.lastRequestId!,
-              text: draft.improved,
-              history: restoredHistoryReceipt,
-              compactHistory,
-            }
-          : restoredPaidResult?.paid_receipt && draft.improved.trim()
+        let restoredHistoryReceipt: PaidHistoryReceipt | null = null;
+        let compactHistory: CompactPaidHistoryDelivery | undefined;
+        let verificationFailed = false;
+        try {
+          restoredHistoryReceipt = await getPopupPaidHistoryReceipt(draft);
+          compactHistory = restoredHistoryReceipt
+            ? await compactPopupPaidHistoryDelivery(draft)
+            : undefined;
+        } catch {
+          // Keep the committed content and receipt available for a later retry.
+          verificationFailed = true;
+        }
+        if (cancelled) return;
+        setAudienceModeState(restoredMode);
+        const committed = !initialDraft && !initialSelection && !isSelectionLaunch;
+        pendingPaidDelivery.current = verificationFailed
+          ? null
+          : restoredHistoryReceipt
             ? {
-                id: restoredPaidResult.request_id,
-                text: restoredPaidResult.improved_text,
-                result: restoredPaidResult,
+                id: draft.lastRequestId!,
+                text: draft.improved,
+                history: restoredHistoryReceipt,
+                compactHistory,
+                committed,
               }
-            : null;
-        setSaveOnEditOnly(draft.saveOnEditOnly ?? false);
+            : restoredPaidResult?.paid_receipt && draft.improved.trim()
+              ? {
+                  id: restoredPaidResult.request_id,
+                  text: restoredPaidResult.improved_text,
+                  result: restoredPaidResult,
+                  committed,
+                }
+              : null;
+        setSaveOnEditOnly(verificationFailed || (draft.saveOnEditOnly ?? false));
         if (draft.draftSessionId) setDraftSessionId(draft.draftSessionId);
         if (typeof draft.draftCreatedAt === "number") setDraftCreatedAt(draft.draftCreatedAt);
         setSourceTabId(draft.sourceTabId);
@@ -557,7 +578,7 @@ function OptimizerApp({
               ? { tabId: draft.sourceTabId, sessionId: draft.sourceSessionId }
               : undefined),
         );
-        setActiveTab(draft.activeTab);
+        if (draftRevision.current === revisionAtLoad) setActiveTab(draft.activeTab);
         setOriginal(draft.original);
         setImproved(draft.improved);
         const [requestMode, requestGoal] = draft.lastRequestContextKey?.split("|") ?? [];
@@ -588,9 +609,13 @@ function OptimizerApp({
         }
       })
       .finally(() => {
+        if (cancelled) return;
         setSessionDraftLoaded(true);
         setModeReady(true);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [initialSelection, initialDraft, viewMode, isSelectionLaunch, viewEpoch]);
 
   useEffect(() => {
@@ -732,17 +757,18 @@ function OptimizerApp({
   );
 
   useEffect(() => {
-    if (!sessionDraftLoaded || saveOnEditOnly) return;
+    if (!sessionDraftLoaded) return;
+    const delivery = pendingPaidDelivery.current;
+    if (saveOnEditOnly && !delivery?.committed) return;
     // An unsuccessful selection launch must not become a newer blank restore candidate.
     if (!maySaveSelectionDraftRef.current) {
       if (!sessionDraft.original && !sessionDraft.improved) return;
       maySaveSelectionDraftRef.current = true;
     }
     let active = true;
-    const delivery = pendingPaidDelivery.current;
     void (async () => {
       try {
-        if (!(await setPopupSessionDraft(sessionDraft))) return;
+        if (!saveOnEditOnly && !(await setPopupSessionDraft(sessionDraft))) return;
       } catch {
         return;
       }

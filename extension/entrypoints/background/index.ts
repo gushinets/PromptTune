@@ -913,7 +913,7 @@ export default defineBackground(() => {
             await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
             controller.signal.throwIfAborted();
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
-            result.completed_at = Date.now();
+            result.completed_at ??= Date.now();
             if (typeof result.latency_ms !== "number") {
               result.latency_ms = Date.now() - startedAt;
             }
@@ -1008,12 +1008,18 @@ export default defineBackground(() => {
           await preparePortalView();
           await registerInstallation();
           const installationId = await getInstallationId();
-          const rate_limit = await apiClient.limits(installationId, {
-            allowPaid:
-              msg.installation_only !== true &&
-              (await allowsPaidWork(sender, msg.source_window_id)),
-          });
-          return { type: "LIMITS_RESULT", payload: { rate_limit } };
+          const allowPaid =
+            msg.installation_only !== true && (await allowsPaidWork(sender, msg.source_window_id));
+          const rate_limit = await apiClient.limits(installationId, { allowPaid });
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                ...rate_limit,
+                paid_capability_absent: allowPaid && rate_limit.quota_source === "installation",
+              },
+            },
+          };
         } catch (error) {
           return serializeBackgroundError(error, "LIMITS_ERROR");
         }

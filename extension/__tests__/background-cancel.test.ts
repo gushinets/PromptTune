@@ -1,3 +1,4 @@
+import { apiClient } from "@shared/api-client";
 import { withPortalAccountLock } from "@shared/portal-session";
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -590,5 +591,35 @@ it.each([false, true])(
       account_epoch: "guest",
     });
     if (supplied) expect(browser.tabs.query).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { completed_at: 1796515320000, expected: 1796515320000 },
+  { completed_at: undefined, expected: 1796601600000 },
+])(
+  "uses generation time for background results with local fallback ($completed_at)",
+  async ({ completed_at, expected }) => {
+    vi.spyOn(Date, "now").mockReturnValue(1796601600000);
+    vi.spyOn(apiClient, "improve").mockResolvedValue({
+      request_id: "old-operation",
+      improved_text: "saved paid result",
+      completed_at,
+    });
+    global.fetch = vi.fn().mockImplementation(async (url) => {
+      if (String(url).endsWith("/v1/config"))
+        return new Response(JSON.stringify({ prompt_input_max_chars: 30000 }));
+      return new Response("{}");
+    });
+    try {
+      expect(
+        await handle({ type: "IMPROVE_REQUEST", payload: { text: "original" } }),
+      ).toMatchObject({
+        type: "IMPROVE_RESULT",
+        payload: { completed_at: expected },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
   },
 );

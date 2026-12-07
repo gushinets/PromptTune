@@ -391,6 +391,33 @@ it("polls the same pending operation and only returns the saved result", async (
   expect(keys).toHaveLength(1);
 });
 
+it.each([
+  { finished_at: "2026-12-06T00:02:00Z", expected: 1796515320000 },
+  { finished_at: null, expected: 1796515200000 },
+])(
+  "preserves server completion time across paid receipt replay ($finished_at)",
+  async ({ finished_at, expected }) => {
+    const savedOperation = (key: string) => ({ ...operation(key), finished_at });
+    network(async (key) => reply(savedOperation(key)));
+    const previous = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (new URL(url).pathname === "/v1/paid-improvements/op-one")
+          return reply(savedOperation(keys[0]!));
+        return previous(url, init);
+      }),
+    );
+
+    const first = await apiClient.improve(req, undefined, "epoch-a");
+    const replay = await apiClient.improve(req, undefined, "epoch-a");
+
+    expect(first.completed_at).toBe(expected);
+    expect(replay.completed_at).toBe(expected);
+    expect(keys).toHaveLength(1);
+  },
+);
+
 it("keeps a terminal receipt until the caller acknowledges delivery", async () => {
   network(async (key) => reply(operation(key)));
   await apiClient.improve(req, undefined, "epoch-a");
