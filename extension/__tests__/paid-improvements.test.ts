@@ -1429,8 +1429,6 @@ it.each([false, true])(
       },
       sender,
     );
-    client.disconnect();
-    await Promise.resolve();
     if (existing) {
       const journalKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
       await paidImprovements.acknowledge(
@@ -1477,8 +1475,18 @@ it.each([false, true])(
     );
     try {
       await entered.promise;
-      expect(
-        await handle(
+      await handle(
+        {
+          type: "CANCEL_IMPROVE",
+          source_window_id: 21,
+          payload: { client_request_id: "old-window-wait", cancel_paid: true },
+        },
+        sender,
+      );
+      client.disconnect();
+      await Promise.resolve();
+      await expect(
+        handle(
           {
             type: "IMPROVE_REQUEST",
             source_window_id: 21,
@@ -1491,7 +1499,7 @@ it.each([false, true])(
           },
           sender,
         ),
-      ).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+      ).rejects.toThrow("owner unavailable");
       expect(cancellations).toEqual(existing ? [originalKey] : []);
     } finally {
       finish.resolve();

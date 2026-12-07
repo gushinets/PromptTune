@@ -17,10 +17,12 @@ export function AccountControl({
   disabled = false,
   epoch,
   onOpenPaid,
+  onOpenPaidIntent,
 }: {
   disabled?: boolean;
   epoch?: string;
   onOpenPaid?: (operation: PaidOperation) => void;
+  onOpenPaidIntent?: () => () => boolean;
 }) {
   const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
@@ -182,6 +184,7 @@ export function AccountControl({
           epoch={epoch}
           disabled={disabled || busy || status.pending}
           onOpen={onOpenPaid}
+          onOpenIntent={onOpenPaidIntent}
         />
       )}
     </div>

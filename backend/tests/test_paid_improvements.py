@@ -1,6 +1,7 @@
 """Real PostgreSQL concurrency and recovery checks for purchased improvements."""
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -147,18 +148,41 @@ async def test_balance_refresh_updates_quantity_for_pending_completion(
         )
 
 
-async def test_new_key_cancellation_rejects_oversized_text_without_tombstone(
-    quota_sessions, paid_owner, monkeypatch
+@pytest.mark.parametrize(
+    "text", ["ok", "four", "private prompt " * 20000], ids=["valid", "oversized", "large"]
+)
+async def test_new_key_cancellation_stores_compact_tombstone_and_replays_original_input(
+    paid_api, quota_sessions, paid_owner, monkeypatch, mock_litellm, text
 ):
-    from app.db.models import PaidImprovement
-    from app.services.paid_improvements import PaidImprovementService
+    from app.db.models import PaidAllowance, PaidImprovement
 
     monkeypatch.setattr(settings, "prompt_input_max_chars", 3)
+    payload = {
+        **request(text).model_dump(),
+        "audience_mode": "content",
+        "goal": "email",
+        "idempotency_key": str(uuid4()),
+    }
+    response = await paid_api.post("/v1/paid-improvements/cancel", json=payload)
+    assert response.status_code == 200
+    value = response.json()
+    assert value["status"] == "cancelled" and value["original_text"] == ""
+    assert (value["audience_mode"], value["goal"]) == ("content", "email")
     async with quota_sessions() as db:
-        with pytest.raises(HTTPException) as error:
-            await PaidImprovementService(db).cancel_key(paid_owner, str(uuid4()), request("four"))
-        assert error.value.status_code == 422
-        assert (await db.execute(select(PaidImprovement))).scalars().all() == []
+        operation = (await db.execute(select(PaidImprovement))).scalar_one()
+        assert operation.bucket_id is None and operation.result is None
+        assert operation.request["text"] == ""
+        assert len(json.dumps(operation.request)) < 128
+        assert (await db.execute(select(PaidAllowance))).scalars().all() == []
+    replay = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert replay.status_code == 200 and replay.json() == value
+    assert (await paid_api.get("/v1/paid-improvements")).json() == [value]
+    assert (await paid_api.get(f"/v1/paid-improvements/{value['operation_id']}")).json() == value
+    assert (await paid_api.post("/v1/paid-improvements/cancel", json=payload)).json() == value
+    for path in ("/v1/paid-improvements", "/v1/paid-improvements/cancel"):
+        conflict = await paid_api.post(path, json={**payload, "text": "changed"})
+        assert conflict.status_code == 409
+    assert mock_litellm.await_count == 0
 
 
 async def test_existing_key_cancellation_survives_input_limit_reduction(
@@ -550,6 +574,52 @@ async def test_key_cancellation_fences_request_still_fetching_authority(
         assert not fresh and operation.status == "cancelled"
         async with quota_sessions() as db:
             assert (await db.execute(select(PaidAllowance))).scalars().all() == []
+    finally:
+        resume.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_cancel_during_portal_fetch_survives_rolling_text_limit_decrease(
+    paid_api, quota_sessions, paid_owner, monkeypatch, mock_litellm
+):
+    from app.db.models import PaidAllowance, PaidImprovement
+    from app.services import portal_access
+
+    text = "private prompt " * 100
+    monkeypatch.setattr(settings, "prompt_input_max_chars", len(text))
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original = portal_access.fetch_snapshot
+
+    async def delayed(identity):
+        value = await original(identity)
+        entered.set()
+        await resume.wait()
+        return value
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", delayed)
+    payload = {**request(text).model_dump(), "idempotency_key": str(uuid4())}
+    pending = asyncio.create_task(paid_api.post("/v1/paid-improvements", json=payload))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        monkeypatch.setattr(settings, "prompt_input_max_chars", 3)
+        cancelled = await paid_api.post("/v1/paid-improvements/cancel", json=payload)
+        assert cancelled.status_code == 200
+        value = cancelled.json()
+        assert value["status"] == "cancelled" and value["original_text"] == ""
+        # Observe the committed fence before the old instance resumes admission.
+        async with quota_sessions() as db:
+            operation = (await db.execute(select(PaidImprovement))).scalar_one()
+            assert operation.status == "cancelled" and operation.request["text"] == ""
+            assert len(json.dumps(operation.request)) < 128
+            assert operation.bucket_id is None
+            assert (await db.execute(select(PaidAllowance))).scalars().all() == []
+        resume.set()
+        late = await asyncio.wait_for(pending, 5)
+        assert late.status_code == 200 and late.json() == value
+        async with quota_sessions() as db:
+            assert (await db.execute(select(PaidAllowance))).scalars().all() == []
+        assert mock_litellm.await_count == 0
     finally:
         resume.set()
         pending.cancel()

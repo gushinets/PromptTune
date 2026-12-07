@@ -253,7 +253,8 @@ even when its operation cache is absent or still pending.
 Account epoch and verified owner checks surround network/storage boundaries.
 History reopening acknowledges delivery with `ACK_PAID_HISTORY` only after the
 editor commits and persists the matching result draft. History controls and their
-open callback stay disabled until initial draft restoration finishes. Matching uses the verified owner and original
+open callback stay disabled until initial draft restoration finishes. A history
+response cannot replace edits made after its opening request began. Matching uses the verified owner and original
 input/context plus idempotency key, so a journal whose first POST response was
 lost can be reconciled even without a saved operation ID. A known mismatched ID
 or key never retires another journal. Native insertion waits for controlled
@@ -294,8 +295,8 @@ quota is omitted and may be refreshed independently. Enrichment has its own
 two-second deadline, combined with the caller's abort signal and racing the
 entire lookup, so a stalled transport cannot hold a paid result indefinitely.
 The explicit Cancel action requests a server cancellation fence with a separate
-bounded request; it closes its owner port after dispatching the cancellation
-signal. Lost connections and document closure alone remain unknown outcomes.
+bounded request; the view keeps its owner port until its source-bound
+cancellation task settles. Lost connections and document closure alone remain unknown outcomes.
 If the cancellation cannot be confirmed, the journal retains the original key.
 An explicit cancellation made while a retry waits for a disconnected flight
 waits for that flight's cleanup and fences its captured original journal key.
@@ -304,32 +305,37 @@ still does not assert server cancellation. The background binds an existing
 owner/input journal before configuration lookup so explicit Cancel during that
 preflight also fences the captured original key. Explicit Cancel received before
 the toolbar submits its window-resolved request remains attached to the
-registered request owner, including after port disconnect. Owner registration
+registered request owner while the source-bound cancellation is dispatched. Owner registration
 includes normalized input, mode, goal and account epoch. It immediately queues
 an atomic local snapshot under the account lock, holding it through authority
 reads, input hashing and journal lookup. A missing journal is captured as a
 permanent no-op; later work cannot become that cancellation's target. The owner
 ready message does not wait for snapshot completion or hosting-window lookup.
 Snapshot failure is retained safely rather than replaced by a later lookup.
-A delayed matching submission validates sender, input/context and epoch, then
-cancels only the captured operation in a verified normal context and exits before
-model execution. If Cancel arrives before the ready acknowledgement is processed,
-the view keeps the owner port alive, repeats Cancel after READY and still sends
-the original matching request to consume the captured cancellation and release
-its owner slot. Unconfirmed cancellation transport suppresses that submission
-instead of risking normal work. Older claims without input metadata cannot late-bind an explicit
-Cancel to a new journal. Ordinary closure does not retain a server-cancellation intent. Owner
-registrations are capped at 128; capacity rejects new claims instead of evicting
-an outstanding explicit cancellation. Later retries share the same
+A normal matching submission validates sender, input/context and epoch before
+paid work. Explicit Cancel first aborts the registered request locally, then the
+view resolves its hosting window and sends a source-bound cancellation after
+READY. The background verifies normal context and executes the captured target
+without requiring a future Improve submission or a successful reply to the view.
+Its callback continues independently if the port closes. Disconnect always frees
+the registered owner; a late owned submission cannot start model work after its
+owner is gone. Unknown/private context never executes a paid cancellation
+snapshot, and ordinary closure alone does not assert server cancellation.
+Owner registrations are capped at 128 as an active-ownership guard, with no
+permanent disconnected cancellation entries. Later retries share the same
 cancellation barrier. Cancellation promises coalesce only for the same captured
 idempotency key (or pre-journal flight); retries wait for every outstanding
 fence for that logical input. Cancel during post-cleanup credential validation
 still targets the captured old operation, rather than a replacement flight.
 Cancellation of an existing owner/key operation bypasses the current new-work
 text limit, so an accepted request remains cancellable after a limit reduction.
-A previously unseen cancellation key must pass the current text-length limit
-before it can create a pre-admission tombstone. No oversized new history row is
-persisted by that path.
+A pre-admission cancellation also fences a POST that passed an older replica's
+text limit and is still waiting for Portal authority. Such new tombstones retain
+only owner/key, the original request fingerprint and bounded terminal metadata;
+they never persist the submitted prompt. Oversized cancellation input therefore
+cannot create oversized history rows. Fingerprint comparison still rejects a
+same-key request with different input, and delayed matching admission observes
+the terminal cancellation before reserving or calling the model.
 
 A definitive package absence/disabled capability or exhaustion refusal may
 return `detail.code=paid_admission_refused`, `key_retired=true` and the matching

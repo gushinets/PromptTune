@@ -7,10 +7,12 @@ export function PaidHistory({
   epoch,
   disabled = false,
   onOpen,
+  onOpenIntent,
 }: {
   epoch: string;
   disabled?: boolean;
   onOpen: (operation: PaidOperation) => void;
+  onOpenIntent?: () => () => boolean;
 }) {
   const t = useT();
   const [operations, setOperations] = useState<PaidOperation[] | null>(null);
@@ -39,6 +41,7 @@ export function PaidHistory({
   }, [disabled, invalidate]);
 
   const load = async (operationId?: string, more = false) => {
+    const isOpenCurrent = operationId ? onOpenIntent?.() : undefined;
     const ticket = ++revision.current;
     setBusy(true);
     setFailed(false);
@@ -70,6 +73,7 @@ export function PaidHistory({
       if (operationId) {
         if (response.operation?.status !== "succeeded" || !response.operation.result)
           throw new Error("Result unavailable");
+        if (isOpenCurrent && !isOpenCurrent()) return;
         onOpen(response.operation);
         setOperations(null);
       } else {

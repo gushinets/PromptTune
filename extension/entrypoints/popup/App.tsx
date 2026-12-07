@@ -308,7 +308,8 @@ function OptimizerApp({
   const [editingOriginal, setEditingOriginal] = useState(false);
   const activeRequestRef = useRef<string | null>(null);
   const activeOwnerRef = useRef<ImproveOwner | null>(null);
-  const explicitCancellations = useRef(new Map<string, Promise<boolean>>());
+  const explicitCancellations = useRef(new Map<string, Promise<unknown>>());
+  const draftRevision = useRef(0);
   const pendingPaidDelivery = useRef<{
     id: string;
     text: string;
@@ -1047,6 +1048,7 @@ function OptimizerApp({
       !!lastRequestContextKey &&
       lastRequestContextKey === currentRequestContextKey;
 
+    draftRevision.current++;
     const requestKey = crypto.randomUUID();
     activeRequestRef.current = requestKey;
     setProcessingContext({ mode: audienceMode, goal });
@@ -1088,23 +1090,15 @@ function OptimizerApp({
       await owner.ready;
       const cancellation = explicitCancellations.current.get(requestKey);
       if (activeRequestRef.current !== requestKey && !cancellation) return;
-      // Explicit cancellation still consumes the registered owner and its captured
-      // paid recovery target. Keep the port alive until that matching request settles.
+      // Cancellation owns its source-verified cleanup, independently of dispatching
+      // an improvement. Never submit the captured prompt after an explicit Cancel.
       if (cancellation) {
-        if (!(await cancellation)) return;
-        // The first Cancel may have arrived before the port claim was registered.
-        // READY guarantees the repeated cancellation addresses this exact owner.
-        const canceled = (await browser.runtime.sendMessage({
-          type: "CANCEL_IMPROVE",
-          payload: { client_request_id: requestKey, cancel_paid: true },
-        })) as { canceled?: boolean } | undefined;
-        if (canceled?.canceled !== true) return;
+        await cancellation;
+        return;
       }
       submitted = true;
-      if (!cancellation) {
-        setSaveOnEditOnly(false);
-        setEditingOriginal(false);
-      }
+      setSaveOnEditOnly(false);
+      setEditingOriginal(false);
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
       const response = await sendViewMessage({
         type: "IMPROVE_REQUEST",
@@ -1183,6 +1177,9 @@ function OptimizerApp({
         );
       }
     } finally {
+      // A raw abort can finish an already-submitted request before the verified
+      // cleanup obtains its hosting window. Retain ownership until that task settles.
+      await explicitCancellations.current.get(requestKey);
       explicitCancellations.current.delete(requestKey);
       owner?.close();
       if (activeOwnerRef.current === owner) activeOwnerRef.current = null;
@@ -1230,15 +1227,21 @@ function OptimizerApp({
     setEditingOriginal(true);
     setError(null);
     if (requestKey) {
-      const cancellation = browser.runtime
+      // Abort immediately even while READY or the hosting-window lookup is pending.
+      // A lost fast-abort acknowledgement must not suppress verified paid cleanup.
+      void browser.runtime
         .sendMessage({
           type: "CANCEL_IMPROVE",
           payload: { client_request_id: requestKey, cancel_paid: true },
         })
-        .then(
-          () => true,
-          () => false,
-        );
+        .catch(() => undefined);
+      const cancellation = (async () => {
+        if (owner) await owner.ready;
+        return sendViewMessage({
+          type: "CANCEL_IMPROVE",
+          payload: { client_request_id: requestKey, cancel_paid: true },
+        });
+      })().catch(() => undefined);
       explicitCancellations.current.set(requestKey, cancellation);
     } else owner?.close();
   }, []);
@@ -1278,6 +1281,7 @@ function OptimizerApp({
 
   const handleNew = useCallback(() => {
     if (layoutTransitionRef.current) return;
+    draftRevision.current++;
     setSaveOnEditOnly(false);
     // New in the side panel follows the active tab; a standalone window keeps its launch target.
     setSourceTabId(undefined);
@@ -1372,6 +1376,7 @@ function OptimizerApp({
   const handleGoalChange = useCallback((nextGoal: ImproveGoal) => {
     if (layoutTransitionRef.current) return;
     setSaveOnEditOnly(false);
+    draftRevision.current++;
     setGoalIsUserSelected(true);
     setGoal(nextGoal);
   }, []);
@@ -1379,6 +1384,7 @@ function OptimizerApp({
   const handleModeSelection = useCallback(
     async (mode: AudienceMode) => {
       if (layoutTransitionRef.current || mode === audienceMode) return;
+      draftRevision.current++;
       setSaveOnEditOnly(false);
       setGoalIsUserSelected(false);
       setAudienceModeState(mode);
@@ -1510,6 +1516,10 @@ function OptimizerApp({
       <AccountControl
         disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
+        onOpenPaidIntent={() => {
+          const revision = draftRevision.current;
+          return () => revision === draftRevision.current;
+        }}
         onOpenPaid={(operation) => {
           if (
             !sessionDraftLoaded ||
@@ -1636,6 +1646,7 @@ function OptimizerApp({
                   onOriginalChange={(text) => {
                     if (layoutTransitionRef.current) return;
                     setSaveOnEditOnly(false);
+                    draftRevision.current++;
                     setOriginal(text);
                     setEditingOriginal(true);
                     if (error?.message === t.errorInputTooLong(promptInputMaxChars)) setError(null);

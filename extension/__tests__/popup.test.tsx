@@ -191,64 +191,127 @@ describe("App", () => {
     );
   });
 
-  it.each(["before READY", "before READY continuation", "failed cancellation"])(
-    "handles owner registration during explicit cancellation: %s",
-    async (timing) => {
-      await act(async () => root.render(<App />));
-      await flushEffects();
-      await setOriginalPrompt(container, "captured prompt");
-      const { client, server } = createPortPair();
-      let registration!: { client_request_id: string; recovery_input: { text: string } };
-      server.onMessage.addListener((message) => {
-        registration = message as typeof registration;
-      });
-      vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
-      await act(async () => getImproveButton(container).click());
-      expect(registration.recovery_input.text).toBe("captured prompt");
-      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
-      const events: string[] = [];
-      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
-        const { type, payload } = message as {
-          type: string;
-          payload?: { client_request_id: string; text?: string };
-        };
-        if (type === "CANCEL_IMPROVE") {
-          events.push("cancel");
-          if (timing === "failed cancellation") throw new Error("message unavailable");
-          return { canceled: true };
-        }
-        if (type === "IMPROVE_REQUEST") {
-          events.push("consume cancellation");
-          expect(payload?.client_request_id).toBe(registration.client_request_id);
-          expect(payload?.text).toBe("captured prompt");
-          return { type: "IMPROVE_ERROR", error: { kind: "abort", message: "cancelled" } };
-        }
-        return normal(message);
-      });
-      if (timing !== "before READY continuation") {
-        await act(async () => findButton(container, "Cancel").click());
-        expect(client.disconnect).not.toHaveBeenCalled();
-        await setOriginalPrompt(container, "newer prompt");
-        await act(async () =>
-          server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
-        );
-      } else {
-        client.onMessage.addListener(() => findButton(container, "Cancel").click());
-        await act(async () =>
-          server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
-        );
+  it.each([
+    "before READY",
+    "before READY continuation",
+    "lost raw acknowledgement",
+    "lost verified acknowledgement",
+  ])("handles owner registration during explicit cancellation: %s", async (timing) => {
+    vi.mocked(browser.windows.getCurrent).mockResolvedValue({
+      id: 7,
+      incognito: false,
+      focused: true,
+      alwaysOnTop: false,
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "captured prompt");
+    const { client, server } = createPortPair();
+    let registration!: { client_request_id: string; recovery_input: { text: string } };
+    server.onMessage.addListener((message) => {
+      registration = message as typeof registration;
+    });
+    vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+    await act(async () => getImproveButton(container).click());
+    expect(registration.recovery_input.text).toBe("captured prompt");
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    const events: string[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type, source_window_id } = message as {
+        type: string;
+        source_window_id?: number;
+      };
+      if (type === "CANCEL_IMPROVE") {
+        events.push(source_window_id === undefined ? "raw abort" : "verified cancel");
+        if (timing === "lost raw acknowledgement" && source_window_id === undefined)
+          throw new Error("message unavailable");
+        if (timing === "lost verified acknowledgement" && source_window_id !== undefined)
+          throw new Error("message unavailable");
+        return { canceled: true };
       }
-      await flushEffects();
-      expect(events).toEqual(
-        timing === "failed cancellation"
-          ? ["cancel"]
-          : ["cancel", "cancel", "consume cancellation"],
+      if (type === "IMPROVE_REQUEST") {
+        events.push("unexpected submission");
+        return { type: "IMPROVE_ERROR", error: { kind: "abort", message: "cancelled" } };
+      }
+      return normal(message);
+    });
+    if (timing !== "before READY continuation") {
+      await act(async () => findButton(container, "Cancel").click());
+      expect(client.disconnect).not.toHaveBeenCalled();
+      await setOriginalPrompt(container, "newer prompt");
+      await act(async () =>
+        server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
       );
-      expect(client.disconnect).toHaveBeenCalledTimes(1);
-      expect(container.querySelector(".error-toast")).toBeNull();
-      expect(getImproveButton(container).disabled).toBe(false);
-    },
-  );
+    } else {
+      client.onMessage.addListener(() => findButton(container, "Cancel").click());
+      await act(async () =>
+        server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
+      );
+    }
+    await flushEffects();
+    expect(events).toEqual(["raw abort", "verified cancel"]);
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".error-toast")).toBeNull();
+    expect(getImproveButton(container).disabled).toBe(false);
+  });
+
+  it("keeps the submitted owner alive until source-verified cancellation finishes", async () => {
+    vi.mocked(browser.windows.getCurrent).mockResolvedValue({
+      id: 7,
+      incognito: false,
+      focused: true,
+      alwaysOnTop: false,
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "captured prompt");
+    const { client, server } = createPortPair();
+    server.onMessage.addListener((message) => {
+      server.postMessage({
+        ready: true,
+        client_request_id: (message as { client_request_id: string }).client_request_id,
+      });
+    });
+    vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+    let completeImprove!: (value: unknown) => void;
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type, source_window_id } = message as { type: string; source_window_id?: number };
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          completeImprove = resolve;
+        });
+      if (type === "CANCEL_IMPROVE") {
+        if (source_window_id === undefined)
+          completeImprove({
+            type: "IMPROVE_ERROR",
+            error: { kind: "abort", message: "cancelled" },
+          });
+        return { canceled: true };
+      }
+      return normal(message);
+    });
+    await act(async () => getImproveButton(container).click());
+    let releaseWindow!: () => void;
+    vi.mocked(browser.windows.getCurrent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseWindow = () =>
+            resolve({ id: 7, incognito: false, focused: true, alwaysOnTop: false });
+        }),
+    );
+    await act(async () => findButton(container, "Cancel").click());
+    await flushEffects();
+    expect(client.disconnect).not.toHaveBeenCalled();
+    await act(async () => releaseWindow());
+    await flushEffects();
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+      type: "CANCEL_IMPROVE",
+      source_window_id: 7,
+      payload: { client_request_id: expect.any(String), cancel_paid: true },
+    });
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+  });
 
   it("describes available paid improvements without free monthly renewal copy", async () => {
     const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
@@ -726,6 +789,31 @@ describe("App", () => {
     await act(async () => findButton(container, "Paid improvement history").click());
     return saved;
   }
+
+  it("keeps a newer saved draft when a delayed history reopen completes", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const saved = await mountPaidHistory(() => pending);
+    await act(async () => findButton(container, "history prompt").click());
+    await setOriginalPrompt(container, "newer saved draft");
+    await flushEffects();
+    await act(async () => release({ operation: saved, account_epoch: "" }));
+    await flushEffects();
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "newer saved draft",
+    );
+    expect(container.querySelector(".improved-textarea")).toBeNull();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+    const writes = vi.mocked(browser.storage.local.set).mock.calls;
+    expect(writes.some(([value]) => JSON.stringify(value).includes("newer saved draft"))).toBe(
+      true,
+    );
+    expect(JSON.stringify(writes.at(-1))).not.toContain("history result");
+  });
 
   it("preserves a reopened operation's saved goal across a mode change", async () => {
     const saved = await mountPaidHistory();

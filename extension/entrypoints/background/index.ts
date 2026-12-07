@@ -86,10 +86,10 @@ export default defineBackground(() => {
     started: boolean;
     sender?: MessageSender;
     recoveryInput?: ImproveOwnerInput;
+    cancellation?: Promise<void>;
     recoverySnapshot?: Promise<{ cancel: () => Promise<void> } | { error: unknown }>;
   };
-  // Refuse new ownership at capacity rather than evict an explicit cancellation
-  // before its delayed submission can identify and fence the recovery journal.
+  // Live ports own bounded admission slots; disconnect always frees their slot.
   const requestOwners = new Map<string, RequestOwner>();
   const isExplicitlyCancelled = (owner: RequestOwner) =>
     owner.controller.signal.aborted &&
@@ -118,9 +118,6 @@ export default defineBackground(() => {
       const owner = requestOwners.get(requestId);
       if (!owner || owner !== portOwner) return;
       owner.controller.abort();
-      // A toolbar message may still be waiting for its hosting window. Keep only
-      // an explicit Cancel long enough to bind that delayed request's journal.
-      if (!owner.started && isExplicitlyCancelled(owner)) return;
       requestOwners.delete(requestId);
     });
     port.onMessage.addListener((raw: unknown) => {
@@ -711,10 +708,36 @@ export default defineBackground(() => {
               ? new DOMException(USER_CANCELLED_IMPROVEMENT, "AbortError")
               : undefined,
           );
-        if (msg.payload.cancel_paid)
-          await pendingPaidCancellations
-            .get(msg.payload.client_request_id)?.()
-            .catch(() => undefined);
+        const activeCancel = pendingPaidCancellations.get(msg.payload.client_request_id);
+        if (
+          msg.payload.cancel_paid &&
+          (activeCancel || (await allowsPaidWork(sender, msg.source_window_id)))
+        ) {
+          // Capture the owner in this handler: the popup may disappear while its
+          // exact recovery target is being cancelled. Never rediscover a target.
+          if (owner) {
+            owner.cancellation ??= (async () => {
+              try {
+                if (owner.recoveryInput)
+                  await assertAccountEpoch(owner.recoveryInput.account_epoch);
+                if (activeCancel) await activeCancel();
+                else if (owner.recoverySnapshot) {
+                  const snapshot = await owner.recoverySnapshot;
+                  if ("error" in snapshot) throw snapshot.error;
+                  await snapshot.cancel();
+                }
+              } catch {
+                // Unknown outcomes retain the journal for later recovery.
+              } finally {
+                if (!owner.started && requestOwners.get(msg.payload.client_request_id) === owner)
+                  requestOwners.delete(msg.payload.client_request_id);
+              }
+            })();
+            await owner.cancellation;
+          } else {
+            await activeCancel?.().catch(() => undefined);
+          }
+        }
         return { canceled: true };
       }
 
@@ -764,7 +787,7 @@ export default defineBackground(() => {
                 owner.recoveryInput.text !== msg.payload.text.trim() ||
                 owner.recoveryInput.audience_mode !== (msg.payload.audience_mode ?? "ai") ||
                 owner.recoveryInput.goal !== (msg.payload.goal ?? "general"))) ||
-            (owner.controller.signal.aborted && !isExplicitlyCancelled(owner)))
+            owner.controller.signal.aborted)
         )
           throw new Error("Improve request owner unavailable");
         if (owner) owner.started = true;
@@ -784,7 +807,7 @@ export default defineBackground(() => {
               cancel = snapshot.cancel;
             } else if (owner && isExplicitlyCancelled(owner)) {
               // An old protocol claim supplied no original target. Never let a
-              // retained Cancel discover and cancel a newer operation now.
+              // cancelled claim discover and cancel a newer operation now.
               cancel = async () => {};
             } else {
               cancel = await paidImprovements.bindRecoveryCancellation(

@@ -56,7 +56,11 @@ export type Message =
         };
       };
     }
-  | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string; cancel_paid?: boolean } }
+  | {
+      type: "CANCEL_IMPROVE";
+      source_window_id?: number;
+      payload: { client_request_id: string; cancel_paid?: boolean };
+    }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
   | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }

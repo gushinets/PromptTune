@@ -330,7 +330,11 @@ class PaidImprovementService:
             if existing is not None:
                 self._replay(existing, fingerprint)
                 return await self.cancel(identity, existing.id)
-            validate_improve_text_length(req.text)
+            # Admission may already have validated this request on an instance
+            # with a higher input limit. Cancellation must still fence that POST.
+            # Keep its original fingerprint, but retain no unadmitted prompt text
+            # or client metadata in unmetered history.
+            mode, goal = normalize_goal_selection(req.audience_mode, req.goal)
             operation = PaidImprovement(
                 id=str(uuid.uuid4()),
                 **identity.as_dict(),
@@ -338,7 +342,7 @@ class PaidImprovementService:
                 fingerprint=fingerprint,
                 bucket_id=None,
                 allowance_id=None,
-                request=req.model_dump(),
+                request={"text": "", "audience_mode": mode, "goal": goal},
                 status="cancelled",
                 expires_at=now,
                 finished_at=now,
