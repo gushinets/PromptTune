@@ -434,3 +434,95 @@ it.each(["account-a", "account-b"])(
     }
   },
 );
+
+it.each(["committed", "delayed", "failed"])(
+  "acknowledges a quota-window paid result only after its matching draft is %s",
+  async (mode) => {
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "last-key",
+      operation_id: "paid-last",
+    };
+    vi.mocked(browser.runtime.sendMessage).mockResolvedValue({ ok: true });
+    await openQuotaWindow(
+      "Original",
+      {
+        request_id: "paid-last",
+        improved_text: "Paid last result",
+        paid_receipt: receipt,
+        rate_limit: quota,
+      },
+      { id: 42, incognito: false } as never,
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+    const options = vi.mocked(browser.windows.create).mock.calls.at(-1)![0]!;
+    const session = await loadSelectionSession(
+      new URL(String(options.url), "https://extension.test").search,
+    );
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const write = vi.mocked(browser.storage.local.set).getMockImplementation()!;
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      if (
+        Object.values(values).some(
+          (value) => (value as { improved?: string })?.improved === "Paid last result",
+        )
+      ) {
+        if (mode === "failed") throw new Error("draft failed");
+        if (mode === "delayed") await gate;
+      }
+      return write(values);
+    });
+    const ack = () =>
+      vi
+        .mocked(browser.runtime.sendMessage)
+        .mock.calls.filter(([msg]) => (msg as { type: string }).type === "ACK_PAID_RESULT");
+    await act(async () => root.render(<App {...session} />));
+    expect((host.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "Paid last result",
+    );
+    if (mode !== "committed") expect(ack()).toHaveLength(0);
+    if (mode === "delayed") await act(async () => release());
+    if (mode !== "failed")
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+        type: "ACK_PAID_RESULT",
+        account_epoch: "",
+        receipt,
+      });
+  },
+);
+
+it("retains the paid receipt without acknowledging when quota-window creation fails", async () => {
+  const receipt = {
+    journal_key: "paid_operation_owner_input",
+    idempotency_key: "last-key",
+    operation_id: "paid-last",
+  };
+  vi.mocked(browser.windows.create).mockRejectedValueOnce(new Error("window unavailable"));
+  await expect(
+    openQuotaWindow(
+      "Original",
+      {
+        request_id: "paid-last",
+        improved_text: "Paid last result",
+        paid_receipt: receipt,
+        rate_limit: quota,
+      },
+      { id: 42, incognito: false } as never,
+    ),
+  ).rejects.toThrow("window unavailable");
+  expect(Object.values(state)).toContainEqual(
+    expect.objectContaining({
+      paidReceipt: receipt,
+      lastRequestId: "paid-last",
+      improved: "Paid last result",
+    }),
+  );
+  expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+    expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+  );
+});

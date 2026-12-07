@@ -363,18 +363,36 @@ function OptimizerApp({
     },
     [],
   );
-  const recoverQuota = useCallback(() => {
-    const isCurrent = startQuotaLookup();
-    void sendViewMessage({ type: "GET_LIMITS" })
-      .then((response) => {
-        if (!isCurrent()) return;
-        const info = extractRateLimitResponse(response);
-        if (info) applyQuota(info, true, "lookup");
-      })
-      .catch(() => {
-        if (isCurrent()) setLimitsUnavailable(true);
-      });
-  }, [applyQuota, startQuotaLookup]);
+  const recoverQuota = useCallback(
+    (paidRefusal = false) => {
+      const isCurrent = startQuotaLookup();
+      void sendViewMessage({ type: "GET_LIMITS" })
+        .then((response) => {
+          if (!isCurrent()) return;
+          const info = extractRateLimitResponse(response);
+          if (info) {
+            applyQuota(info, true, "lookup");
+            if (paidRefusal && info.quota_source === "paid") {
+              setError(
+                (info.remaining ?? info.per_day_remaining) > 0
+                  ? null
+                  : {
+                      type: "rate-limit",
+                      message:
+                        (info.pending_improvements ?? 0) > 0
+                          ? t.quotaPending
+                          : t.paidQuotaExhausted,
+                    },
+              );
+            }
+          }
+        })
+        .catch(() => {
+          if (isCurrent()) setLimitsUnavailable(true);
+        });
+    },
+    [applyQuota, startQuotaLookup, t],
+  );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
     goal: AiImproveGoal;
@@ -493,6 +511,19 @@ function OptimizerApp({
 
         if (initialSelection || !draft) return;
 
+        const restoredPaidResult = extractImproveResponse({
+          request_id: draft.lastRequestId,
+          improved_text: draft.improved,
+          paid_receipt: draft.paidReceipt,
+        });
+        pendingPaidDelivery.current =
+          restoredPaidResult?.paid_receipt && draft.improved.trim()
+            ? {
+                id: restoredPaidResult.request_id,
+                text: restoredPaidResult.improved_text,
+                result: restoredPaidResult,
+              }
+            : null;
         setSaveOnEditOnly(draft.saveOnEditOnly ?? false);
         if (draft.draftSessionId) setDraftSessionId(draft.draftSessionId);
         if (typeof draft.draftCreatedAt === "number") setDraftCreatedAt(draft.draftCreatedAt);
@@ -628,6 +659,11 @@ function OptimizerApp({
       changes,
       goal,
       goalIsUserSelected,
+      ...(pendingPaidDelivery.current?.result?.paid_receipt &&
+      pendingPaidDelivery.current.id === lastRequestId &&
+      pendingPaidDelivery.current.text === improved
+        ? { paidReceipt: pendingPaidDelivery.current.result.paid_receipt }
+        : {}),
       lastRequestId,
       lastRequestContextKey,
       lastModel,
@@ -921,6 +957,9 @@ function OptimizerApp({
         return { type: "rate-limit", message: t.quotaPending };
       }
       if (err instanceof ApiError) {
+        if (err.status === 429 && err.quota_source === "paid") {
+          return { type: "rate-limit", message: t.quotaPending };
+        }
         if (err.status === 403 || err.detail.toLowerCase().includes("login is invalid")) {
           return { type: "auth", message: t.errorAuthMessage };
         }
@@ -1086,7 +1125,7 @@ function OptimizerApp({
       const info = mapErrorToToast(err);
       setError(info);
       if (info.type === "rate-limit") {
-        recoverQuota();
+        recoverQuota(err instanceof ApiError && err.status === 429 && err.quota_source === "paid");
       }
     } finally {
       owner?.close();

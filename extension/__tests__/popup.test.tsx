@@ -134,6 +134,62 @@ describe("App", () => {
     vi.useRealTimers();
   });
 
+  it.each([0, 1])(
+    "refreshes a typed paid refusal and distinguishes %s pending reservations",
+    async (pending) => {
+      let limits = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const type = (message as { type: string }).type;
+        if (type === "GET_LIMITS") {
+          limits++;
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: "paid",
+                remaining: limits === 1 ? 1 : 0,
+                total: 1,
+                pending_improvements: limits === 1 ? 0 : pending,
+                exhausted: limits > 1 && pending === 0,
+                bonus_claimed: true,
+                per_day_remaining: limits === 1 ? 1 : 0,
+                per_day_total: 1,
+                per_minute_remaining: 1,
+                per_minute_total: 1,
+              },
+            },
+          };
+        }
+        if (type === "IMPROVE_REQUEST")
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 429,
+              detail: "Purchased improvement quota exhausted or reserved",
+              quota_source: "paid",
+            },
+          };
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      const before = limits;
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(limits).toBeGreaterThan(before);
+      expect(container.textContent).not.toContain("Too many requests. Please try again shortly.");
+      expect(container.textContent).toContain(
+        pending
+          ? "Improvements are still processing"
+          : "Your purchased improvements have been used",
+      );
+      expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("original");
+    },
+  );
+
   async function mountPaidHistory(reopen?: () => Promise<unknown>) {
     const saved = {
       operation_id: "history-op",

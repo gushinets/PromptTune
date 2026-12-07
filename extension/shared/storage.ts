@@ -9,7 +9,7 @@ import {
 } from "./portal-session";
 import { ensureBrowserSessionId, getBrowserSessionId } from "./browser-target";
 import { STORAGE_KEYS, LIMITS } from "./constants";
-import type { AudienceMode, ImproveGoal, OptimizerRequestContext } from "./types";
+import type { AudienceMode, ImproveGoal, OptimizerRequestContext, PaidReceipt } from "./types";
 import { isOptimizerRequestContext } from "./goal-options";
 
 export interface LibraryEntry {
@@ -29,6 +29,7 @@ export function popupHandoffKey(windowId: number): string {
 }
 
 export interface PopupSessionDraft {
+  paidReceipt?: PaidReceipt;
   accountEpoch?: string;
   audienceMode?: AudienceMode | null;
   saveOnEditOnly?: boolean;

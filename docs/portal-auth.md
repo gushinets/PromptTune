@@ -329,6 +329,14 @@ holds it through the drop, so an in-flight invalidation cannot commit a floor
 between the assertion and deletion. The assertion is PostgreSQL code executed by
 both online migrations and generated `alembic downgrade 010:009 --sql` scripts.
 
+When a controlled composer rejects the last paid result, the quota-window draft
+carries its paid receipt. Merely creating that window does not acknowledge the
+operation: the receiving editor restores the receipt and acknowledges only after
+its matching result draft commits. Failed window creation or draft persistence
+retains recovery. Draft transfers and reopening keep unacknowledged receipts.
+A typed paid 429 refreshes the popup's balance; fresh paid limits distinguish a
+fully used package from units temporarily reserved by pending improvements.
+
 Optional page URL, site and client version metadata are omitted when they exceed
 backend field limits, before a new exact request is journaled. Retries preserve
 an existing journal's original request and key. Paid admission exhaustion carries

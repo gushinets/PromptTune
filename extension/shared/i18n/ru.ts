@@ -3,6 +3,7 @@ import { formatCharacterCount } from "../prompt-length";
 import type { TranslationKeys } from "./en";
 
 export const ru: TranslationKeys = {
+  paidQuotaExhausted: "Оплаченные улучшения закончились. Пополните пакет, чтобы продолжить.",
   paidHistory: "История оплаченных улучшений",
   paidHistoryOlder: "Более ранние результаты",
   paidHistoryEmpty: "Завершённых оплаченных улучшений пока нет.",
