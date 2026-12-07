@@ -4,7 +4,7 @@ export type BackgroundErrorResponse = {
   account_epoch?: string;
   type: "IMPROVE_ERROR" | "LIMITS_ERROR";
   error:
-    | { kind: "api"; status: number; detail: string }
+    | { kind: "api"; status: number; detail: string; quota_source?: "paid" }
     | { kind: "aborted" }
     | { kind: "error"; name: string; message: string };
 };
@@ -17,7 +17,12 @@ export function serializeBackgroundError(
   if (error instanceof ApiError) {
     return {
       type,
-      error: { kind: "api", status: error.status, detail: error.detail },
+      error: {
+        kind: "api",
+        status: error.status,
+        detail: error.detail,
+        ...(error.quota_source ? { quota_source: error.quota_source } : {}),
+      },
     };
   }
   if (error && typeof error === "object" && "name" in error && error.name === "AbortError") {
@@ -42,7 +47,7 @@ export function throwIfBackgroundFailed(response: unknown): void {
   )
     return;
   const { error } = response as BackgroundErrorResponse;
-  if (error.kind === "api") throw new ApiError(error.status, error.detail);
+  if (error.kind === "api") throw new ApiError(error.status, error.detail, error.quota_source);
   if (error.kind === "aborted") throw new DOMException("Aborted", "AbortError");
   const restored = new Error(error.message);
   restored.name = error.name;

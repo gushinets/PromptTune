@@ -29,7 +29,7 @@ class AdmissionRefused extends ApiError {
     message: string,
     readonly key: string,
   ) {
-    super(status, message);
+    super(status, message, status === 429 ? "paid" : undefined);
   }
 }
 
@@ -168,8 +168,32 @@ interface Flight {
   waiters: number;
   promise: Promise<ImproveResponse | null>;
   journal?: Journal;
+  cancelAttempted?: boolean;
 }
 const flights = new Map<string, Flight>();
+const cancellationFences = new Map<string, Promise<void>>();
+
+function withCancellationFence(key: string, operation: () => Promise<void>): Promise<void> {
+  const existing = cancellationFences.get(key);
+  if (existing) return existing;
+  const fence = Promise.resolve()
+    .then(operation)
+    .finally(() => {
+      if (cancellationFences.get(key) === fence) cancellationFences.delete(key);
+    });
+  cancellationFences.set(key, fence);
+  return fence;
+}
+
+function cancelFlight(flight: Flight, owner: string, key: string, epoch?: string): Promise<void> {
+  return withCancellationFence(key, async () => {
+    await flight.promise.catch(() => undefined);
+    if (!flight.cancelAttempted && flight.journal) {
+      flight.cancelAttempted = true;
+      await cancelJournal(flight.journal, owner, key, epoch);
+    }
+  });
+}
 
 async function quotaForResult(
   owner: string,
@@ -231,23 +255,38 @@ async function cancelJournal(
   }
 }
 
-function waitForCleanup(flight: Flight, signal?: AbortSignal): Promise<void> {
+function waitForCleanup(
+  promise: Promise<unknown>,
+  signal?: AbortSignal,
+  onExplicit?: () => Promise<void>,
+): Promise<void> {
   return new Promise((resolve, reject) => {
+    let aborting = false;
     const abort = () => {
+      aborting = true;
       signal?.removeEventListener("abort", abort);
-      reject(signal?.reason);
+      if (signal?.reason?.message === USER_CANCELLED_IMPROVEMENT && onExplicit) {
+        void onExplicit().then(
+          () => reject(signal.reason),
+          () => reject(signal.reason),
+        );
+      } else reject(signal?.reason);
     };
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     const settled = () => {
       signal?.removeEventListener("abort", abort);
-      resolve();
+      if (!aborting) resolve();
     };
-    void flight.promise.then(settled, settled);
+    void promise.then(settled, settled);
   });
 }
 
-function subscribe(flight: Flight, signal?: AbortSignal): Promise<ImproveResponse | null> {
+function subscribe(
+  flight: Flight,
+  signal: AbortSignal | undefined,
+  onExplicit: () => Promise<void>,
+): Promise<ImproveResponse | null> {
   flight.waiters++;
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -260,11 +299,13 @@ function subscribe(flight: Flight, signal?: AbortSignal): Promise<ImproveRespons
     };
     const abort = () => {
       if (!release()) return;
+      const cancellation =
+        signal?.reason?.message === USER_CANCELLED_IMPROVEMENT ? onExplicit() : undefined;
       if (flight.waiters === 0 || signal?.reason?.message === USER_CANCELLED_IMPROVEMENT)
         flight.controller.abort(signal?.reason);
       // Await explicit cancellation's server fence before reporting completion.
       if (signal?.reason?.message === USER_CANCELLED_IMPROVEMENT)
-        void flight.promise.then(
+        void cancellation!.then(
           () => reject(signal.reason),
           () => reject(signal.reason),
         );
@@ -290,7 +331,7 @@ async function runPaid(
   signal: AbortSignal,
   epoch: string | undefined,
   validateNew: () => void,
-  recordJournal: (journal: Journal) => void,
+  flight: Flight,
 ): Promise<ImproveResponse | null> {
   let journal = await withPortalAccountLock(async () => {
     await assertAccountReady();
@@ -312,13 +353,13 @@ async function runPaid(
         | undefined;
       if (saved) return saved;
       const created: Journal = { key: crypto.randomUUID(), request: req };
-      recordJournal(created);
+      flight.journal = created;
       // A failed journal write MUST prevent the execution POST.
       await browser.storage.local.set({ [storageKey]: created });
       return created;
     });
   }
-  recordJournal(journal);
+  flight.journal = journal;
   try {
     let operation =
       journal.operation?.status === "succeeded"
@@ -406,6 +447,7 @@ async function runPaid(
       });
     }
     if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {
+      flight.cancelAttempted = true;
       await cancelJournal(journal, auth.owner, storageKey, epoch);
     }
     throw error;
@@ -413,6 +455,35 @@ async function runPaid(
 }
 
 export const paidImprovements = {
+  async bindRecoveryCancellation(req: LogicalInput, epoch: string): Promise<() => Promise<void>> {
+    const auth = await credentials(epoch);
+    if (!auth) return async () => {};
+    const key = await journalKey(auth.owner, req);
+    const journal = await withPortalAccountLock(async () => {
+      await assertAccountEpoch(epoch);
+      return (await browser.storage.local.get(key))[key] as Journal | undefined;
+    });
+    return journal
+      ? () =>
+          withCancellationFence(key, async () => {
+            const flight = flights.get(key);
+            const saved = await withPortalAccountLock(async () => {
+              await assertAccountEpoch(epoch);
+              return (await browser.storage.local.get(key))[key] as Journal | undefined;
+            });
+            if (
+              flight &&
+              (flight.journal?.key === journal.key ||
+                (!flight.journal && saved?.key === journal.key))
+            ) {
+              flight.controller.abort(new DOMException(USER_CANCELLED_IMPROVEMENT, "AbortError"));
+              await flight.promise.catch(() => undefined);
+              if (flight.cancelAttempted) return;
+            }
+            await cancelJournal(journal, auth.owner, key, epoch);
+          })
+      : async () => {};
+  },
   async acknowledgeHistory(receipt: PaidHistoryReceipt, epoch: string): Promise<void> {
     const auth = await credentials(epoch);
     if (!auth || receipt.status !== "succeeded") return;
@@ -485,38 +556,36 @@ export const paidImprovements = {
     const auth = await credentials(epoch);
     if (!auth) return null;
     const key = await journalKey(auth.owner, req);
-    let flight = flights.get(key);
-    while (flight?.controller.signal.aborted) {
-      const previous = flight;
-      try {
-        await waitForCleanup(previous, signal);
-      } catch (error) {
-        if (signal?.aborted && signal.reason?.message === USER_CANCELLED_IMPROVEMENT) {
-          await previous.promise.catch(() => undefined);
-          if (previous.journal) await cancelJournal(previous.journal, auth.owner, key, epoch);
-        }
-        throw error;
+    let flight: Flight | undefined;
+    while (true) {
+      const fence = cancellationFences.get(key);
+      const previous = flights.get(key);
+      if (!fence && !previous?.controller.signal.aborted) {
+        flight = previous;
+        break;
       }
+      await waitForCleanup(
+        fence ?? previous!.promise,
+        signal,
+        () => fence ?? cancelFlight(previous!, auth.owner, key, epoch),
+      );
       signal?.throwIfAborted();
       await credentials(epoch, auth.owner);
-      flight = flights.get(key);
     }
     if (!flight) {
       const controller = new AbortController();
       const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };
       created.promise = Promise.resolve()
-        .then(() =>
-          runPaid(req, auth, key, controller.signal, epoch, validateNew, (journal) => {
-            created.journal = journal;
-          }),
-        )
+        .then(() => runPaid(req, auth, key, controller.signal, epoch, validateNew, created))
         .finally(() => {
           if (flights.get(key) === created) flights.delete(key);
         });
       flight = created;
       flights.set(key, flight);
     }
-    const result = await subscribe(flight, signal);
+    const result = await subscribe(flight, signal, () =>
+      cancelFlight(flight!, auth.owner, key, epoch),
+    );
     signal?.throwIfAborted();
     await credentials(epoch, auth.owner);
     return result ? { ...result } : null;

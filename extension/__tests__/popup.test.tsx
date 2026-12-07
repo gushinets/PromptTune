@@ -378,6 +378,51 @@ describe("App", () => {
     );
   });
 
+  it("does not ACK when a transient epoch read silently skips the result draft", async () => {
+    let armed = false;
+    vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+      if (armed && Array.isArray(key) && key.includes("portal_auth_epoch")) {
+        armed = false;
+        throw new Error("transient epoch lookup");
+      }
+      return { installation_id: "install-1", library: [], audience_mode: "ai" };
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as { type: string }).type !== "IMPROVE_REQUEST") return normal(message);
+      armed = true;
+      return {
+        request_id: "paid-op",
+        improved_text: "paid result without draft",
+        paid_receipt: {
+          journal_key: "paid_operation_owner_input",
+          idempotency_key: "key",
+          operation_id: "paid-op",
+        },
+      };
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    vi.mocked(browser.storage.local.set).mockClear();
+    await act(async () => getImproveButton(container).click());
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "paid result without draft",
+    );
+    expect(
+      vi
+        .mocked(browser.storage.local.set)
+        .mock.calls.some(([value]) =>
+          Object.values(value).some(
+            (item) => (item as { lastRequestId?: string })?.lastRequestId === "paid-op",
+          ),
+        ),
+    ).toBe(false);
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  });
+
   it("allows an over-limit paid recovery while blocking new oversized input", async () => {
     let submitted = 0;
     const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;

@@ -77,6 +77,7 @@ export default defineBackground(() => {
   const retryInstallationRegistration = () => registerInstallation().catch(() => undefined);
   const pendingRequests = new Map<string, AbortController>();
   const pendingRequestEpochs = new Map<string, string>();
+  const pendingPaidCancellations = new Map<string, () => Promise<void>>();
   const requestOwners = new Map<string, { controller: AbortController; started: boolean }>();
 
   browser.runtime.onConnect.addListener((port) => {
@@ -629,6 +630,10 @@ export default defineBackground(() => {
               ? new DOMException(USER_CANCELLED_IMPROVEMENT, "AbortError")
               : undefined,
           );
+        if (msg.payload.cancel_paid)
+          await pendingPaidCancellations
+            .get(msg.payload.client_request_id)?.()
+            .catch(() => undefined);
         return { canceled: true };
       }
 
@@ -652,7 +657,7 @@ export default defineBackground(() => {
 
       case "HAS_PAID_RECOVERY": {
         try {
-          if (!(await allowsPaidWork(sender)))
+          if (!(await allowsPaidWork(sender, msg.source_window_id)))
             return { recoverable: false, account_epoch: msg.account_epoch };
           await assertAccountEpoch(msg.account_epoch);
           const recoverable = await paidImprovements.hasRecovery(msg, msg.account_epoch);
@@ -679,9 +684,22 @@ export default defineBackground(() => {
         const authEpoch = msg.payload.account_epoch ?? "";
         pendingRequestEpochs.set(requestKey, authEpoch);
         try {
-          const allowPaid = await allowsPaidWork(sender);
+          const allowPaid = await allowsPaidWork(sender, msg.source_window_id);
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
+          if (allowPaid) {
+            const cancel = await paidImprovements.bindRecoveryCancellation(
+              { ...msg.payload, text: msg.payload.text.trim() },
+              authEpoch,
+            );
+            pendingPaidCancellations.set(requestKey, cancel);
+            if (
+              controller.signal.aborted &&
+              controller.signal.reason?.message === USER_CANCELLED_IMPROVEMENT
+            )
+              await cancel();
+          }
+          controller.signal.throwIfAborted();
           if (BACKEND_MODE === "fastapi") {
             await apiClient.promptInputLimit(true);
             try {
@@ -820,6 +838,7 @@ export default defineBackground(() => {
         } finally {
           pendingRequests.delete(requestKey);
           pendingRequestEpochs.delete(requestKey);
+          pendingPaidCancellations.delete(requestKey);
         }
       }
 
@@ -856,7 +875,9 @@ export default defineBackground(() => {
           await registerInstallation();
           const installationId = await getInstallationId();
           const rate_limit = await apiClient.limits(installationId, {
-            allowPaid: msg.installation_only !== true && (await allowsPaidWork(sender)),
+            allowPaid:
+              msg.installation_only !== true &&
+              (await allowsPaidWork(sender, msg.source_window_id)),
           });
           return { type: "LIMITS_RESULT", payload: { rate_limit } };
         } catch (error) {

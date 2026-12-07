@@ -91,7 +91,7 @@ export function PaidHistory({
       </button>
       {operations && (
         <div>
-          {operations.filter((op) => op.status === "succeeded").length === 0 && (
+          {!hasMore && operations.filter((op) => op.status === "succeeded").length === 0 && (
             <p role="status">{t.paidHistoryEmpty}</p>
           )}
           <ul>

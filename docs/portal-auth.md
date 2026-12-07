@@ -234,7 +234,7 @@ network/abort outcomes retain the key across worker restarts. Matching retries
 reuse the exact saved request and bypass current-package lookup; pending replies
 are polled by operation ID. Successful terminal journals retain a delivery
 receipt across worker shutdown and failed handoff. The popup acknowledges from
-its committed-view autosave effect only after the matching result draft write
+its committed-view autosave effect only after the draft setter explicitly confirms the matching result draft write
 succeeds and while that effect remains active. Closing the view or failing the
 draft write retains recovery. Native insertion acknowledges only after successful
 insertion. `ACK_PAID_RESULT` checks the current owner/epoch and exact journal
@@ -258,11 +258,15 @@ composer reconciliation and verifies the actual live field before ACK.
 
 Native hotkey work from a trusted incognito sender tab uses the existing
 installation route, bypassing paid authority lookup and durable paid storage.
-The routing decision comes from `sender.tab.incognito`, never from message
-payload assertions. Popup/sidepanel messages without a tab are matched by the
-trusted sender's document ID against
+The routing decision uses `sender.tab.incognito` for content messages.
+Popup/sidepanel messages use the trusted sender document ID with
 [`runtime.getContexts`](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-getContexts)
-and its browser-owned `incognito` metadata. A verified normal document keeps
+when available. Ordinary toolbar popups may lack both tab and document ID; the
+view relays the hosting window ID obtained through
+[`windows.getCurrent`](https://developer.chrome.com/docs/extensions/reference/api/windows#method-getCurrent).
+Background accepts this relay only from recognized extension page URLs and
+checks that exact window with `windows.get`, including its browser-owned
+`incognito` flag. It never uses the worker's last active window. A verified normal document keeps
 paid-first work; private or unresolved contexts use installation work and do not
 admit paid recovery. Private quota-only windows explicitly request
 `GET_LIMITS` with `installation_only=true`; normal verified optimizer contexts
@@ -273,7 +277,8 @@ Overlapping calls with the same owner/input share in-flight work before the
 authority lookup. A disconnected caller does not cancel work still awaited by
 another surface; explicit user cancellation fences their shared logical operation.
 The in-flight entry is cleared when work settles. A retry that encounters an
-already-aborted flight waits for its cancellation/recovery cleanup, then checks
+already-aborted flight waits for its cancellation/recovery cleanup, including
+the complete server cancellation fence and journal cleanup, then checks
 the journal again instead of inheriting the prior caller's abort. Both the API and background
 admission check for existing paid recovery before rejecting input under a newly
 lowered size limit; the popup allows that exact saved input to be resumed. New
@@ -290,7 +295,10 @@ If the cancellation cannot be confirmed, the journal retains the original key.
 An explicit cancellation made while a retry waits for a disconnected flight
 waits for that flight's cleanup and fences its captured original journal key.
 It never targets a newer journal for the same input; plain disconnect alone
-still does not assert server cancellation.
+still does not assert server cancellation. The background binds an existing
+owner/input journal before configuration lookup so explicit Cancel during that
+preflight also fences the captured original key. Later retries share the same
+cancellation barrier.
 Cancellation fences do not enforce the current new-work text limit: a request
 accepted by an older instance can still be cancelled on an instance with a
 lower limit during rollout.
@@ -320,6 +328,13 @@ The downgrade acquires an exclusive table lock before its emptiness assertion an
 holds it through the drop, so an in-flight invalidation cannot commit a floor
 between the assertion and deletion. The assertion is PostgreSQL code executed by
 both online migrations and generated `alembic downgrade 010:009 --sql` scripts.
+
+Optional page URL, site and client version metadata are omitted when they exceed
+backend field limits, before a new exact request is journaled. Retries preserve
+an existing journal's original request and key. Paid admission exhaustion carries
+a typed paid-quota error through the background to the content shortcut, which
+opens quota UI without changing the composer input. History keeps the older-page
+action available and defers the empty-state message until pagination is exhausted.
 
 ### Local compatibility evidence (2026-12-03)
 

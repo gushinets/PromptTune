@@ -150,7 +150,11 @@ export default defineContentScript({
               (error instanceof ApiError
                 ? error.status === 429
                 : /\bAPI 429\b/i.test(String(error))) &&
-              (String(error).toLowerCase().includes("monthly improvement quota exhausted") ||
+              ((error instanceof ApiError && error.quota_source === "paid") ||
+                String(error)
+                  .toLowerCase()
+                  .includes("purchased improvement quota exhausted or reserved") ||
+                String(error).toLowerCase().includes("monthly improvement quota exhausted") ||
                 String(error).toLowerCase().includes("temporarily reserved by pending requests"))
             ) {
               await browser.runtime.sendMessage({

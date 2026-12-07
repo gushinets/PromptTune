@@ -10,6 +10,7 @@ import { OptimizerResult } from "./components/OptimizerResult";
 import { ActionBar } from "./components/ActionBar";
 import { SiteIcons } from "./components/SiteIcons";
 import { AccountControl } from "./components/AccountControl";
+import { sendViewMessage } from "@shared/paid-context";
 import { acknowledgePaidResult, acknowledgePaidHistory } from "@shared/paid-result";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
@@ -364,8 +365,7 @@ function OptimizerApp({
   );
   const recoverQuota = useCallback(() => {
     const isCurrent = startQuotaLookup();
-    void browser.runtime
-      .sendMessage({ type: "GET_LIMITS" })
+    void sendViewMessage({ type: "GET_LIMITS" })
       .then((response) => {
         if (!isCurrent()) return;
         const info = extractRateLimitResponse(response);
@@ -672,7 +672,7 @@ function OptimizerApp({
     const delivery = pendingPaidDelivery.current;
     void (async () => {
       try {
-        await setPopupSessionDraft(sessionDraft);
+        if (!(await setPopupSessionDraft(sessionDraft))) return;
       } catch {
         return;
       }
@@ -701,8 +701,7 @@ function OptimizerApp({
     let initial = !initialQuotaSnapshot;
     const refresh = () => {
       const isCurrent = startQuotaLookup();
-      void browser.runtime
-        .sendMessage({ type: "GET_LIMITS" })
+      void sendViewMessage({ type: "GET_LIMITS" })
         .then((response) => {
           if (!active || !isCurrent()) return;
           const info = extractRateLimitResponse(response);
@@ -835,14 +834,13 @@ function OptimizerApp({
       setRecoverablePaidInput(null);
       return;
     }
-    void browser.runtime
-      .sendMessage({
-        type: "HAS_PAID_RECOVERY",
-        account_epoch: accountEpoch ?? "",
-        text: original.trim(),
-        audience_mode: audienceMode,
-        goal,
-      })
+    void sendViewMessage({
+      type: "HAS_PAID_RECOVERY",
+      account_epoch: accountEpoch ?? "",
+      text: original.trim(),
+      audience_mode: audienceMode,
+      goal,
+    })
       .then((value) => {
         const response = value as { recoverable?: boolean; account_epoch?: string } | undefined;
         if (active)
@@ -993,9 +991,7 @@ function OptimizerApp({
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
         const isCurrent = startQuotaLookup();
-        const limits = extractRateLimitResponse(
-          await browser.runtime.sendMessage({ type: "GET_LIMITS" }),
-        );
+        const limits = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
         if (activeRequestRef.current !== requestKey || !isCurrent()) return;
         if (!limits) throw new Error(t.tooltipUnavailable);
         applyQuota(limits, true, "lookup");
@@ -1019,7 +1015,7 @@ function OptimizerApp({
       setSaveOnEditOnly(false);
       setEditingOriginal(false);
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
-      const response = await browser.runtime.sendMessage({
+      const response = await sendViewMessage({
         type: "IMPROVE_REQUEST",
         payload: {
           text: trimmed,

@@ -173,7 +173,7 @@ it("does not load unrelated library payloads when saving a draft", async () => {
         .map((key) => [key, state[key as string]]),
     );
   });
-  await expect(setPopupSessionDraft(draft("2"))).resolves.toBeUndefined();
+  await expect(setPopupSessionDraft(draft("2"))).resolves.toBe(true);
   expect(state.optimizer_draft_2).toMatchObject({ original: "prompt" });
 });
 

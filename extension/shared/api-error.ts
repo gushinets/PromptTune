@@ -2,7 +2,11 @@ export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
 
-  constructor(status: number, detail: string) {
+  constructor(
+    status: number,
+    detail: string,
+    readonly quota_source?: "paid",
+  ) {
     const safeDetail = detail.trim() || "Request failed";
     super(`API ${status}: ${safeDetail}`);
     this.name = "ApiError";

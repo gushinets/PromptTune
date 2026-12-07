@@ -3,6 +3,7 @@ import browser from "webextension-polyfill";
 import { AUTH_EPOCH_KEY, AUTH_OWNER_KEY, AUTH_SESSION_KEY } from "@shared/portal-session";
 import { apiClient } from "@shared/api-client";
 import { paidImprovements } from "@shared/paid-improvements";
+import { createPortPair } from "./port-mock";
 
 const identity = {
   consumer_id: "prompt-optimizer",
@@ -33,6 +34,90 @@ const operation = (key: string, status = "succeeded") => ({
   created_at: "2026-12-06T00:00:00Z",
   expires_at: "2026-12-06T00:15:00Z",
   result: status === "succeeded" ? { request_id: "op-one", improved_text: "paid result" } : null,
+});
+
+it("cancels the original journal while an owned toolbar retry waits for config", async () => {
+  network(async () => {
+    throw new TypeError("lost response");
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("lost response");
+  const originalKey = keys[0];
+  let entered!: () => void;
+  const configEntered = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let finish!: () => void;
+  const configGate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const cancellations: string[] = [];
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/v1/config") {
+        entered();
+        await configGate;
+        return reply({ prompt_input_max_chars: 10000 });
+      }
+      if (path === "/v1/paid-improvements/cancel") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        cancellations.push(key);
+        return reply(operation(key, "cancelled"));
+      }
+      return previous(url, init);
+    }),
+  );
+  vi.stubGlobal("defineBackground", (main: () => void) => main);
+  Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+  Object.assign(browser.runtime, {
+    onInstalled: { addListener: vi.fn() },
+    onConnect: { addListener: vi.fn() },
+  });
+  const priorGet = browser.windows.get;
+  browser.windows.get = vi.fn().mockResolvedValue({ id: 21, incognito: false });
+  const { default: main } = await import("../entrypoints/background/index");
+  (main as unknown as () => void)();
+  const handle = vi
+    .mocked(browser.runtime.onMessage.addListener)
+    .mock.calls.at(-1)![0] as unknown as (message: unknown, sender?: unknown) => Promise<unknown>;
+  const { client, server } = createPortPair();
+  vi.mocked(browser.runtime.onConnect.addListener).mock.calls.at(-1)![0](server);
+  client.postMessage({ client_request_id: "preflight-retry" });
+  await Promise.resolve();
+  const sender = { url: browser.runtime.getURL("popup.html") };
+  const work = handle(
+    {
+      type: "IMPROVE_REQUEST",
+      source_window_id: 21,
+      payload: {
+        ...req,
+        account_epoch: "epoch-a",
+        client_request_id: "preflight-retry",
+        owner_required: true,
+      },
+    },
+    sender,
+  );
+  try {
+    await configEntered;
+    await handle(
+      {
+        type: "CANCEL_IMPROVE",
+        payload: { client_request_id: "preflight-retry", cancel_paid: true },
+      },
+      sender,
+    );
+    expect(cancellations).toEqual([originalKey]);
+    expect(Object.keys(local).filter((key) => key.startsWith("paid_operation_"))).toHaveLength(0);
+  } finally {
+    finish();
+    browser.windows.get = priorGet;
+    client.disconnect();
+  }
+  expect(await work).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+  expect(keys).toEqual([originalKey]);
 });
 
 beforeEach(() => {
@@ -669,6 +754,120 @@ it("keeps signed-in incognito hotkey input out of durable paid storage using the
   }
 });
 
+it("omits unsupported metadata before writing the exact durable paid request", async () => {
+  const received: Array<Record<string, unknown>> = [];
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-improvements") {
+        const body = JSON.parse(init?.body as string);
+        received.push(body);
+        if ((body.page_url?.length ?? 0) > 2048) return reply({ detail: "page_url too long" }, 422);
+        if (received.length === 1) throw new TypeError("lost response");
+        return reply(operation(body.idempotency_key));
+      }
+      return previous(url, init);
+    }),
+  );
+  await expect(
+    apiClient.improve(
+      {
+        ...req,
+        page_url: "https://example.test/" + "x".repeat(2200),
+        site: "s".repeat(129),
+        client_version: "v".repeat(65),
+      },
+      undefined,
+      "epoch-a",
+    ),
+  ).rejects.toThrow("lost response");
+  expect(
+    (await apiClient.improve({ ...req, page_url: "https://short.test/" }, undefined, "epoch-a"))
+      .improved_text,
+  ).toBe("paid result");
+  expect(received[0]).not.toHaveProperty("page_url");
+  expect(received[0]).not.toHaveProperty("site");
+  expect(received[0]).not.toHaveProperty("client_version");
+  expect(received[1]).toEqual(received[0]);
+});
+
+it("keeps later retries behind the entire pending cancellation fence", async () => {
+  const controller = new AbortController();
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let finishAbort!: () => void;
+  const abortCleanup = new Promise<void>((resolve) => {
+    finishAbort = resolve;
+  });
+  let count = 0;
+  network(async (key) => {
+    if (++count === 1) {
+      entered();
+      return new Promise<Response>((_resolve, reject) =>
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            void abortCleanup.then(() => reject(controller.signal.reason));
+          },
+          { once: true },
+        ),
+      );
+    }
+    return reply(operation(key));
+  });
+  const previous = global.fetch;
+  let cancelEntered!: () => void;
+  const cancelling = new Promise<void>((resolve) => {
+    cancelEntered = resolve;
+  });
+  let finishCancel!: () => void;
+  const fence = new Promise<void>((resolve) => {
+    finishCancel = resolve;
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-improvements/cancel") {
+        cancelEntered();
+        await fence;
+        return reply(operation(JSON.parse(init?.body as string).idempotency_key, "cancelled"));
+      }
+      return previous(url, init);
+    }),
+  );
+  const first = apiClient.improve({ ...req, text: "fence barrier" }, controller.signal, "epoch-a");
+  const disconnected = expect(first).rejects.toThrow("Disconnected");
+  await waiting;
+  controller.abort(new DOMException("Disconnected", "AbortError"));
+  await disconnected;
+  const secondController = new AbortController();
+  const second = apiClient.improve(
+    { ...req, text: "fence barrier" },
+    secondController.signal,
+    "epoch-a",
+  );
+  const cancelled = expect(second).rejects.toThrow("User cancelled");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  secondController.abort(new DOMException("User cancelled improvement", "AbortError"));
+  finishAbort();
+  await cancelling;
+  const third = apiClient.improve({ ...req, text: "fence barrier" }, undefined, "epoch-a");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  try {
+    expect(keys).toHaveLength(1);
+  } finally {
+    finishCancel();
+  }
+  await cancelled;
+  expect((await third).improved_text).toBe("paid result");
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).not.toBe(keys[0]);
+});
+
 it("delivers a paid result even when the completion cache exceeds storage quota", async () => {
   network(async (key) => reply(operation(key)));
   vi.mocked(browser.storage.local.set).mockImplementation(async (value) => {
@@ -851,3 +1050,54 @@ it.each(["normal", "private", "unknown"])(
     }
   },
 );
+
+it("preflight cancellation aborts and awaits an existing shared paid flight", async () => {
+  let entered!: () => void;
+  const posted = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  network(async () => {
+    throw new Error("overridden below");
+  });
+  const previous = global.fetch;
+  let first = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/v1/paid-improvements" && first) {
+        first = false;
+        keys.push(JSON.parse(init?.body as string).idempotency_key);
+        entered();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      }
+      if (path === "/v1/paid-improvements/cancel")
+        return reply(operation(JSON.parse(init?.body as string).idempotency_key, "cancelled"));
+      if (path === "/v1/paid-improvements") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        keys.push(key);
+        return reply(operation(key));
+      }
+      return previous(url, init);
+    }),
+  );
+  const work = apiClient.improve({ ...req, text: "shared preflight cancel" }, undefined, "epoch-a");
+  const cancelled = expect(work).rejects.toThrow("User cancelled");
+  await posted;
+  const cancel = await paidImprovements.bindRecoveryCancellation(
+    { ...req, text: "shared preflight cancel" },
+    "epoch-a",
+  );
+  await cancel();
+  await cancelled;
+  expect(
+    (await apiClient.improve({ ...req, text: "shared preflight cancel" }, undefined, "epoch-a"))
+      .improved_text,
+  ).toBe("paid result");
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).not.toBe(keys[0]);
+});

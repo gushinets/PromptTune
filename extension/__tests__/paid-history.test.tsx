@@ -72,3 +72,43 @@ it("discards a history response that belongs to a different account epoch", asyn
     await act(async () => root.unmount());
   }
 });
+
+it("does not claim history is empty while an older successful page may exist", async () => {
+  const recent = Array.from({ length: 50 }, (_, index) => ({
+    operation_id: `cancel-${index}`,
+    idempotency_key: `key-${index}`,
+    allowance_id: null,
+    status: "cancelled",
+    original_text: "cancelled",
+    audience_mode: "ai",
+    goal: "general",
+    created_at: "2026-12-01T10:00:00Z",
+    expires_at: "2026-12-01T10:15:00Z",
+    result: null,
+  }));
+  const older = {
+    ...recent[0],
+    operation_id: "old-success",
+    status: "succeeded",
+    original_text: "older paid prompt",
+    result: { request_id: "old-success", improved_text: "older paid answer" },
+  };
+  vi.mocked(browser.runtime.sendMessage)
+    .mockResolvedValueOnce({ operations: recent, account_epoch: "owner-epoch" })
+    .mockResolvedValueOnce({ operations: [older], account_epoch: "owner-epoch" });
+  const host = document.createElement("div"),
+    root = createRoot(host);
+  try {
+    await act(async () => root.render(<PaidHistory epoch="owner-epoch" onOpen={vi.fn()} />));
+    await act(async () => host.querySelector("button")!.click());
+    expect(host.textContent).not.toContain("No completed paid improvements yet.");
+    await act(async () =>
+      [...host.querySelectorAll("button")]
+        .find((button) => button.textContent === "Older results")!
+        .click(),
+    );
+    expect(host.textContent).toContain("older paid prompt");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

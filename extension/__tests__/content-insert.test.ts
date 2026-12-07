@@ -128,6 +128,37 @@ it("acknowledges insertion into a live editable composer", async () => {
   expect(field.value).toBe("New prompt");
 });
 
+it("shows a quota outcome for paid exhaustion instead of silently abandoning the hotkey", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "original paid input";
+  document.body.append(field);
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const msg = raw as Message;
+    if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if (msg.type === "IMPROVE_REQUEST")
+      return {
+        type: "IMPROVE_ERROR",
+        account_epoch: "",
+        error: {
+          kind: "api",
+          status: 429,
+          detail: "Purchased improvement quota exhausted or reserved",
+          quota_source: "paid",
+        },
+      };
+    return { ok: true };
+  });
+  await expect(
+    handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" }),
+  ).resolves.toBeUndefined();
+  expect(field.value).toBe("original paid input");
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+    type: "SHOW_QUOTA",
+    payload: { original: "original paid input", account_epoch: "", goal: "chatgpt" },
+  });
+});
+
 it.each(["textarea", "input"])(
   "updates a React-controlled %s and survives re-render",
   async (tag) => {

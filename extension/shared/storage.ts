@@ -647,18 +647,19 @@ async function writeWithDraftBudget(
   if (keys.length) await browser.storage.local.remove(keys).catch(() => undefined);
 }
 
-export async function setPopupSessionDraft(draft: PopupSessionDraft): Promise<void> {
+export async function setPopupSessionDraft(draft: PopupSessionDraft): Promise<boolean> {
   const key = draft.draftSessionId
     ? `${POPUP_DRAFT_PREFIX}${draft.draftSessionId}`
     : STORAGE_KEYS.POPUP_SESSION_DRAFT;
   const value = { ...draft, updatedAt: Date.now() } satisfies StoredPopupSessionDraft;
-  await withOptimizerStorageLock(async () => {
+  return withOptimizerStorageLock(async () => {
     try {
       await assertAccountEpoch(draft.accountEpoch ?? "");
     } catch {
-      return;
+      return false;
     }
     await writeWithDraftBudget(key, value, value);
+    return true;
   });
 }
 

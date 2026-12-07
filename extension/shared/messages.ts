@@ -22,6 +22,7 @@ export type Message =
   | { type: "ACK_PAID_HISTORY"; account_epoch: string; receipt: PaidHistoryReceipt }
   | {
       type: "HAS_PAID_RECOVERY";
+      source_window_id?: number;
       account_epoch: string;
       text: string;
       audience_mode?: AudienceMode;
@@ -38,6 +39,7 @@ export type Message =
   | import("./panel-handoff").OpenOptimizerPanel
   | {
       type: "IMPROVE_REQUEST";
+      source_window_id?: number;
       payload: {
         text: string;
         account_epoch?: string;
@@ -58,7 +60,7 @@ export type Message =
   | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
-  | { type: "GET_LIMITS"; installation_only?: boolean }
+  | { type: "GET_LIMITS"; installation_only?: boolean; source_window_id?: number }
   | {
       type: "SHOW_QUOTA";
       payload: {

@@ -187,16 +187,31 @@ export const apiClient = {
     }
     await apiClient.promptInputLimit();
     signal?.throwIfAborted();
+    const request = { ...req };
+    for (const [field, limit] of [
+      ["page_url", 2048],
+      ["site", 128],
+      ["client_version", 64],
+    ] as const) {
+      const value = request[field];
+      if (value !== undefined && (typeof value !== "string" || Array.from(value).length > limit))
+        delete request[field];
+    }
     try {
       const paid =
         options.allowPaid === false
           ? null
-          : await paidImprovements.improve(req, signal, expectedEpoch, () =>
+          : await paidImprovements.improve(request, signal, expectedEpoch, () =>
               apiClient.validateImproveInput(req.text),
             );
       if (paid) return paid;
       apiClient.validateImproveInput(req.text);
-      return await post<ImproveRequest, ImproveResponse>("/v1/improve", req, signal, expectedEpoch);
+      return await post<ImproveRequest, ImproveResponse>(
+        "/v1/improve",
+        request,
+        signal,
+        expectedEpoch,
+      );
     } catch (error) {
       rememberInputLengthError(error);
       throw error;
