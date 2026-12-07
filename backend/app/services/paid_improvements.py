@@ -79,6 +79,7 @@ class PaidImprovementService:
                 )
             ).scalar_one_or_none()
             if bucket:
+                bucket.quantity = authority.quantity
                 await self._recover(bucket, await self._now())
             info = self._limits(
                 authority.quantity,
@@ -329,6 +330,7 @@ class PaidImprovementService:
             if existing is not None:
                 self._replay(existing, fingerprint)
                 return await self.cancel(identity, existing.id)
+            validate_improve_text_length(req.text)
             operation = PaidImprovement(
                 id=str(uuid.uuid4()),
                 **identity.as_dict(),

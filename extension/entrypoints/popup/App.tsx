@@ -308,6 +308,7 @@ function OptimizerApp({
   const [editingOriginal, setEditingOriginal] = useState(false);
   const activeRequestRef = useRef<string | null>(null);
   const activeOwnerRef = useRef<ImproveOwner | null>(null);
+  const explicitCancellations = useRef(new Map<string, Promise<boolean>>());
   const pendingPaidDelivery = useRef<{
     id: string;
     text: string;
@@ -344,10 +345,28 @@ function OptimizerApp({
       ),
   );
   const [emailBonusNotice, setEmailBonusNotice] = useState(false);
+  const pendingPaidRefusal = useRef<ErrorInfo | null>(null);
   const applyQuota = useCallback(
     (info: RateLimitInfo, offer = false, source: "mutation" | "lookup" = "mutation") => {
       if (source === "mutation") quotaMutationVersion.current += 1;
       const remaining = info.remaining ?? info.per_day_remaining;
+      const refusal = pendingPaidRefusal.current;
+      if (refusal) {
+        const exhausted = isPeriodQuotaExhausted(info);
+        const next: ErrorInfo | null =
+          remaining > 0
+            ? null
+            : {
+                type: "rate-limit",
+                message: exhausted
+                  ? info.quota_source === "paid"
+                    ? t.paidQuotaExhausted
+                    : t.errorRateLimitMessage(info.total ?? info.per_day_total)
+                  : t.quotaPending,
+              };
+        pendingPaidRefusal.current = next;
+        setError((current) => (current === refusal ? next : current));
+      }
       if (remaining > 0 || info.bonus_claimed || !isPeriodQuotaExhausted(info))
         setShowEmailBonus(false);
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
@@ -362,10 +381,11 @@ function OptimizerApp({
       )
         setShowEmailBonus(true);
     },
-    [],
+    [t],
   );
   const recoverQuota = useCallback(
     (paidRefusal = false, refusalError?: ErrorInfo) => {
+      if (paidRefusal && refusalError) pendingPaidRefusal.current = refusalError;
       const isCurrent = startQuotaLookup();
       void sendViewMessage({ type: "GET_LIMITS" })
         .then((response) => {
@@ -373,29 +393,13 @@ function OptimizerApp({
           const info = extractRateLimitResponse(response);
           if (info) {
             applyQuota(info, true, "lookup");
-            if (paidRefusal) {
-              setError((current) =>
-                current !== refusalError
-                  ? current
-                  : (info.remaining ?? info.per_day_remaining) > 0
-                    ? null
-                    : {
-                        type: "rate-limit",
-                        message: isPeriodQuotaExhausted(info)
-                          ? info.quota_source === "paid"
-                            ? t.paidQuotaExhausted
-                            : t.errorRateLimitMessage(info.total ?? info.per_day_total)
-                          : t.quotaPending,
-                      },
-              );
-            }
           }
         })
         .catch(() => {
           if (isCurrent()) setLimitsUnavailable(true);
         });
     },
-    [applyQuota, startQuotaLookup, t],
+    [applyQuota, startQuotaLookup],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
@@ -1082,10 +1086,25 @@ function OptimizerApp({
       });
       activeOwnerRef.current = owner;
       await owner.ready;
-      if (activeRequestRef.current !== requestKey) return;
+      const cancellation = explicitCancellations.current.get(requestKey);
+      if (activeRequestRef.current !== requestKey && !cancellation) return;
+      // Explicit cancellation still consumes the registered owner and its captured
+      // paid recovery target. Keep the port alive until that matching request settles.
+      if (cancellation) {
+        if (!(await cancellation)) return;
+        // The first Cancel may have arrived before the port claim was registered.
+        // READY guarantees the repeated cancellation addresses this exact owner.
+        const canceled = (await browser.runtime.sendMessage({
+          type: "CANCEL_IMPROVE",
+          payload: { client_request_id: requestKey, cancel_paid: true },
+        })) as { canceled?: boolean } | undefined;
+        if (canceled?.canceled !== true) return;
+      }
       submitted = true;
-      setSaveOnEditOnly(false);
-      setEditingOriginal(false);
+      if (!cancellation) {
+        setSaveOnEditOnly(false);
+        setEditingOriginal(false);
+      }
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
       const response = await sendViewMessage({
         type: "IMPROVE_REQUEST",
@@ -1164,6 +1183,7 @@ function OptimizerApp({
         );
       }
     } finally {
+      explicitCancellations.current.delete(requestKey);
       owner?.close();
       if (activeOwnerRef.current === owner) activeOwnerRef.current = null;
       if (activeRequestRef.current === requestKey) {
@@ -1209,15 +1229,18 @@ function OptimizerApp({
     setProcessingContext(null);
     setEditingOriginal(true);
     setError(null);
-    if (requestKey)
-      void browser.runtime
+    if (requestKey) {
+      const cancellation = browser.runtime
         .sendMessage({
           type: "CANCEL_IMPROVE",
           payload: { client_request_id: requestKey, cancel_paid: true },
         })
-        .catch(() => undefined)
-        .finally(() => owner?.close());
-    else owner?.close();
+        .then(
+          () => true,
+          () => false,
+        );
+      explicitCancellations.current.set(requestKey, cancellation);
+    } else owner?.close();
   }, []);
 
   useEffect(
@@ -1485,10 +1508,11 @@ function OptimizerApp({
         </div>
       </header>
       <AccountControl
-        disabled={loading || saving || layoutTransition}
+        disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
         onOpenPaid={(operation) => {
           if (
+            !sessionDraftLoaded ||
             !operation.result ||
             activeRequestRef.current ||
             saveInFlightRef.current ||

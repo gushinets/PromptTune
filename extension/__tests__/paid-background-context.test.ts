@@ -112,6 +112,11 @@ it("binds and invokes journal cancellation when explicit Cancel precedes delayed
   expect(model).not.toHaveBeenCalled();
   expect(config).not.toHaveBeenCalled();
   expect(result).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+  // Consuming the delayed cancellation must release ownership capacity.
+  const next = await owner("early");
+  next.disconnect();
+  await Promise.resolve();
+  expect(cancelJournal).toHaveBeenCalledOnce();
 });
 it("does not invoke captured journal cancellation after an ordinary owner disconnect", async () => {
   const port = await owner("closed");

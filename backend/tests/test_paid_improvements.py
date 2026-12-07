@@ -97,6 +97,89 @@ async def test_same_key_pending_replay_conflict_and_once_only_finish(quota_sessi
         assert bucket.allowance_id == ALLOWANCE
 
 
+@pytest.mark.parametrize(
+    ("initial_quantity", "updated_quantity", "consumed_before", "remaining_after"),
+    [(1, 10, 0, 9), (3, 1, 1, 0)],
+)
+async def test_balance_refresh_updates_quantity_for_pending_completion(
+    quota_sessions,
+    paid_owner,
+    monkeypatch,
+    initial_quantity,
+    updated_quantity,
+    consumed_before,
+    remaining_after,
+):
+    from app.db.models import PaidAllowance
+    from app.services import portal_access
+    from app.services.paid_improvements import PaidImprovementService
+
+    state = {"quantity": initial_quantity, "revision": 7}
+
+    async def fetch(identity):
+        body = snapshot(access_revision=state["revision"])
+        body["allowances"][0]["quantity"] = state["quantity"]
+        return body
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
+    if consumed_before:
+        consumed, _ = await start(quota_sessions, paid_owner, str(uuid4()))
+        async with quota_sessions() as db:
+            await PaidImprovementService(db).finish(paid_owner, consumed.id, result(consumed.id))
+    pending, _ = await start(quota_sessions, paid_owner, str(uuid4()))
+    state.update(quantity=updated_quantity, revision=8)
+    async with quota_sessions() as db:
+        balance = await PaidImprovementService(db).balance(paid_owner)
+        assert balance.total == updated_quantity
+        assert balance.pending_improvements == 1
+    async with quota_sessions() as db:
+        finished = await PaidImprovementService(db).finish(
+            paid_owner, pending.id, result(pending.id)
+        )
+        assert finished.status == "succeeded"
+        assert finished.result["rate_limit"]["total"] == updated_quantity
+        assert finished.result["rate_limit"]["remaining"] == remaining_after
+        bucket = (await db.execute(select(PaidAllowance))).scalar_one()
+        assert (bucket.quantity, bucket.consumed, bucket.reserved) == (
+            updated_quantity,
+            consumed_before + 1,
+            0,
+        )
+
+
+async def test_new_key_cancellation_rejects_oversized_text_without_tombstone(
+    quota_sessions, paid_owner, monkeypatch
+):
+    from app.db.models import PaidImprovement
+    from app.services.paid_improvements import PaidImprovementService
+
+    monkeypatch.setattr(settings, "prompt_input_max_chars", 3)
+    async with quota_sessions() as db:
+        with pytest.raises(HTTPException) as error:
+            await PaidImprovementService(db).cancel_key(paid_owner, str(uuid4()), request("four"))
+        assert error.value.status_code == 422
+        assert (await db.execute(select(PaidImprovement))).scalars().all() == []
+
+
+async def test_existing_key_cancellation_survives_input_limit_reduction(
+    quota_sessions, paid_owner, monkeypatch
+):
+    from app.db.models import PaidAllowance
+    from app.services.paid_improvements import PaidImprovementService
+
+    key = str(uuid4())
+    operation, _ = await start(quota_sessions, paid_owner, key)
+    monkeypatch.setattr(settings, "prompt_input_max_chars", 1)
+    async with quota_sessions() as db:
+        service = PaidImprovementService(db)
+        cancelled = await service.cancel_key(paid_owner, key, request())
+        assert cancelled.id == operation.id and cancelled.status == "cancelled"
+        late = await service.finish(paid_owner, operation.id, result(operation.id))
+        assert late.status == "cancelled" and late.result is None
+        bucket = (await db.execute(select(PaidAllowance))).scalar_one()
+        assert (bucket.consumed, bucket.reserved) == (0, 0)
+
+
 async def test_concurrent_same_key_has_one_executor(quota_sessions, paid_owner):
     key = str(uuid4())
     runs = await asyncio.gather(*[start(quota_sessions, paid_owner, key) for _ in range(5)])
@@ -460,7 +543,6 @@ async def test_key_cancellation_fences_request_still_fetching_authority(
     try:
         await asyncio.wait_for(entered.wait(), 5)
         async with quota_sessions() as db:
-            monkeypatch.setattr(settings, "prompt_input_max_chars", 1)
             cancelled = await PaidImprovementService(db).cancel_key(paid_owner, key, request())
             assert cancelled.status == "cancelled"
         resume.set()

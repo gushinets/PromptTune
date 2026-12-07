@@ -169,7 +169,9 @@ Existing guest/legacy `/v1/improve` requests retain installation quota behavior.
 Migration `011` adds `paid_allowances` and `paid_improvements`. Allowance counters
 are scoped by verified consumer/tenant/region/user and the original `allowance_id`.
 Snapshot refresh, loss of access, logout and restoring the same allowance never
-reset consumed or reserved units. A new allowance has independent counters.
+reset consumed or reserved units. Accepted authority quantity changes are persisted
+under the allowance lock during balance reads, so later completion reports the
+updated total while retaining those counters. A new allowance has independent counters.
 
 All paid endpoints require the opaque backend Portal session and send
 `Cache-Control: no-store`, including errors. No identity in a request body or
@@ -250,7 +252,8 @@ After the result draft is persisted, an owner/key ACK may reconcile that journal
 even when its operation cache is absent or still pending.
 Account epoch and verified owner checks surround network/storage boundaries.
 History reopening acknowledges delivery with `ACK_PAID_HISTORY` only after the
-editor commits and persists the matching result draft. Matching uses the verified owner and original
+editor commits and persists the matching result draft. History controls and their
+open callback stay disabled until initial draft restoration finishes. Matching uses the verified owner and original
 input/context plus idempotency key, so a journal whose first POST response was
 lost can be reconciled even without a saved operation ID. A known mismatched ID
 or key never retires another journal. Native insertion waits for controlled
@@ -310,7 +313,11 @@ ready message does not wait for snapshot completion or hosting-window lookup.
 Snapshot failure is retained safely rather than replaced by a later lookup.
 A delayed matching submission validates sender, input/context and epoch, then
 cancels only the captured operation in a verified normal context and exits before
-model execution. Older claims without input metadata cannot late-bind an explicit
+model execution. If Cancel arrives before the ready acknowledgement is processed,
+the view keeps the owner port alive, repeats Cancel after READY and still sends
+the original matching request to consume the captured cancellation and release
+its owner slot. Unconfirmed cancellation transport suppresses that submission
+instead of risking normal work. Older claims without input metadata cannot late-bind an explicit
 Cancel to a new journal. Ordinary closure does not retain a server-cancellation intent. Owner
 registrations are capped at 128; capacity rejects new claims instead of evicting
 an outstanding explicit cancellation. Later retries share the same
@@ -318,9 +325,11 @@ cancellation barrier. Cancellation promises coalesce only for the same captured
 idempotency key (or pre-journal flight); retries wait for every outstanding
 fence for that logical input. Cancel during post-cleanup credential validation
 still targets the captured old operation, rather than a replacement flight.
-Cancellation fences do not enforce the current new-work text limit: a request
-accepted by an older instance can still be cancelled on an instance with a
-lower limit during rollout.
+Cancellation of an existing owner/key operation bypasses the current new-work
+text limit, so an accepted request remains cancellable after a limit reduction.
+A previously unseen cancellation key must pass the current text-length limit
+before it can create a pre-admission tombstone. No oversized new history row is
+persisted by that path.
 
 A definitive package absence/disabled capability or exhaustion refusal may
 return `detail.code=paid_admission_refused`, `key_retired=true` and the matching
@@ -329,6 +338,13 @@ coherence lock. If the operation already exists it replays that state; otherwise
 it commits a terminal cancellation fence without a reservation before publishing
 the refusal. The client can then retire that exact unused journal safely.
 Transport failures, unmarked refusals and mismatched keys retain recovery state.
+
+Idempotency belongs to the verified owner and the caller's original operation key,
+not to prompt text alone. The originating browser keeps that key in its durable
+journal. Another device recovers a paid result by opening authenticated history;
+submitting the same prompt there without the original key is a new paid operation
+and may consume another unit. Same-key retries across independent sessions still
+replay the original state/result without another debit, as required by DEV-957.
 
 The account control exposes paid history and reopening, including older pages;
 this uses authenticated background messages and works on another device after
@@ -367,7 +383,9 @@ purchased package. A paid-refusal refresh can also fall back to installation
 quota after package access ends: available capacity clears that refusal, while
 zero availability uses the refreshed source's exhausted or pending message. The
 lookup can update an error only if it still belongs to the refusal that started
-that lookup, preserving errors from newer requests. Purchased balances use
+that refusal, preserving errors from newer requests. Its identity remains tracked
+through subsequent accepted focus and periodic quota refreshes, so reserved work
+finishing can clear the pending message or replace it with confirmed exhaustion. Purchased balances use
 package-specific exhausted copy in the banner, with no free monthly renewal or
 email bonus offer. Paid tooltip and accessible balance text likewise omit
 monthly installation-quota descriptions.

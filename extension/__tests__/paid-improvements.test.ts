@@ -265,17 +265,31 @@ it("keeps changed inputs and different owners separate", async () => {
   expect(keys[2]).not.toBe(keys[0]);
 });
 
-it("never falls back to installation quota on paid access outage or exhaustion", async () => {
+it("never falls back to installation quota when the paid POST is exhausted", async () => {
   network(async () => reply({ detail: "exhausted" }, 429));
   await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("429");
+  expect(paths).toContain("/v1/paid-improvements");
   expect(paths).not.toContain("/v1/improve");
+});
+
+it("never falls back to installation quota on a paid access outage", async () => {
+  network(async (key) => reply(operation(key)));
+  const previous = global.fetch;
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => reply({ detail: "unavailable" }, 503)),
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/v1/paid-access" || path === "/v1/improve") {
+        paths.push(path);
+        return reply({ detail: "unavailable" }, 503);
+      }
+      return previous(url, init);
+    }),
   );
-  await expect(apiClient.improve({ ...req, text: "other" }, undefined, "epoch-a")).rejects.toThrow(
-    "503",
-  );
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("503");
+  expect(paths).toContain("/v1/paid-access");
+  expect(paths).not.toContain("/v1/improve");
+  expect(keys).toHaveLength(0);
 });
 
 it("polls the same pending operation and only returns the saved result", async () => {
@@ -349,8 +363,12 @@ it("coalesces overlapping calls while authority lookup waits", async () => {
   );
   const first = apiClient.improve(req, undefined, "epoch-a");
   await waiting;
-  const second = apiClient.improve(req, undefined, "epoch-a");
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  const secondController = new AbortController();
+  const secondEntered = abortListenerEntered(secondController.signal);
+  const second = apiClient.improve(req, secondController.signal, "epoch-a");
+  await secondEntered;
+  expect(lookups).toBe(1);
+  expect(keys).toHaveLength(0);
   release();
   const results = await Promise.all([first, second]);
   expect(results[0].request_id).toBe(results[1].request_id);
@@ -433,8 +451,9 @@ it("does not cancel shared work when one of its two callers disconnects", async 
   const first = apiClient.improve(req, undefined, "epoch-a");
   await waiting;
   const controller = new AbortController();
+  const secondEntered = abortListenerEntered(controller.signal);
   const second = apiClient.improve(req, controller.signal, "epoch-a");
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await secondEntered;
   controller.abort(new DOMException("Disconnected", "AbortError"));
   await expect(second).rejects.toThrow("Disconnected");
   release();
@@ -712,9 +731,12 @@ it("waits for a cancelled flight to settle before starting an immediate retry", 
   await waiting;
   controller.abort(new DOMException("User cancelled improvement", "AbortError"));
   await cancelling;
-  const retry = apiClient.improve(req, undefined, "epoch-a");
+  const retryController = new AbortController();
+  const retryEntered = abortListenerEntered(retryController.signal);
+  const retry = apiClient.improve(req, retryController.signal, "epoch-a");
   const retried = expect(retry).resolves.toMatchObject({ improved_text: "paid result" });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await retryEntered;
+  expect(posts).toBe(1);
   expect(keys).toHaveLength(1);
   release();
   await firstRejected;

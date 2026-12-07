@@ -6,6 +6,7 @@ import browser from "webextension-polyfill";
 import { ApiError, apiClient } from "@shared/api-client";
 import { isPopupSessionDraft, type PopupSessionDraft } from "@shared/storage";
 import { FEATURES, LIMITS } from "@shared/constants";
+import { AccountBoundary } from "@shared/account-boundary";
 import { App } from "../entrypoints/popup/App";
 import { createPortPair } from "./port-mock";
 
@@ -189,6 +190,65 @@ describe("App", () => {
       }),
     );
   });
+
+  it.each(["before READY", "before READY continuation", "failed cancellation"])(
+    "handles owner registration during explicit cancellation: %s",
+    async (timing) => {
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "captured prompt");
+      const { client, server } = createPortPair();
+      let registration!: { client_request_id: string; recovery_input: { text: string } };
+      server.onMessage.addListener((message) => {
+        registration = message as typeof registration;
+      });
+      vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+      await act(async () => getImproveButton(container).click());
+      expect(registration.recovery_input.text).toBe("captured prompt");
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      const events: string[] = [];
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const { type, payload } = message as {
+          type: string;
+          payload?: { client_request_id: string; text?: string };
+        };
+        if (type === "CANCEL_IMPROVE") {
+          events.push("cancel");
+          if (timing === "failed cancellation") throw new Error("message unavailable");
+          return { canceled: true };
+        }
+        if (type === "IMPROVE_REQUEST") {
+          events.push("consume cancellation");
+          expect(payload?.client_request_id).toBe(registration.client_request_id);
+          expect(payload?.text).toBe("captured prompt");
+          return { type: "IMPROVE_ERROR", error: { kind: "abort", message: "cancelled" } };
+        }
+        return normal(message);
+      });
+      if (timing !== "before READY continuation") {
+        await act(async () => findButton(container, "Cancel").click());
+        expect(client.disconnect).not.toHaveBeenCalled();
+        await setOriginalPrompt(container, "newer prompt");
+        await act(async () =>
+          server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
+        );
+      } else {
+        client.onMessage.addListener(() => findButton(container, "Cancel").click());
+        await act(async () =>
+          server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
+        );
+      }
+      await flushEffects();
+      expect(events).toEqual(
+        timing === "failed cancellation"
+          ? ["cancel"]
+          : ["cancel", "cancel", "consume cancellation"],
+      );
+      expect(client.disconnect).toHaveBeenCalledTimes(1);
+      expect(container.querySelector(".error-toast")).toBeNull();
+      expect(getImproveButton(container).disabled).toBe(false);
+    },
+  );
 
   it("describes available paid improvements without free monthly renewal copy", async () => {
     const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
@@ -513,6 +573,111 @@ describe("App", () => {
     },
   );
 
+  it.each([
+    { refresh: "focus", available: true, supersede: false, newerError: false },
+    { refresh: "periodic", available: false, supersede: false, newerError: false },
+    { refresh: "focus", available: true, supersede: true, newerError: false },
+    { refresh: "focus", available: true, supersede: false, newerError: true },
+  ])(
+    "reconciles a pending refusal on $refresh updates (available=$available, supersede=$supersede, newerError=$newerError)",
+    async ({ refresh, available, supersede, newerError }) => {
+      let lookups = 0;
+      let requests = 0;
+      let release!: (value: unknown) => void;
+      const pending = new Promise((resolve) => {
+        release = resolve;
+      });
+      const quota = (remaining: number, exhausted = false) => ({
+        type: "LIMITS_RESULT",
+        payload: {
+          rate_limit: {
+            quota_source: "paid",
+            remaining,
+            total: 1,
+            pending_improvements: remaining ? 0 : 1,
+            exhausted,
+            per_day_remaining: remaining,
+            per_day_total: 1,
+            per_minute_remaining: 1,
+            per_minute_total: 1,
+          },
+        },
+      });
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const { type } = message as { type: string };
+        if (type === "GET_LIMITS") {
+          ++lookups;
+          if (lookups === 1) return quota(1);
+          if (lookups === 2) return supersede ? pending : quota(0);
+          return quota(available ? 1 : 0, !available);
+        }
+        if (type === "IMPROVE_REQUEST") {
+          if (++requests > 1) throw new Error("Failed to fetch");
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 429,
+              detail: "Reserved",
+              quota_source: "paid",
+            },
+          };
+        }
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      await act(async () => getImproveButton(container).click());
+      expect(container.querySelector(".error-toast")?.textContent).toContain(
+        "Improvements are still processing",
+      );
+      if (newerError) await act(async () => getImproveButton(container).click());
+      await act(async () => {
+        if (refresh === "focus") window.dispatchEvent(new Event("focus"));
+        else await vi.advanceTimersByTimeAsync(60_000);
+      });
+      if (newerError)
+        expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+      else if (available) expect(container.querySelector(".error-toast")).toBeNull();
+      else
+        expect(container.querySelector(".error-toast")?.textContent).toContain(
+          "Your purchased improvements have been used",
+        );
+      if (supersede) {
+        await act(async () => release(quota(0)));
+        expect(container.querySelector(".error-toast")).toBeNull();
+        expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("1/1");
+      }
+    },
+  );
+
+  it("blocks paid history until delayed initial draft restoration completes", async () => {
+    let restore!: (value: Record<string, unknown>) => void;
+    const delayed = new Promise<Record<string, unknown>>((resolve) => {
+      restore = resolve;
+    });
+    const get = vi.mocked(browser.storage.local.get).getMockImplementation()!;
+    vi.mocked(browser.storage.local.get).mockImplementation((keys) =>
+      keys === "audience_mode" ? delayed : get(keys),
+    );
+    await mountPaidHistory();
+    const history = findButton(container, "Paid improvement history");
+    expect(history.disabled).toBe(true);
+    await act(async () => history.click());
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "PAID_HISTORY" }),
+    );
+    await act(async () => restore({ audience_mode: "ai" }));
+    expect(findButton(container, "Paid improvement history").disabled).toBe(false);
+    await act(async () => findButton(container, "Paid improvement history").click());
+    await act(async () => findButton(container, "history prompt").click());
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "history result",
+    );
+  });
+
   async function mountPaidHistory(reopen?: () => Promise<unknown>) {
     const saved = {
       operation_id: "history-op",
@@ -635,7 +800,13 @@ describe("App", () => {
       if (variant === "goal") transferred.goal = "general";
       if (variant === "malformed") transferred.paidHistoryDelivery.receipt.status = "pending";
       if (variant === "owner") transferred.accountEpoch = "other-owner";
-      await act(async () => root.render(<App initialDraft={transferred} />));
+      await act(async () =>
+        root.render(
+          <AccountBoundary>
+            <App initialDraft={transferred} />
+          </AccountBoundary>,
+        ),
+      );
       await flushEffects();
       if (variant === "matching") {
         expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
@@ -644,6 +815,7 @@ describe("App", () => {
         expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack);
       } else {
         expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+        if (variant === "owner") expect(container.querySelector(".improved-textarea")).toBeNull();
       }
     },
   );
