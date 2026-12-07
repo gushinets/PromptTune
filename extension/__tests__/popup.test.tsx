@@ -336,6 +336,64 @@ describe("App", () => {
     },
   );
 
+  it.each([
+    { source: "paid", exhausted: true, expected: "Your purchased improvements have been used" },
+    { source: "paid", exhausted: false, expected: "Improvements are still processing" },
+    {
+      source: "installation",
+      exhausted: true,
+      expected: "You've used all 1 improvements this month.",
+    },
+  ])(
+    "uses refreshed $source quota copy when preflight returns exhausted=$exhausted",
+    async ({ source, exhausted, expected }) => {
+      let lookups = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "GET_LIMITS") {
+          lookups++;
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: lookups === 1 ? "installation" : source,
+                remaining: 0,
+                total: 1,
+                pending_improvements: lookups === 1 || !exhausted ? 1 : 0,
+                exhausted: lookups > 1 && exhausted,
+                bonus_claimed: true,
+                per_day_remaining: 0,
+                per_day_total: 1,
+                per_minute_remaining: 1,
+                per_minute_total: 1,
+              },
+            },
+          };
+        }
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      expect(getImproveButton(container).disabled).toBe(false);
+      const before = lookups;
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(lookups).toBeGreaterThan(before);
+      expect(container.querySelector(".error-toast")?.textContent).toContain(expected);
+      if (source === "paid") {
+        expect(container.querySelector(".error-toast")?.textContent).not.toContain("month");
+        expect(container.querySelector(".upgrade-banner")?.textContent).toContain(expected);
+      }
+      expect(
+        vi
+          .mocked(browser.runtime.sendMessage)
+          .mock.calls.some(([msg]) => (msg as { type: string }).type === "IMPROVE_REQUEST"),
+      ).toBe(false);
+      expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("original");
+    },
+  );
+
   it("keeps a newer network error when an older paid refusal refresh completes", async () => {
     let release!: (value: unknown) => void;
     const gate = new Promise((resolve) => {

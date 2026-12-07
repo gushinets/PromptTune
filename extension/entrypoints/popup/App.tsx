@@ -1064,7 +1064,9 @@ function OptimizerApp({
           setError({
             type: "rate-limit",
             message: isPeriodQuotaExhausted(limits)
-              ? t.errorRateLimitMessage(limits.total ?? limits.per_day_total)
+              ? limits.quota_source === "paid"
+                ? t.paidQuotaExhausted
+                : t.errorRateLimitMessage(limits.total ?? limits.per_day_total)
               : t.quotaPending,
           });
           return;

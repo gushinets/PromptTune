@@ -360,7 +360,10 @@ fully used package from units temporarily reserved by pending improvements. At
 zero availability, the explicit paid `exhausted=true` flag takes precedence over
 remaining reservations: committed usage can exhaust a reduced package even while
 other operations remain pending. A reservation without confirmed exhaustion
-still shows the pending message. Banner and refusal toast share this rule. The
+still shows the pending message. Banner and refusal toast share this rule. A
+zero-balance Improve preflight also selects its message from the refreshed
+quota source, including a transition from installation quota to a restored
+purchased package. The
 lookup can update an error only if it still belongs to the refusal that started
 that lookup, preserving errors from newer requests. Purchased balances use
 package-specific exhausted copy in the banner, with no free monthly renewal or
