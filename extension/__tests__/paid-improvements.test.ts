@@ -163,7 +163,7 @@ function abortListenerEntered(signal: AbortSignal) {
   return entered.promise;
 }
 
-function network(paid: (key: string) => Promise<Response>) {
+function network(paid: (key: string, signal: AbortSignal) => Promise<Response>) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -192,7 +192,7 @@ function network(paid: (key: string) => Promise<Response>) {
         expect(init?.headers).toMatchObject({ Authorization: "Bearer token-a" });
         const body = JSON.parse(init?.body as string);
         keys.push(body.idempotency_key);
-        return paid(body.idempotency_key);
+        return paid(body.idempotency_key, init?.signal as AbortSignal);
       }
       throw new Error(`Unexpected route ${path}`);
     }),
@@ -229,6 +229,7 @@ it("keeps a durable key through a lost response and worker reload", async () => 
   await paidImprovements.acknowledge(delivered.paid_receipt!, "epoch-a");
   // An intentional new improvement after a known success gets a new key.
   await restarted.improve(req, undefined, "epoch-a");
+  expect(keys).toHaveLength(3);
   expect(keys[2]).not.toBe(firstKey);
 });
 
@@ -272,6 +273,88 @@ it("never falls back to installation quota when the paid POST is exhausted", asy
   expect(paths).toContain("/v1/paid-improvements");
   expect(paths).not.toContain("/v1/improve");
 });
+
+const malformedPaidPayloads = [
+  null,
+  [],
+  ["unknown"],
+  "unknown",
+  42,
+  true,
+  {},
+  { allowance_id: 42 },
+  { allowance_id: "" },
+  { per_minute_remaining: 1, per_minute_total: 1, per_day_remaining: "1", per_day_total: 1 },
+].map((payload) => ({ payload }));
+
+it.each(malformedPaidPayloads)(
+  "rejects malformed successful paid access $payload without installation fallback",
+  async ({ payload }) => {
+    network(async (key) => reply(operation(key)));
+    const previous = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/paid-access" || path === "/v1/improve") {
+          paths.push(path);
+          return path === "/v1/paid-access"
+            ? reply(payload)
+            : reply({ request_id: "legacy", improved_text: "fallback" });
+        }
+        return previous(url, init);
+      }),
+    );
+    await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toMatchObject({
+      status: 502,
+    });
+    expect(paths).toContain("/v1/paid-access");
+    expect(paths).not.toContain("/v1/improve");
+    expect(keys).toHaveLength(0);
+  },
+);
+
+it.each(malformedPaidPayloads)(
+  "rejects malformed successful paid limits $payload without installation fallback",
+  async ({ payload }) => {
+    network(async (key) => reply(operation(key)));
+    const previous = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/paid-limits" || path === "/v1/limits") {
+          paths.push(path);
+          return path === "/v1/paid-limits" ? reply(payload) : reply({});
+        }
+        return previous(url, init);
+      }),
+    );
+    await expect(apiClient.limits("device")).rejects.toMatchObject({ status: 502 });
+    expect(paths).toContain("/v1/paid-limits");
+    expect(paths).not.toContain("/v1/limits");
+  },
+);
+
+it.each(malformedPaidPayloads)(
+  "delivers a paid result while omitting malformed quota enrichment $payload",
+  async ({ payload }) => {
+    network(async (key) => reply(operation(key)));
+    const previous = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) =>
+        new URL(url).pathname === "/v1/paid-limits" ? reply(payload) : previous(url, init),
+      ),
+    );
+    const result = await apiClient.improve(req, undefined, "epoch-a");
+    expect(result.improved_text).toBe("paid result");
+    expect(result.paid_receipt).toBeDefined();
+    expect(result.rate_limit).toBeUndefined();
+    expect(paths).not.toContain("/v1/improve");
+    expect(paths).not.toContain("/v1/limits");
+  },
+);
 
 it("never falls back to installation quota on a paid access outage", async () => {
   network(async (key) => reply(operation(key)));
@@ -480,10 +563,10 @@ it("explicit cancellation persists a server fence using the unresolved key", asy
   const waiting = new Promise<void>((resolve) => {
     entered = resolve;
   });
-  network(async () => {
+  network(async (_key, signal) => {
     entered();
     return new Promise<Response>((_resolve, reject) =>
-      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+      signal.addEventListener("abort", () => reject(signal.reason), {
         once: true,
       }),
     );
@@ -696,11 +779,11 @@ it("waits for a cancelled flight to settle before starting an immediate retry", 
     entered = resolve;
   });
   let posts = 0;
-  network(async (key) => {
+  network(async (key, signal) => {
     if (++posts === 1) {
       entered();
       return new Promise<Response>((_resolve, reject) =>
-        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+        signal.addEventListener("abort", () => reject(signal.reason), {
           once: true,
         }),
       );
@@ -845,14 +928,14 @@ it("keeps later retries behind the entire pending cancellation fence", async () 
     finishAbort = resolve;
   });
   let count = 0;
-  network(async (key) => {
+  network(async (key, signal) => {
     if (++count === 1) {
       entered();
       return new Promise<Response>((_resolve, reject) =>
-        controller.signal.addEventListener(
+        signal.addEventListener(
           "abort",
           () => {
-            void abortCleanup.then(() => reject(controller.signal.reason));
+            void abortCleanup.then(() => reject(signal.reason));
           },
           { once: true },
         ),
@@ -987,13 +1070,13 @@ it("carries explicit cancellation through a prior disconnected flight to its ori
   const cleanup = new Promise<void>((resolve) => {
     release = resolve;
   });
-  network(async () => {
+  network(async (_key, signal) => {
     entered();
     return new Promise<Response>((_resolve, reject) =>
-      original.signal.addEventListener(
+      signal.addEventListener(
         "abort",
         () => {
-          void cleanup.then(() => reject(original.signal.reason));
+          void cleanup.then(() => reject(signal.reason));
         },
         { once: true },
       ),
@@ -1176,13 +1259,13 @@ it("cancels distinct captured journal keys independently and waits for every fen
   const posted = checkpoint();
   const cleanup = checkpoint();
   const controller = new AbortController();
-  network(async () => {
+  network(async (_key, signal) => {
     posted.resolve();
     return new Promise<Response>((_resolve, reject) => {
-      controller.signal.addEventListener(
+      signal.addEventListener(
         "abort",
         () => {
-          void cleanup.promise.then(() => reject(controller.signal.reason));
+          void cleanup.promise.then(() => reject(signal.reason));
         },
         { once: true },
       );
@@ -1253,14 +1336,14 @@ it("keeps cancellation during cleanup credentials bound to the previous flight",
   const posted = checkpoint();
   const cleanup = checkpoint();
   let attempts = 0;
-  network(async (key) => {
+  network(async (key, signal) => {
     if (++attempts > 1) return reply(operation(key));
     posted.resolve();
     return new Promise<Response>((_resolve, reject) => {
-      original.signal.addEventListener(
+      signal.addEventListener(
         "abort",
         () => {
-          void cleanup.promise.then(() => reject(original.signal.reason));
+          void cleanup.promise.then(() => reject(signal.reason));
         },
         { once: true },
       );

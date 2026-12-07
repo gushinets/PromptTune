@@ -38,3 +38,26 @@ it("relays getCurrent from the view and never guesses the background's focused w
     browser.windows.getCurrent = priorCurrent;
   }
 });
+
+it.each([false, true])(
+  "checks cancellation after hosting-window lookup (lookup failure=%s)",
+  async (fails) => {
+    const priorCurrent = browser.windows.getCurrent;
+    let release!: (value: never) => void;
+    const lookup = new Promise((resolve, reject) => {
+      release = fails ? reject : resolve;
+    });
+    Object.assign(browser.windows, { getCurrent: vi.fn().mockReturnValue(lookup) });
+    vi.mocked(browser.runtime.sendMessage).mockClear();
+    let active = true;
+    const pending = sendViewMessage({ type: "IMPROVE_REQUEST" }, () => active);
+    active = false;
+    release((fails ? new Error("unavailable") : { id: 21, incognito: false }) as never);
+    try {
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      browser.windows.getCurrent = priorCurrent;
+    }
+  },
+);

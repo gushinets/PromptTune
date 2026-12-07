@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import ImproveRequest, ImproveResponse, RateLimitInfo
 from app.api.validation import validate_improve_text_length
+from app.config import settings
 from app.db.models import PaidAllowance, PaidImprovement
 from app.goals import normalize_goal_selection
 from app.services.errors import PaidOperationTerminalError, UpstreamBadResponseError
@@ -115,9 +116,21 @@ class PaidImprovementService:
             self._replay(existing, fingerprint)
             return await self.get(identity, existing.id), False
         await self.db.rollback()
-        validate_improve_text_length(req.text)
-        if not req.text.strip():
-            raise HTTPException(422, "Prompt text is required")
+        try:
+            validate_improve_text_length(req.text)
+            if not req.text.strip():
+                raise HTTPException(422, "Prompt text is required")
+            # PostgreSQL JSONB cannot represent U+0000 in any string field.
+            # Validate after lookup so accepted work remains recoverable even
+            # when non-fingerprinted client metadata has subsequently changed.
+            if any(
+                isinstance(value, str) and "\x00" in value for value in req.model_dump().values()
+            ):
+                raise HTTPException(422, "Request fields must not contain U+0000")
+        except HTTPException as error:
+            return await self._retire_refused_key(
+                identity, key, req, error.status_code, error.detail
+            )
         try:
             authority = await PortalAccessService(self.db).admit(identity, identity.policy_revision)
         except HTTPException as error:
@@ -330,6 +343,27 @@ class PaidImprovementService:
             if existing is not None:
                 self._replay(existing, fingerprint)
                 return await self.cancel(identity, existing.id)
+            # The coherence lock serializes distinct keys for this owner too.
+            # These permanent, unmetered fences need a separate lifetime bound;
+            # eviction would permit a delayed matching POST to execute later.
+            fence_count = (
+                await self.db.execute(
+                    select(func.count())
+                    .select_from(PaidImprovement)
+                    .where(
+                        *_owner(PaidImprovement, identity),
+                        PaidImprovement.bucket_id.is_(None),
+                    )
+                )
+            ).scalar_one()
+            if fence_count >= settings.paid_compact_fence_limit:
+                raise HTTPException(
+                    429,
+                    {
+                        "code": "paid_fence_capacity_exhausted",
+                        "message": "Paid cancellation fence capacity exhausted",
+                    },
+                )
             # Admission may already have validated this request on an instance
             # with a higher input limit. Cancellation must still fence that POST.
             # Keep its original fingerprint, but retain no unadmitted prompt text

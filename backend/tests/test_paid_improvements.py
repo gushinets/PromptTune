@@ -885,3 +885,168 @@ async def test_admission_refusal_replays_existing_operation_instead_of_retiring_
         resume.set()
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_length_refusal_retires_key_with_compact_fence(
+    paid_api, quota_sessions, monkeypatch, mock_litellm
+):
+    from app.db.models import PaidAllowance, PaidImprovement
+
+    monkeypatch.setattr(settings, "prompt_input_max_chars", 3)
+    payload = {**request("private oversized prompt").model_dump(), "idempotency_key": str(uuid4())}
+    response = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert response.status_code == 422
+    assert response.json()["detail"]["key_retired"] is True
+    async with quota_sessions() as db:
+        fence = (await db.execute(select(PaidImprovement))).scalar_one()
+        assert fence.bucket_id is None and fence.request["text"] == ""
+        assert len(json.dumps(fence.request)) < 128
+        assert (await db.execute(select(PaidAllowance))).scalars().all() == []
+    replay = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert replay.status_code == 200 and replay.json()["status"] == "cancelled"
+    assert mock_litellm.await_count == 0
+
+
+async def test_lower_limit_refusal_rechecks_concurrently_accepted_key(
+    quota_sessions, paid_owner, monkeypatch
+):
+    from app.services.paid_improvements import PaidImprovementService
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    lookup = PaidImprovementService._key
+    first = True
+
+    async def delayed_lookup(self, identity, key):
+        nonlocal first
+        operation = await lookup(self, identity, key)
+        if first:
+            first = False
+            entered.set()
+            await resume.wait()
+        return operation
+
+    monkeypatch.setattr(PaidImprovementService, "_key", delayed_lookup)
+    key = str(uuid4())
+    pending = asyncio.create_task(start(quota_sessions, paid_owner, key))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        accepted, fresh = await start(quota_sessions, paid_owner, key)
+        assert fresh
+        monkeypatch.setattr(settings, "prompt_input_max_chars", 1)
+        resume.set()
+        replay, fresh = await asyncio.wait_for(pending, 5)
+        assert not fresh and replay.id == accepted.id and replay.status == "pending"
+    finally:
+        resume.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "field", ["text", "installation_id", "client", "client_version", "site", "page_url"]
+)
+async def test_nul_request_fields_retire_without_jsonb_failure_or_reservation(
+    paid_api, quota_sessions, mock_litellm, field
+):
+    from app.db.models import PaidAllowance, PaidImprovement
+
+    payload = {**request().model_dump(), field: "private\x00value", "idempotency_key": str(uuid4())}
+    response = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert response.status_code == 422
+    assert response.json()["detail"]["key_retired"] is True
+    async with quota_sessions() as db:
+        fence = (await db.execute(select(PaidImprovement))).scalar_one()
+        assert fence.bucket_id is None and fence.request["text"] == ""
+        assert "private" not in json.dumps(fence.request)
+        assert "\\u0000" not in json.dumps(fence.request)
+        assert (await db.execute(select(PaidAllowance))).scalars().all() == []
+    replay = await paid_api.post("/v1/paid-improvements", json=payload)
+    assert replay.status_code == 200 and replay.json()["status"] == "cancelled"
+    assert mock_litellm.await_count == 0
+
+
+async def test_existing_key_replays_before_nul_metadata_validation(quota_sessions, paid_owner):
+    key = str(uuid4())
+    accepted, _ = await start(quota_sessions, paid_owner, key)
+    replay, fresh = await start(
+        quota_sessions, paid_owner, key, request(installation_id="device\x00replacement")
+    )
+    assert not fresh and replay.id == accepted.id
+
+
+async def test_compact_fence_cap_is_atomic_and_keeps_known_operations_available(
+    quota_sessions, paid_owner, monkeypatch
+):
+    from app.db.models import PaidImprovement
+    from app.services.paid_improvements import PaidImprovementService
+
+    monkeypatch.setattr(settings, "paid_compact_fence_limit", 2, raising=False)
+    accepted_key = str(uuid4())
+    accepted, _ = await start(quota_sessions, paid_owner, accepted_key)
+
+    async def cancel_unseen():
+        key = str(uuid4())
+        async with quota_sessions() as db:
+            try:
+                return await PaidImprovementService(db).cancel_key(paid_owner, key, request())
+            except HTTPException as error:
+                assert error.status_code == 429
+                assert error.detail["code"] == "paid_fence_capacity_exhausted"
+                assert error.detail.get("key_retired") is not True
+                return None
+
+    outcomes = await asyncio.gather(*(cancel_unseen() for _ in range(6)))
+    fences = [operation for operation in outcomes if operation is not None]
+    assert len(fences) == 2
+    async with quota_sessions() as db:
+        stored = (await db.execute(select(PaidImprovement))).scalars().all()
+        assert len(stored) == 3
+        service = PaidImprovementService(db)
+        assert (await service.get(paid_owner, accepted.id)).status == "pending"
+        assert len(await service.list(paid_owner)) == 3
+        assert (await service.cancel_key(paid_owner, accepted_key, request())).status == "cancelled"
+        assert (
+            await service.cancel_key(paid_owner, fences[0].idempotency_key, request())
+        ).id == fences[0].id
+    replay, fresh = await start(quota_sessions, paid_owner, accepted_key)
+    assert not fresh and replay.id == accepted.id
+    # The cap applies only to compact fences; paid capacity remains usable.
+    replacement, fresh = await start(quota_sessions, paid_owner, str(uuid4()))
+    assert fresh and replacement.status == "pending"
+
+
+@pytest.mark.parametrize("refusal", ["length", "nul", "denied", "exhausted"])
+async def test_refusal_at_fence_cap_has_no_false_retirement_proof(
+    paid_api, quota_sessions, paid_owner, monkeypatch, refusal
+):
+    from app.db.models import PaidImprovement
+    from app.services import portal_access
+    from app.services.paid_improvements import PaidImprovementService
+
+    monkeypatch.setattr(settings, "paid_compact_fence_limit", 1, raising=False)
+    async with quota_sessions() as db:
+        await PaidImprovementService(db).cancel_key(paid_owner, str(uuid4()), request())
+    req = request()
+    if refusal == "length":
+        monkeypatch.setattr(settings, "prompt_input_max_chars", 1)
+    elif refusal == "nul":
+        req = request("private\x00text")
+    elif refusal == "denied":
+
+        async def no_access(identity):
+            return snapshot(access_revision=8, grants=[], allowances=[])
+
+        monkeypatch.setattr(portal_access, "fetch_snapshot", no_access)
+    else:
+        await start(quota_sessions, paid_owner, str(uuid4()))
+    key = str(uuid4())
+    response = await paid_api.post(
+        "/v1/paid-improvements", json={**req.model_dump(), "idempotency_key": key}
+    )
+    assert response.status_code == 429
+    assert response.json()["detail"]["code"] == "paid_fence_capacity_exhausted"
+    assert response.json()["detail"].get("key_retired") is not True
+    async with quota_sessions() as db:
+        assert (
+            await db.execute(select(PaidImprovement).where(PaidImprovement.idempotency_key == key))
+        ).scalar_one_or_none() is None

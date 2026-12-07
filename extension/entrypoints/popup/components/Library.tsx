@@ -11,10 +11,11 @@ function estimateStorageBytes(entries: LibraryEntry[]): string {
 }
 
 interface LibraryProps {
+  onSearchChange?: () => void;
   onCountChange?: (count: number) => void;
 }
 
-export function Library({ onCountChange }: LibraryProps) {
+export function Library({ onCountChange, onSearchChange }: LibraryProps) {
   const t = useT();
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
@@ -54,7 +55,13 @@ export function Library({ onCountChange }: LibraryProps) {
 
   return (
     <div className="library">
-      <SearchBar query={searchQuery} onChange={setSearchQuery} />
+      <SearchBar
+        query={searchQuery}
+        onChange={(query) => {
+          if (query !== searchQuery) onSearchChange?.();
+          setSearchQuery(query);
+        }}
+      />
       {entries.length === 0 ? (
         <p className="empty-state">{t.emptyStateNoPrompts}</p>
       ) : filtered.length === 0 ? (

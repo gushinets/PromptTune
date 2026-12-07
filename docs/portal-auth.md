@@ -227,7 +227,10 @@ that work was cancelled. A successful result can be recovered by key or history.
 The extension checks purchased access for signed-in work. An explicit
 `paid_access_denied` absence or `paid_access_disabled` capability signal permits
 installation quota for new work; outages, malformed
-authority and paid exhaustion never fall back silently. Before sending paid
+authority and paid exhaustion never fall back silently. Verified paid absence
+uses a distinct internal marker; a successful null or malformed access/limits
+payload is an error, never installation fallback. Invalid quota enrichment is
+omitted without hiding an already paid result. Before sending paid
 work, the extension saves a random key and exact request under a scoped input
 digest in local storage. This lookup uses text/mode/goal rather than incidental
 client version/site/page metadata, so extension updates and moving the same input
@@ -240,7 +243,8 @@ its committed-view autosave effect only after the draft setter explicitly confir
 succeeds and while that effect remains active. Closing the view or failing the
 draft write retains recovery. Native insertion acknowledges only after successful
 insertion. `ACK_PAID_RESULT` checks the current owner/epoch and exact journal
-key, idempotency key and operation ID before removal. A lost or failed ACK leaves
+key, idempotency key and operation ID before removal. Draft delivery metadata
+remains pending until the background confirms `{ok:true}`. A lost or failed ACK leaves
 the receipt recoverable; an old ACK cannot clear newer work. A retry reopens the
 same operation through its authenticated owner-only GET. A new intentional
 improvement after acknowledged delivery gets a new key. Failed/cancelled/expired
@@ -314,13 +318,16 @@ permanent no-op; later work cannot become that cancellation's target. The owner
 ready message does not wait for snapshot completion or hosting-window lookup.
 Snapshot failure is retained safely rather than replaced by a later lookup.
 A normal matching submission validates sender, input/context and epoch before
-paid work. Explicit Cancel first aborts the registered request locally, then the
+paid work. The view rechecks its cancellation guard after hosting-window lookup,
+immediately before message dispatch, so cancelled text is never sent late. Explicit Cancel first aborts the registered request locally, then the
 view resolves its hosting window and sends a source-bound cancellation after
 READY. The background verifies normal context and executes the captured target
 without requiring a future Improve submission or a successful reply to the view.
 Its callback continues independently if the port closes. Disconnect always frees
 the registered owner; a late owned submission cannot start model work after its
-owner is gone. Unknown/private context never executes a paid cancellation
+owner is gone. If a connected request exits before privacy is resolved, its
+unconsumed recovery snapshot stays reachable for the verified Cancel until that
+snapshot is consumed or the owner port disconnects. Unknown/private context never executes a paid cancellation
 snapshot, and ordinary closure alone does not assert server cancellation.
 Owner registrations are capped at 128 as an active-ownership guard, with no
 permanent disconnected cancellation entries. Later retries share the same
@@ -344,6 +351,21 @@ return `detail.code=paid_admission_refused`, `key_retired=true` and the matching
 coherence lock. If the operation already exists it replays that state; otherwise
 it commits a terminal cancellation fence without a reservation before publishing
 the refusal. The client can then retire that exact unused journal safely.
+Length, blank-input and NUL-string refusals use that same locked retirement
+path. Request strings containing U+0000 are rejected before allowance admission,
+so PostgreSQL JSONB never receives an invalid request. A concurrent operation
+accepted by another replica is replayed rather than retired.
+
+New compact fences have a separate permanent per-owner budget controlled by
+`PAID_COMPACT_FENCE_LIMIT` (default 1024, positive integer). The coherence lock
+serializes the budget check and insertion across different keys. Existing-key
+replay and cancellation remain available, and normal paid admissions do not
+consume this budget. At capacity, a new cancellation/refusal returns unconfirmed
+`429 paid_fence_capacity_exhausted` with no `key_retired` proof; the client keeps
+its original journal. Fences never expire or evict automatically, since doing so
+could allow an old delayed POST to execute. Raising the configured budget is an
+operator decision; deleting durable cancellation fences is not a reset mechanism.
+
 Transport failures, unmarked refusals and mismatched keys retain recovery state.
 A fenced `403 paid_admission_refused` remains a paid-access outcome through the
 background JSON error channel. The popup explains that the package is no longer
@@ -396,8 +418,14 @@ carries its paid receipt. Merely creating that window does not acknowledge the
 operation: the receiving editor restores the receipt and acknowledges only after
 its matching result draft commits. Failed window creation or draft persistence
 retains recovery. Draft transfers and reopening keep unacknowledged result and history receipts.
+New history delivery metadata stores compact identifiers and a SHA-256 binding
+to owner, operation, input, context and result, rather than extra prompt/result
+copies. ACK reconstructs original text only after checking that binding; legacy
+full receipts remain readable and compact on later writes.
 Native insertion rechecks the live editor and its text after the final account
-validation before acknowledging; a late editor rollback retains recovery.
+validation before acknowledging; a late editor rollback retains recovery. Paid
+readback comparison normalizes CRLF and CR to LF so a textarea's normal line-ending
+conversion does not leave a delivered result unacknowledged.
 A typed paid 429 refreshes the popup's balance; fresh paid limits distinguish a
 fully used package from units temporarily reserved by pending improvements. At
 zero availability, the explicit paid `exhausted=true` flag takes precedence over

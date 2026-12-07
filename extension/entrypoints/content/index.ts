@@ -19,6 +19,11 @@ function detectAiGoalFromHostname(hostname: string): ImproveGoal {
   return "general";
 }
 
+function sameFieldText(actual: string, expected: string): boolean {
+  const normalize = (text: string) => text.replace(/\r\n?/g, "\n");
+  return normalize(actual) === normalize(expected);
+}
+
 async function assertContentAccountEpoch(epoch: string): Promise<void> {
   // Private session journals are visible only to trusted extension contexts.
   const response = (await browser.runtime.sendMessage({
@@ -204,7 +209,7 @@ export default defineContentScript({
             let retained =
               inserted &&
               canInsertIntoField(field) &&
-              adapter.getText(field) === result.improved_text;
+              sameFieldText(adapter.getText(field), result.improved_text);
             if (retained) {
               try {
                 await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);
@@ -213,7 +218,8 @@ export default defineContentScript({
               }
               // Account validation can yield while a controlled editor reconciles.
               retained =
-                canInsertIntoField(field) && adapter.getText(field) === result.improved_text;
+                canInsertIntoField(field) &&
+                sameFieldText(adapter.getText(field), result.improved_text);
             }
             if (retained) {
               void acknowledgePaidResult(result, result.account_epoch ?? submittedEpoch);

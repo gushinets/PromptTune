@@ -163,10 +163,26 @@ it("frees disconnected owners while a background cancellation is still pending",
 it("does not remember cancellation for an unregistered request ID", async () => {
   await handle(cancel("unregistered"), sender);
   const port = await owner("unregistered");
-  port.disconnect();
-  await Promise.resolve();
-  await expect(handle(improve("unregistered"), sender)).rejects.toThrow("owner unavailable");
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    installation_id: "i",
+    registered_installation_id: "i",
+    install_at: "2026-01-01T00:00:00Z",
+  });
+  vi.spyOn(apiClient, "promptInputLimit").mockResolvedValue({ max_chars: 30000, fallback: false });
+  const submit = vi
+    .spyOn(apiClient, "improve")
+    .mockResolvedValue({ request_id: "new-live-owner", improved_text: "accepted" });
+  vi.spyOn(apiClient, "registerInstallation").mockResolvedValue({ registered: true });
+  Object.assign(browser.runtime, {
+    getPlatformInfo: vi.fn().mockResolvedValue({ os: "mac", arch: "arm" }),
+  });
+  expect(await handle(improve("unregistered"), sender)).toMatchObject({
+    type: "IMPROVE_RESULT",
+    payload: { request_id: "new-live-owner", improved_text: "accepted" },
+  });
+  expect(submit).toHaveBeenCalledOnce();
   expect(cancelJournal).not.toHaveBeenCalled();
+  port.disconnect();
 });
 
 it.each(["PAID_HISTORY", "PAID_REOPEN"])(
@@ -229,6 +245,41 @@ it("preserves the live owner after a fast unverified abort for the verified canc
   await handle(cancel("verify-later"), sender);
   expect(cancelJournal).toHaveBeenCalledOnce();
   const replacement = await owner("verify-later");
+  port.disconnect();
+  replacement.disconnect();
+});
+
+it("retains captured recovery after an unresolved-window request exits until verified Cancel consumes it", async () => {
+  const port = await owner("unresolved-recovery");
+  vi.mocked(browser.windows.get).mockResolvedValueOnce(undefined as never);
+  let entered!: () => void;
+  const configuring = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.spyOn(apiClient, "promptInputLimit").mockImplementation(async () => {
+    entered();
+    await gate;
+    return { max_chars: 30000, fallback: false };
+  });
+  const work = handle(improve("unresolved-recovery"), sender);
+  await configuring;
+  await handle(
+    {
+      type: "CANCEL_IMPROVE",
+      payload: { client_request_id: "unresolved-recovery", cancel_paid: true },
+    },
+    sender,
+  );
+  expect(cancelJournal).not.toHaveBeenCalled();
+  release();
+  expect(await work).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+  await handle(cancel("unresolved-recovery"), sender);
+  expect(cancelJournal).toHaveBeenCalledOnce();
+  const replacement = await owner("unresolved-recovery");
   port.disconnect();
   replacement.disconnect();
 });

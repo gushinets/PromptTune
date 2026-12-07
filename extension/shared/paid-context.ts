@@ -37,13 +37,21 @@ export async function allowsPaidWork(
 }
 
 /** Execute in the actual extension view, not in the service worker's last active window. */
-export async function sendViewMessage(message: object): Promise<unknown> {
+export async function sendViewMessage(
+  message: object,
+  beforeDispatch?: () => boolean,
+): Promise<unknown> {
+  let sourceWindowId: number | undefined;
   try {
     const window = await browser.windows.getCurrent();
     if (Number.isInteger(window.id) && window.id! >= 0 && typeof window.incognito === "boolean")
-      return browser.runtime.sendMessage({ ...message, source_window_id: window.id });
+      sourceWindowId = window.id;
   } catch {
     /* No trusted hosting window: background retains installation-only routing. */
   }
-  return browser.runtime.sendMessage(message);
+  if (beforeDispatch && !beforeDispatch())
+    throw new DOMException("Improvement canceled before dispatch", "AbortError");
+  return browser.runtime.sendMessage(
+    sourceWindowId === undefined ? message : { ...message, source_window_id: sourceWindowId },
+  );
 }

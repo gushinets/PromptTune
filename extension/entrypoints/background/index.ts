@@ -729,7 +729,10 @@ export default defineBackground(() => {
               } catch {
                 // Unknown outcomes retain the journal for later recovery.
               } finally {
-                if (!owner.started && requestOwners.get(msg.payload.client_request_id) === owner)
+                if (
+                  !pendingRequests.has(msg.payload.client_request_id) &&
+                  requestOwners.get(msg.payload.client_request_id) === owner
+                )
                   requestOwners.delete(msg.payload.client_request_id);
               }
             })();
@@ -962,7 +965,14 @@ export default defineBackground(() => {
           pendingRequests.delete(requestKey);
           pendingRequestEpochs.delete(requestKey);
           pendingPaidCancellations.delete(requestKey);
-          if (owner && requestOwners.get(requestKey) === owner) requestOwners.delete(requestKey);
+          // A connected view can still be resolving privacy for its verified
+          // Cancel. Keep its exact snapshot until consumed or the port closes.
+          if (
+            owner &&
+            requestOwners.get(requestKey) === owner &&
+            (!owner.recoverySnapshot || owner.cancellation)
+          )
+            requestOwners.delete(requestKey);
         }
       }
 

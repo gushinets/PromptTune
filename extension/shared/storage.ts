@@ -34,9 +34,17 @@ export function popupHandoffKey(windowId: number): string {
   return `${POPUP_HANDOFF_KEY}_${windowId}`;
 }
 
+export interface CompactPaidHistoryDelivery {
+  requestId: string;
+  binding: string;
+  receipt: Omit<PaidHistoryReceipt, "original_text">;
+}
+
 export interface PopupSessionDraft {
   paidReceipt?: PaidReceipt;
-  paidHistoryDelivery?: { requestId: string; text: string; receipt: PaidHistoryReceipt };
+  paidHistoryDelivery?:
+    | CompactPaidHistoryDelivery
+    | { requestId: string; text: string; receipt: PaidHistoryReceipt };
   accountEpoch?: string;
   audienceMode?: AudienceMode | null;
   saveOnEditOnly?: boolean;
@@ -75,37 +83,89 @@ function isStandaloneTarget(value: unknown): boolean {
   );
 }
 
-/** Restore only the receipt belonging to this draft's committed result and input. */
-export function getPopupPaidHistoryReceipt(value: unknown): PaidHistoryReceipt | null {
-  if (!value || typeof value !== "object") return null;
+/** Validate the identifiers and context before hashing or accepting transfer metadata. */
+function hasPopupPaidHistoryDelivery(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
   const draft = value as Record<string, unknown>;
   const delivery = draft.paidHistoryDelivery as Record<string, unknown> | undefined;
-  if (!delivery || typeof delivery !== "object") return null;
+  if (!delivery || typeof delivery !== "object") return false;
   const receipt = delivery.receipt as Record<string, unknown> | undefined;
   if (
     typeof draft.accountEpoch !== "string" ||
     typeof draft.lastRequestId !== "string" ||
     !draft.lastRequestId ||
     delivery.requestId !== draft.lastRequestId ||
+    typeof draft.original !== "string" ||
     typeof draft.improved !== "string" ||
     !draft.improved.trim() ||
-    delivery.text !== draft.improved ||
     !receipt ||
     typeof receipt !== "object" ||
-    typeof receipt.operation_id !== "string" ||
-    !receipt.operation_id ||
     receipt.operation_id !== draft.lastRequestId ||
     typeof receipt.idempotency_key !== "string" ||
     !receipt.idempotency_key ||
     receipt.status !== "succeeded" ||
-    typeof receipt.original_text !== "string" ||
-    receipt.original_text !== draft.original ||
     receipt.audience_mode !== draft.audienceMode ||
     receipt.goal !== draft.goal ||
     !isOptimizerRequestContext({ mode: receipt.audience_mode, goal: receipt.goal })
   )
-    return null;
-  return receipt as unknown as PaidHistoryReceipt;
+    return false;
+  if (delivery.binding !== undefined)
+    return (
+      typeof delivery.binding === "string" &&
+      /^[a-f0-9]{64}$/.test(delivery.binding) &&
+      receipt.original_text === undefined &&
+      delivery.text === undefined
+    );
+  return delivery.text === draft.improved && receipt.original_text === draft.original;
+}
+
+async function popupHistoryBinding(draft: PopupSessionDraft): Promise<string> {
+  const receipt = draft.paidHistoryDelivery!.receipt;
+  const identity = JSON.stringify([
+    draft.accountEpoch,
+    draft.lastRequestId,
+    receipt.operation_id,
+    receipt.idempotency_key,
+    receipt.status,
+    draft.audienceMode,
+    draft.goal,
+    draft.original,
+    draft.improved,
+  ]);
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Reconstruct an ACK only after verifying the stored input, result and owner binding. */
+export async function getPopupPaidHistoryReceipt(
+  value: unknown,
+): Promise<PaidHistoryReceipt | null> {
+  if (!hasPopupPaidHistoryDelivery(value)) return null;
+  const draft = value as PopupSessionDraft;
+  const delivery = draft.paidHistoryDelivery!;
+  if ("binding" in delivery && delivery.binding !== (await popupHistoryBinding(draft))) return null;
+  return { ...delivery.receipt, original_text: draft.original };
+}
+
+/** Store identifiers and a cryptographic binding without duplicating prompt/result text. */
+export async function compactPopupPaidHistoryDelivery(
+  draft: PopupSessionDraft,
+): Promise<CompactPaidHistoryDelivery | undefined> {
+  const receipt = await getPopupPaidHistoryReceipt(draft);
+  if (!receipt) return undefined;
+  if (draft.paidHistoryDelivery && "binding" in draft.paidHistoryDelivery)
+    return draft.paidHistoryDelivery;
+  const { original_text: _original, ...identifiers } = receipt;
+  return {
+    requestId: draft.lastRequestId!,
+    receipt: identifiers,
+    binding: await popupHistoryBinding(draft),
+  };
+}
+
+async function canonicalPopupSessionDraft(draft: PopupSessionDraft): Promise<PopupSessionDraft> {
+  if (!draft.paidHistoryDelivery) return draft;
+  return { ...draft, paidHistoryDelivery: await compactPopupPaidHistoryDelivery(draft) };
 }
 
 /** Validate a draft before accepting a session from another extension surface. */
@@ -114,7 +174,7 @@ export function isPopupSessionDraft(value: unknown): value is PopupSessionDraft 
 
   const draft = value as Record<string, unknown>;
   return (
-    (draft.paidHistoryDelivery === undefined || getPopupPaidHistoryReceipt(draft) !== null) &&
+    (draft.paidHistoryDelivery === undefined || hasPopupPaidHistoryDelivery(draft)) &&
     (draft.saveOnEditOnly === undefined || typeof draft.saveOnEditOnly === "boolean") &&
     (draft.goalIsUserSelected === undefined || typeof draft.goalIsUserSelected === "boolean") &&
     (draft.audienceMode === undefined ||
@@ -693,13 +753,16 @@ export async function setPopupSessionDraft(draft: PopupSessionDraft): Promise<bo
   const key = draft.draftSessionId
     ? `${POPUP_DRAFT_PREFIX}${draft.draftSessionId}`
     : STORAGE_KEYS.POPUP_SESSION_DRAFT;
-  const value = { ...draft, updatedAt: Date.now() } satisfies StoredPopupSessionDraft;
   return withOptimizerStorageLock(async () => {
     try {
       await assertAccountEpoch(draft.accountEpoch ?? "");
     } catch {
       return false;
     }
+    const value = {
+      ...(await canonicalPopupSessionDraft(draft)),
+      updatedAt: Date.now(),
+    } satisfies StoredPopupSessionDraft;
     await writeWithDraftBudget(key, value, value);
     return true;
   });
@@ -735,6 +798,7 @@ export async function initializePopupSessionDraft(
         };
       }
     }
+    draft = await canonicalPopupSessionDraft(draft);
     const value = { ...draft, updatedAt: Date.now() } satisfies StoredPopupSessionDraft;
     await writeWithDraftBudget(`${POPUP_DRAFT_PREFIX}${id}`, value, value);
     return { created: true, draft };
@@ -747,13 +811,17 @@ export async function setOptimizerHandoff(key: string, value: unknown): Promise<
     const epoch = (value as { accountEpoch?: unknown } | null)?.accountEpoch;
     if (typeof epoch === "string") await assertAccountEpoch(epoch);
     const draft = (value as { draft?: PopupSessionDraft } | null)?.draft;
-    if (draft) await assertAccountEpoch(draft.accountEpoch ?? "");
+    if (draft) {
+      await assertAccountEpoch(draft.accountEpoch ?? "");
+      value = { ...(value as object), draft: await canonicalPopupSessionDraft(draft) };
+    }
     await writeWithDraftBudget(key, value);
   });
 }
 
 /** One-shot snapshot for the next toolbar popup; independent launches do not consume it. */
 export async function preferPopupSessionDraft(draft: PopupSessionDraft): Promise<void> {
+  draft = await canonicalPopupSessionDraft(draft);
   const window = await browser.windows.getCurrent();
   if (typeof window.id !== "number") throw new Error("Popup window unavailable");
   const key = popupHandoffKey(window.id);

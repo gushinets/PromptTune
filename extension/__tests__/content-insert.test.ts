@@ -683,7 +683,6 @@ it.each(["en", "ru"])(
         if (texts.length === 1)
           return {
             type: "IMPROVE_ERROR",
-            account_epoch: "",
             error: {
               kind: "api",
               status: 403,
@@ -745,7 +744,6 @@ it("does not show a stale package refusal after account custody changes", async 
     if ((raw as Message).type === "IMPROVE_REQUEST")
       return {
         type: "IMPROVE_ERROR",
-        account_epoch: "",
         error: {
           kind: "api",
           status: 403,
@@ -759,3 +757,36 @@ it("does not show a stale package refusal after account custody changes", async 
   expect(show).not.toHaveBeenCalled();
   expect(field.value).toBe("retained input");
 });
+
+it.each(["\r\n", "\r"])(
+  "acknowledges a retained paid result after textarea normalizes %j",
+  async (newline) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return {
+          request_id: "paid-op",
+          improved_text: `First${newline}Second`,
+          paid_receipt: receipt,
+        };
+      return { ok: true };
+    });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    expect(field.value).toBe("First\nSecond");
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+      type: "ACK_PAID_RESULT",
+      account_epoch: "",
+      receipt,
+    });
+  },
+);

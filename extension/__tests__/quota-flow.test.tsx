@@ -64,10 +64,10 @@ it("keeps private quota-only refreshes on installation limits", async () => {
     return { ok: true };
   });
   await act(async () => root.render(<App quotaOnly initialQuota={quota(0)} />));
-  expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
-    type: "GET_LIMITS",
-    installation_only: true,
-  });
+  const lookups = vi
+    .mocked(browser.runtime.sendMessage)
+    .mock.calls.filter(([message]) => (message as { type: string }).type === "GET_LIMITS");
+  expect(lookups).toEqual([[{ type: "GET_LIMITS", installation_only: true }]]);
   expect(host.querySelector('[role="dialog"]')).not.toBeNull();
   expect(host.textContent).not.toContain("7 improvements available");
 });

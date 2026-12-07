@@ -18,6 +18,13 @@ function flushEffects() {
   });
 }
 
+async function waitForEffects(assertion: () => void) {
+  await vi.waitFor(async () => {
+    await flushEffects();
+    assertion();
+  });
+}
+
 function findButton(container: HTMLElement, text: string): HTMLButtonElement {
   const match = Array.from(container.querySelectorAll("button")).find((button) =>
     button.textContent?.includes(text),
@@ -139,59 +146,85 @@ describe("App", () => {
     vi.useRealTimers();
   });
 
-  it("registers recovery input before a delayed window lookup can submit the improvement", async () => {
-    await act(async () => root.render(<App />));
-    await flushEffects();
-    await selectMode(container, "content");
-    await act(async () => selectGoal(container, "seo_article"));
-    await setOriginalPrompt(container, "  recover this article  ");
-    await flushEffects();
+  it.each([false, true])(
+    "registers recovery before window lookup and respects cancellation (cancel=%s)",
+    async (cancel) => {
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await selectMode(container, "content");
+      await act(async () => selectGoal(container, "seo_article"));
+      await setOriginalPrompt(container, "  recover this article  ");
+      await flushEffects();
 
-    const { client, server } = createPortPair();
-    const registrations: unknown[] = [];
-    server.onMessage.addListener((message: unknown) => {
-      registrations.push(message);
-      server.postMessage({
-        ready: true,
-        client_request_id: (message as { client_request_id: string }).client_request_id,
+      const { client, server } = createPortPair();
+      const registrations: unknown[] = [];
+      server.onMessage.addListener((message: unknown) => {
+        registrations.push(message);
+        server.postMessage({
+          ready: true,
+          client_request_id: (message as { client_request_id: string }).client_request_id,
+        });
       });
-    });
-    vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
-    let releaseWindow!: () => void;
-    vi.mocked(browser.windows.getCurrent).mockClear();
-    vi.mocked(browser.windows.getCurrent).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          releaseWindow = () =>
-            resolve({ id: 7, incognito: false, focused: true, alwaysOnTop: false });
-        }),
-    );
-    await act(async () => getImproveButton(container).click());
-    await flushEffects();
-    expect(browser.windows.getCurrent).toHaveBeenCalledTimes(1);
-    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
-      expect.objectContaining({ type: "IMPROVE_REQUEST" }),
-    );
-    expect(registrations).toEqual([
-      {
-        client_request_id: expect.any(String),
-        recovery_input: {
-          text: "recover this article",
-          audience_mode: "content",
-          goal: "seo_article",
-          account_epoch: "",
+      vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+      let releaseWindow!: () => void;
+      vi.mocked(browser.windows.getCurrent).mockClear();
+      vi.mocked(browser.windows.getCurrent).mockResolvedValue({
+        id: 7,
+        incognito: false,
+        focused: true,
+        alwaysOnTop: false,
+      });
+      vi.mocked(browser.windows.getCurrent).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseWindow = () =>
+              resolve({ id: 7, incognito: false, focused: true, alwaysOnTop: false });
+          }),
+      );
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(browser.windows.getCurrent).toHaveBeenCalledTimes(1);
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "IMPROVE_REQUEST" }),
+      );
+      expect(registrations).toEqual([
+        {
+          client_request_id: expect.any(String),
+          recovery_input: {
+            text: "recover this article",
+            audience_mode: "content",
+            goal: "seo_article",
+            account_epoch: "",
+          },
         },
-      },
-    ]);
-    await act(async () => releaseWindow());
-    await flushEffects();
-    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "IMPROVE_REQUEST",
-        payload: expect.objectContaining({ text: "recover this article" }),
-      }),
-    );
-  });
+      ]);
+      if (cancel) await act(async () => findButton(container, "Cancel").click());
+      await act(async () => releaseWindow());
+      await flushEffects();
+      if (cancel) {
+        expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: "IMPROVE_REQUEST" }),
+        );
+        const registeredId = (registrations[0] as { client_request_id: string }).client_request_id;
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+          type: "CANCEL_IMPROVE",
+          payload: { client_request_id: registeredId, cancel_paid: true },
+        });
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+          type: "CANCEL_IMPROVE",
+          source_window_id: 7,
+          payload: { client_request_id: registeredId, cancel_paid: true },
+        });
+      } else {
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "IMPROVE_REQUEST",
+            payload: expect.objectContaining({ text: "recover this article" }),
+          }),
+        );
+      }
+    },
+  );
 
   it.each([
     "before READY",
@@ -224,6 +257,9 @@ describe("App", () => {
         source_window_id?: number;
       };
       if (type === "CANCEL_IMPROVE") {
+        expect(
+          (message as { payload: { client_request_id: string } }).payload.client_request_id,
+        ).toBe(registration.client_request_id);
         events.push(source_window_id === undefined ? "raw abort" : "verified cancel");
         if (timing === "lost raw acknowledgement" && source_window_id === undefined)
           throw new Error("message unavailable");
@@ -268,7 +304,9 @@ describe("App", () => {
     await flushEffects();
     await setOriginalPrompt(container, "captured prompt");
     const { client, server } = createPortPair();
+    let registeredId!: string;
     server.onMessage.addListener((message) => {
+      registeredId = (message as { client_request_id: string }).client_request_id;
       server.postMessage({
         ready: true,
         client_request_id: (message as { client_request_id: string }).client_request_id,
@@ -284,6 +322,9 @@ describe("App", () => {
           completeImprove = resolve;
         });
       if (type === "CANCEL_IMPROVE") {
+        expect(
+          (message as { payload: { client_request_id: string } }).payload.client_request_id,
+        ).toBe(registeredId);
         if (source_window_id === undefined)
           completeImprove({
             type: "IMPROVE_ERROR",
@@ -310,7 +351,7 @@ describe("App", () => {
     expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
       type: "CANCEL_IMPROVE",
       source_window_id: 7,
-      payload: { client_request_id: expect.any(String), cancel_paid: true },
+      payload: { client_request_id: registeredId, cancel_paid: true },
     });
     expect(client.disconnect).toHaveBeenCalledTimes(1);
   });
@@ -975,6 +1016,63 @@ describe("App", () => {
     );
   });
 
+  it("keeps Library search when a delayed history reopen completes while already in Library", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const saved = await mountPaidHistory(() => pending);
+    await act(async () => findButton(container, "Library").click());
+    await act(async () => findButton(container, "history prompt").click());
+    const search = container.querySelector(".search-bar input") as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        search,
+        "keep my search",
+      );
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      search.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => release({ operation: saved, account_epoch: "" }));
+    await flushEffects();
+    expect(container.querySelector(".tab.active")?.textContent).toContain("Library");
+    expect((container.querySelector(".search-bar input") as HTMLInputElement)?.value).toBe(
+      "keep my search",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+  });
+
+  it("supersedes a history result still hashing when a newer reopen begins", async () => {
+    let saved: Awaited<ReturnType<typeof mountPaidHistory>>;
+    let calls = 0;
+    saved = await mountPaidHistory(async () =>
+      ++calls === 1 ? { operation: saved, account_epoch: "" } : new Promise(() => {}),
+    );
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    let release!: () => Promise<void>;
+    vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(
+      (algorithm, data) =>
+        new Promise((resolve) => {
+          release = async () => resolve(await digest(algorithm, data));
+        }),
+    );
+    await act(async () => findButton(container, "history prompt").click());
+    expect(release).toBeTypeOf("function");
+    await act(async () => findButton(container, "Paid improvement history").click());
+    await act(async () => findButton(container, "history prompt").click());
+    await act(async () => release());
+    await flushEffects();
+    expect(container.querySelector(".improved-textarea")).toBeNull();
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "fresh prompt B",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+  });
+
   it("preserves a reopened operation's saved goal across a mode change", async () => {
     const saved = await mountPaidHistory();
     expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
@@ -987,18 +1085,20 @@ describe("App", () => {
     expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
       "history result",
     );
-    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
-      type: "ACK_PAID_HISTORY",
-      account_epoch: "",
-      receipt: {
-        operation_id: saved.operation_id,
-        idempotency_key: saved.idempotency_key,
-        original_text: saved.original_text,
-        audience_mode: saved.audience_mode,
-        goal: saved.goal,
-        status: saved.status,
-      },
-    });
+    await waitForEffects(() =>
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+        type: "ACK_PAID_HISTORY",
+        account_epoch: "",
+        receipt: {
+          operation_id: saved.operation_id,
+          idempotency_key: saved.idempotency_key,
+          original_text: saved.original_text,
+          audience_mode: saved.audience_mode,
+          goal: saved.goal,
+          status: saved.status,
+        },
+      }),
+    );
   });
 
   it.each([
@@ -1029,7 +1129,7 @@ describe("App", () => {
       await flushEffects();
       const ack = expect.objectContaining({ type: "ACK_PAID_HISTORY" });
       expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
-      expect(serialized).not.toBe("");
+      await waitForEffects(() => expect(serialized).not.toBe(""));
       await act(async () => root.unmount());
       root = createRoot(container);
       await act(async () => root.render(<App initialDraft={JSON.parse(serialized)} />));
@@ -1057,10 +1157,10 @@ describe("App", () => {
       );
       await flushEffects();
       if (variant === "matching") {
+        await waitForEffects(() => expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack));
         expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
           "history result",
         );
-        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack);
       } else {
         expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
         if (variant === "owner") expect(container.querySelector(".improved-textarea")).toBeNull();
@@ -1086,7 +1186,7 @@ describe("App", () => {
     failWrites = false;
     await act(async () => selectGoal(container, "general"));
     await flushEffects();
-    expect(committed?.goal).toBe("general");
+    await waitForEffects(() => expect(committed?.goal).toBe("general"));
     expect(committed?.improved).toBe("history result");
     expect(isPopupSessionDraft(committed)).toBe(true);
     expect(committed?.paidHistoryDelivery).toBeUndefined();
@@ -1131,6 +1231,67 @@ describe("App", () => {
       receipt,
     });
   });
+
+  it.each(["result", "history"])(
+    "retains a %s receipt after a rejected ACK and retries it after reopening",
+    async (source) => {
+      let serialized: PopupSessionDraft | undefined;
+      const requestId = source === "history" ? "history-op" : "paid-op";
+      vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+        const draft = Object.values(values).find(
+          (value) => (value as PopupSessionDraft)?.lastRequestId === requestId,
+        ) as PopupSessionDraft | undefined;
+        if (draft) serialized = JSON.parse(JSON.stringify(draft));
+      });
+      if (source === "history") await mountPaidHistory();
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      let acceptsAck = false;
+      const ackType = source === "history" ? "ACK_PAID_HISTORY" : "ACK_PAID_RESULT";
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const type = (message as { type: string }).type;
+        if (type === ackType) return { ok: acceptsAck };
+        if (type === "IMPROVE_REQUEST")
+          return {
+            request_id: "paid-op",
+            improved_text: "paid draft result",
+            paid_receipt: {
+              journal_key: "paid_operation_owner_input",
+              idempotency_key: "key",
+              operation_id: "paid-op",
+            },
+          };
+        return normal(message);
+      });
+      if (source === "history") {
+        await act(async () => findButton(container, "history prompt").click());
+      } else {
+        await act(async () => root.render(<App />));
+        await flushEffects();
+        await setOriginalPrompt(container, "original");
+        await act(async () => getImproveButton(container).click());
+      }
+      await waitForEffects(() =>
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ type: ackType }),
+        ),
+      );
+      await act(async () => findButton(container, "Library").click());
+      await waitForEffects(() => expect(serialized?.activeTab).toBe("library"));
+      expect(
+        source === "history" ? serialized?.paidHistoryDelivery : serialized?.paidReceipt,
+      ).toBeDefined();
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      acceptsAck = true;
+      vi.mocked(browser.runtime.sendMessage).mockClear();
+      await act(async () => root.render(<App initialDraft={serialized} />));
+      await waitForEffects(() =>
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ type: ackType }),
+        ),
+      );
+    },
+  );
 
   it.each(["result", "history"])(
     "acknowledges %s delivery only after the committed draft write finishes",
@@ -1180,7 +1341,7 @@ describe("App", () => {
         await act(async () => release());
       }
       await flushEffects();
-      expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack);
+      await waitForEffects(() => expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack));
     },
   );
 

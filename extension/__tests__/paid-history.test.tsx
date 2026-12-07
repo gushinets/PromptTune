@@ -75,7 +75,7 @@ it("discards a history response that belongs to a different account epoch", asyn
 
 it("does not claim history is empty while an older successful page may exist", async () => {
   const recent = Array.from({ length: 50 }, (_, index) => ({
-    operation_id: `cancel-${index}`,
+    operation_id: `cancel-${String(99 - index).padStart(3, "0")}`,
     idempotency_key: `key-${index}`,
     allowance_id: null,
     status: "cancelled",
@@ -88,14 +88,28 @@ it("does not claim history is empty while an older successful page may exist", a
   }));
   const older = {
     ...recent[0],
-    operation_id: "old-success",
+    operation_id: "cancel-049",
     status: "succeeded",
     original_text: "older paid prompt",
     result: { request_id: "old-success", improved_text: "older paid answer" },
   };
-  vi.mocked(browser.runtime.sendMessage)
-    .mockResolvedValueOnce({ operations: recent, account_epoch: "owner-epoch" })
-    .mockResolvedValueOnce({ operations: [older], account_epoch: "owner-epoch" });
+  let page = 0;
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+    const request = message as {
+      type: string;
+      before?: { created_at: string; operation_id: string };
+    };
+    expect(request.type).toBe("PAID_HISTORY");
+    if (++page === 1) {
+      expect(request.before).toBeUndefined();
+      return { operations: recent, account_epoch: "owner-epoch" };
+    }
+    expect(request.before).toEqual({
+      created_at: recent.at(-1)!.created_at,
+      operation_id: recent.at(-1)!.operation_id,
+    });
+    return { operations: [older], account_epoch: "owner-epoch" };
+  });
   const host = document.createElement("div"),
     root = createRoot(host);
   try {
@@ -107,6 +121,7 @@ it("does not claim history is empty while an older successful page may exist", a
         .find((button) => button.textContent === "Older results")!
         .click(),
     );
+    expect(page).toBe(2);
     expect(host.textContent).toContain("older paid prompt");
   } finally {
     await act(async () => root.unmount());

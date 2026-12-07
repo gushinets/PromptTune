@@ -18,6 +18,8 @@ import { RatingBar } from "./components/RatingBar";
 import {
   type PopupSessionDraft,
   getPopupPaidHistoryReceipt,
+  compactPopupPaidHistoryDelivery,
+  type CompactPaidHistoryDelivery,
   getAll,
   LibraryStorageError,
   save,
@@ -315,6 +317,7 @@ function OptimizerApp({
     text: string;
     result?: ImproveResponse;
     history?: PaidHistoryReceipt;
+    compactHistory?: CompactPaidHistoryDelivery;
   } | null>(null);
   const [error, setError] = useState<ErrorInfo | null>(() =>
     selectionLaunchFailed ? { type: "generic", message: t.errorSelectionUnavailable } : null,
@@ -508,7 +511,7 @@ function OptimizerApp({
             ? Promise.resolve(null)
             : getPopupSessionDraft(viewMode === "popup", { independent: true }),
     ])
-      .then(([mode, draft]) => {
+      .then(async ([mode, draft]) => {
         if (viewEpoch !== undefined && draft && (draft.accountEpoch ?? "") !== viewEpoch)
           draft = null;
         const resultMode =
@@ -525,9 +528,17 @@ function OptimizerApp({
           improved_text: draft.improved,
           paid_receipt: draft.paidReceipt,
         });
-        const restoredHistoryReceipt = getPopupPaidHistoryReceipt(draft);
+        const restoredHistoryReceipt = await getPopupPaidHistoryReceipt(draft);
+        const compactHistory = restoredHistoryReceipt
+          ? await compactPopupPaidHistoryDelivery(draft)
+          : undefined;
         pendingPaidDelivery.current = restoredHistoryReceipt
-          ? { id: draft.lastRequestId!, text: draft.improved, history: restoredHistoryReceipt }
+          ? {
+              id: draft.lastRequestId!,
+              text: draft.improved,
+              history: restoredHistoryReceipt,
+              compactHistory,
+            }
           : restoredPaidResult?.paid_receipt && draft.improved.trim()
             ? {
                 id: restoredPaidResult.request_id,
@@ -676,6 +687,7 @@ function OptimizerApp({
         ? { paidReceipt: pendingPaidDelivery.current.result.paid_receipt }
         : {}),
       ...(pendingPaidDelivery.current?.history &&
+      pendingPaidDelivery.current.compactHistory &&
       pendingPaidDelivery.current.id === lastRequestId &&
       pendingPaidDelivery.current.text === improved &&
       pendingPaidDelivery.current.history.operation_id === lastRequestId &&
@@ -683,11 +695,7 @@ function OptimizerApp({
       pendingPaidDelivery.current.history.audience_mode === audienceMode &&
       pendingPaidDelivery.current.history.goal === goal
         ? {
-            paidHistoryDelivery: {
-              requestId: pendingPaidDelivery.current.id,
-              text: pendingPaidDelivery.current.text,
-              receipt: pendingPaidDelivery.current.history,
-            },
+            paidHistoryDelivery: pendingPaidDelivery.current.compactHistory,
           }
         : {}),
       lastRequestId,
@@ -746,11 +754,20 @@ function OptimizerApp({
         sessionDraft.improved !== delivery.text
       )
         return;
-      if (delivery.result)
-        await acknowledgePaidResult(delivery.result, sessionDraft.accountEpoch ?? "");
+      if (
+        delivery.result &&
+        !(await acknowledgePaidResult(delivery.result, sessionDraft.accountEpoch ?? ""))
+      )
+        return;
       if (delivery.history) {
-        if (!getPopupPaidHistoryReceipt(sessionDraft)) return;
-        await acknowledgePaidHistory(delivery.history, sessionDraft.accountEpoch ?? "");
+        if (
+          !(await getPopupPaidHistoryReceipt(sessionDraft)) ||
+          !active ||
+          pendingPaidDelivery.current !== delivery
+        )
+          return;
+        if (!(await acknowledgePaidHistory(delivery.history, sessionDraft.accountEpoch ?? "")))
+          return;
       }
       if (pendingPaidDelivery.current === delivery) pendingPaidDelivery.current = null;
     })();
@@ -1103,19 +1120,23 @@ function OptimizerApp({
       setSaveOnEditOnly(false);
       setEditingOriginal(false);
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
-      const response = await sendViewMessage({
-        type: "IMPROVE_REQUEST",
-        payload: {
-          text: trimmed,
-          account_epoch: accountEpoch ?? "",
-          client_request_id: requestKey,
-          owner_required: true,
-          audience_mode: audienceMode,
-          goal,
-          site: siteHostname,
-          analytics_context: { source: viewMode, view_mode: viewMode, attempt_n: nextAttempt },
+      const response = await sendViewMessage(
+        {
+          type: "IMPROVE_REQUEST",
+          payload: {
+            text: trimmed,
+            account_epoch: accountEpoch ?? "",
+            client_request_id: requestKey,
+            owner_required: true,
+            audience_mode: audienceMode,
+            goal,
+            site: siteHostname,
+            analytics_context: { source: viewMode, view_mode: viewMode, attempt_n: nextAttempt },
+          },
         },
-      });
+        () =>
+          activeRequestRef.current === requestKey && !explicitCancellations.current.has(requestKey),
+      );
       if (activeRequestRef.current !== requestKey) return;
       throwIfBackgroundFailed(response);
       const result = extractImproveResponse(response);
@@ -1521,10 +1542,10 @@ function OptimizerApp({
         disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
         onOpenPaidIntent={() => {
-          const revision = draftRevision.current;
+          const revision = ++draftRevision.current;
           return () => revision === draftRevision.current;
         }}
-        onOpenPaid={(operation) => {
+        onOpenPaid={async (operation) => {
           if (
             !sessionDraftLoaded ||
             !operation.result ||
@@ -1534,17 +1555,42 @@ function OptimizerApp({
           )
             return;
           const result = operation.result;
+          const revision = draftRevision.current;
+          const history: PaidHistoryReceipt = {
+            operation_id: operation.operation_id,
+            idempotency_key: operation.idempotency_key,
+            original_text: operation.original_text,
+            audience_mode: operation.audience_mode,
+            goal: operation.goal,
+            status: operation.status,
+          };
+          const compactHistory = await compactPopupPaidHistoryDelivery({
+            ...sessionDraft,
+            accountEpoch: accountEpoch ?? "",
+            original: operation.original_text,
+            improved: result.improved_text,
+            audienceMode: operation.audience_mode,
+            goal: operation.goal,
+            lastRequestId: result.request_id,
+            paidHistoryDelivery: {
+              requestId: result.request_id,
+              text: result.improved_text,
+              receipt: history,
+            },
+          });
+          if (
+            !compactHistory ||
+            revision !== draftRevision.current ||
+            activeRequestRef.current ||
+            saveInFlightRef.current ||
+            layoutTransitionRef.current
+          )
+            return;
           pendingPaidDelivery.current = {
             id: result.request_id,
             text: result.improved_text,
-            history: {
-              operation_id: operation.operation_id,
-              idempotency_key: operation.idempotency_key,
-              original_text: operation.original_text,
-              audience_mode: operation.audience_mode,
-              goal: operation.goal,
-              status: operation.status,
-            },
+            history,
+            compactHistory,
           };
           setOriginal(operation.original_text);
           setImproved(result.improved_text);
@@ -1748,7 +1794,12 @@ function OptimizerApp({
             )}
           </>
         ) : (
-          <Library onCountChange={setLibraryCount} />
+          <Library
+            onCountChange={setLibraryCount}
+            onSearchChange={() => {
+              draftRevision.current++;
+            }}
+          />
         )}
       </div>
       <footer className="utility-footer">

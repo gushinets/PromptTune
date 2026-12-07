@@ -83,6 +83,22 @@ async function digest(value: string): Promise<string> {
   return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+const VERIFIED_PAID_ABSENCE = Symbol("verified paid absence");
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isRateLimitInfo(value: unknown): value is RateLimitInfo {
+  return (
+    isRecord(value) &&
+    typeof value.per_minute_remaining === "number" &&
+    typeof value.per_day_remaining === "number" &&
+    typeof value.per_minute_total === "number" &&
+    typeof value.per_day_total === "number"
+  );
+}
+
 async function call(
   path: string,
   owner: string,
@@ -146,11 +162,18 @@ async function call(
       ((response.status === 403 && code === "paid_access_denied") ||
         (response.status === 503 && code === "paid_access_disabled"))
     )
-      return null;
+      return VERIFIED_PAID_ABSENCE;
     throw new ApiError(response.status, detail);
   }
   const value: unknown = await response.json();
   await credentials(epoch, owner);
+  if (
+    path === "/v1/paid-access" &&
+    (!isRecord(value) || typeof value.allowance_id !== "string" || !value.allowance_id.trim())
+  )
+    throw new ApiError(502, "Invalid paid access response");
+  if (path === "/v1/paid-limits" && !isRateLimitInfo(value))
+    throw new ApiError(502, "Invalid paid limits response");
   return value;
 }
 
@@ -384,9 +407,7 @@ async function runPaid(
   if (!journal) {
     validateNew();
     const authority = await call("/v1/paid-access", auth.owner, epoch, signal);
-    if (authority === null) return null;
-    if (!authority || typeof (authority as { allowance_id?: unknown }).allowance_id !== "string")
-      throw new ApiError(503, "Purchased access is unavailable");
+    if (authority === VERIFIED_PAID_ABSENCE) return null;
     journal = await withPortalAccountLock(async () => {
       await assertAccountReady();
       if (epoch !== undefined) await assertAccountEpoch(epoch);
@@ -467,7 +488,7 @@ async function runPaid(
     // An unavailable or expired package must not hide an already paid result.
     try {
       const limits = await quotaForResult(auth.owner, epoch, signal);
-      if (limits) result.rate_limit = limits as RateLimitInfo;
+      if (isRateLimitInfo(limits)) result.rate_limit = limits;
     } catch {
       /* Leave quota absent; the caller can refresh independently. */
     }
@@ -561,7 +582,8 @@ export const paidImprovements = {
   async limits(epoch?: string): Promise<RateLimitInfo | null> {
     const auth = await credentials(epoch);
     if (!auth) return null;
-    return (await call("/v1/paid-limits", auth.owner, epoch)) as RateLimitInfo | null;
+    const limits = await call("/v1/paid-limits", auth.owner, epoch);
+    return limits === VERIFIED_PAID_ABSENCE ? null : (limits as RateLimitInfo);
   },
   async hasRecovery(req: LogicalInput, epoch?: string): Promise<boolean> {
     const auth = await credentials(epoch);
