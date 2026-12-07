@@ -381,10 +381,9 @@ function OptimizerApp({
                     ? null
                     : {
                         type: "rate-limit",
-                        message:
-                          (info.pending_improvements ?? 0) > 0
-                            ? t.quotaPending
-                            : t.paidQuotaExhausted,
+                        message: isPeriodQuotaExhausted(info)
+                          ? t.paidQuotaExhausted
+                          : t.quotaPending,
                       },
               );
             }

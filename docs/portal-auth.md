@@ -356,7 +356,11 @@ retains recovery. Draft transfers and reopening keep unacknowledged result and h
 Native insertion rechecks the live editor and its text after the final account
 validation before acknowledging; a late editor rollback retains recovery.
 A typed paid 429 refreshes the popup's balance; fresh paid limits distinguish a
-fully used package from units temporarily reserved by pending improvements. The
+fully used package from units temporarily reserved by pending improvements. At
+zero availability, the explicit paid `exhausted=true` flag takes precedence over
+remaining reservations: committed usage can exhaust a reduced package even while
+other operations remain pending. A reservation without confirmed exhaustion
+still shows the pending message. Banner and refusal toast share this rule. The
 lookup can update an error only if it still belongs to the refusal that started
 that lookup, preserving errors from newer requests. Purchased balances use
 package-specific exhausted copy in the banner, with no free monthly renewal or

@@ -137,7 +137,8 @@ export function describeUnexpectedBackgroundResponse(value: unknown): string {
 export function isPeriodQuotaExhausted(info: RateLimitInfo): boolean {
   return (
     (info.remaining ?? info.per_day_remaining) <= 0 &&
-    info.exhausted !== false &&
-    (info.pending_improvements ?? 0) === 0
+    // Paid exhaustion describes committed usage, even if other work is reserved.
+    ((info.quota_source === "paid" && info.exhausted === true) ||
+      (info.exhausted !== false && (info.pending_improvements ?? 0) === 0))
   );
 }

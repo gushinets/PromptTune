@@ -222,9 +222,13 @@ describe("App", () => {
     expect(tooltip?.textContent).not.toMatch(/free|month|renew|2027/i);
   });
 
-  it.each([0, 1])(
-    "shows purchased balance copy for an initial exhausted paid balance with %s pending reservations",
-    async (pending) => {
+  it.each([
+    { pending: 0, exhausted: true },
+    { pending: 1, exhausted: false },
+    { pending: 1, exhausted: true },
+  ])(
+    "shows purchased balance copy with $pending pending and exhausted=$exhausted",
+    async ({ pending, exhausted }) => {
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
         if ((message as { type: string }).type === "GET_LIMITS")
@@ -236,7 +240,7 @@ describe("App", () => {
                 remaining: 0,
                 total: 10,
                 pending_improvements: pending,
-                exhausted: pending === 0,
+                exhausted,
                 per_day_remaining: 0,
                 per_day_total: 10,
                 per_minute_remaining: 4,
@@ -250,9 +254,9 @@ describe("App", () => {
       await flushEffects();
       const banner = container.querySelector(".upgrade-banner");
       expect(banner?.textContent).toContain(
-        pending
-          ? "Improvements are still processing"
-          : "Your purchased improvements have been used",
+        exhausted
+          ? "Your purchased improvements have been used"
+          : "Improvements are still processing",
       );
       expect(banner?.textContent).not.toMatch(/free|month|Get 50 more/i);
       expect(banner?.querySelector(".btn-upgrade")).toBeNull();
@@ -265,9 +269,13 @@ describe("App", () => {
     },
   );
 
-  it.each([0, 1])(
-    "refreshes a typed paid refusal and distinguishes %s pending reservations",
-    async (pending) => {
+  it.each([
+    { pending: 0, exhausted: true },
+    { pending: 1, exhausted: false },
+    { pending: 1, exhausted: true },
+  ])(
+    "refreshes a paid refusal with $pending pending and exhausted=$exhausted",
+    async ({ pending, exhausted }) => {
       let limits = 0;
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
@@ -282,7 +290,7 @@ describe("App", () => {
                 remaining: limits === 1 ? 1 : 0,
                 total: 1,
                 pending_improvements: limits === 1 ? 0 : pending,
-                exhausted: limits > 1 && pending === 0,
+                exhausted: limits > 1 && exhausted,
                 per_day_remaining: limits === 1 ? 1 : 0,
                 per_day_total: 1,
                 per_minute_remaining: 1,
@@ -311,16 +319,16 @@ describe("App", () => {
       await flushEffects();
       expect(limits).toBeGreaterThan(before);
       expect(container.textContent).not.toContain("Too many requests. Please try again shortly.");
-      expect(container.textContent).toContain(
-        pending
-          ? "Improvements are still processing"
-          : "Your purchased improvements have been used",
+      expect(container.querySelector(".error-toast")?.textContent).toContain(
+        exhausted
+          ? "Your purchased improvements have been used"
+          : "Improvements are still processing",
       );
       const banner = container.querySelector(".upgrade-banner");
       expect(banner?.textContent).toContain(
-        pending
-          ? "Improvements are still processing"
-          : "Your purchased improvements have been used",
+        exhausted
+          ? "Your purchased improvements have been used"
+          : "Improvements are still processing",
       );
       expect(banner?.textContent).not.toMatch(/free|month|Get 50 more/i);
       expect(banner?.querySelector(".btn-upgrade")).toBeNull();
