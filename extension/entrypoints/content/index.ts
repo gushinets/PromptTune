@@ -5,6 +5,7 @@ import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
 import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response-utils";
 import { ApiError } from "@shared/api-client";
+import { getPaidAccessMessage } from "@shared/paid-access-message";
 import { acknowledgePaidResult } from "@shared/paid-result";
 import { throwIfBackgroundFailed, backgroundAccountEpoch } from "@shared/background-error";
 import type { Message } from "@shared/messages";
@@ -146,6 +147,19 @@ export default defineContentScript({
             });
             throwIfBackgroundFailed(response);
           } catch (error) {
+            if (
+              error instanceof ApiError &&
+              error.status === 403 &&
+              error.code === "paid_admission_refused"
+            ) {
+              try {
+                await assertContentAccountEpoch(backgroundAccountEpoch(response) ?? submittedEpoch);
+              } catch {
+                return;
+              }
+              alert(getPaidAccessMessage());
+              return;
+            }
             if (
               (error instanceof ApiError
                 ? error.status === 429

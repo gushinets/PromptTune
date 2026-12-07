@@ -349,6 +349,10 @@ A fenced `403 paid_admission_refused` remains a paid-access outcome through the
 background JSON error channel. The popup explains that the package is no longer
 available, refreshes current quota, and offers Retry with the original input;
 a genuine untyped authentication 403 keeps its existing authentication behavior.
+The native hotkey also handles the typed package refusal: after rechecking account
+custody it shows the same localized retry guidance and leaves the composer text
+untouched. It does not automatically retry or enter the exhaustion/bonus flow;
+the next hotkey invocation explicitly submits the retained text again.
 
 When provider execution ends unsuccessfully and the terminal transaction is
 acknowledged, the paid POST returns a structured `paid_operation_terminal`

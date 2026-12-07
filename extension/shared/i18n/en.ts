@@ -1,3 +1,4 @@
+import { paidAccessMessages } from "../paid-access-message";
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 export const en = {
@@ -199,8 +200,7 @@ export const en = {
   openAndPasteTitle: (site: string) => `Open & Paste in ${site}`,
 
   // Errors
-  errorPaidAccessMessage:
-    "This paid package has ended or is unavailable. Try again to use your current available improvements.",
+  errorPaidAccessMessage: paidAccessMessages.en,
   errorAuthMessage: "Your login is invalid. Try refreshing the extension or reinstalling.",
   errorNetworkMessage: "Check your internet and try again.",
   errorServiceUnavailable:

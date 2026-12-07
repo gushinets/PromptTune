@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import type { Message } from "@shared/messages";
 import * as analytics from "@shared/analytics";
+import { en } from "@shared/i18n/en";
+import { ru } from "@shared/i18n/ru";
 
 let handle: (message: Message) => Promise<unknown>;
 let focusListener: EventListener;
@@ -660,3 +662,100 @@ it.each(["restored", "readonly", "detached"])(
     );
   },
 );
+
+it.each(["en", "ru"])(
+  "explains a typed package refusal from the hotkey in %s and permits retry",
+  async (language) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "original paid input";
+    document.body.append(field);
+    const previousI18n = browser.i18n;
+    Object.assign(browser, { i18n: { getUILanguage: () => language } });
+    const show = vi.fn();
+    vi.stubGlobal("alert", show);
+    const texts: string[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST") {
+        texts.push(msg.payload.text);
+        if (texts.length === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            account_epoch: "",
+            error: {
+              kind: "api",
+              status: 403,
+              detail: "Package expired",
+              code: "paid_admission_refused",
+            },
+          };
+        return { request_id: "retried", improved_text: "Recovered result" };
+      }
+      return { ok: true };
+    });
+    try {
+      await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+      expect(show).toHaveBeenCalledWith((language === "ru" ? ru : en).errorPaidAccessMessage);
+      expect(field.value).toBe("original paid input");
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "SHOW_QUOTA" }),
+      );
+      await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+      expect(texts).toEqual(["original paid input", "original paid input"]);
+      expect(field.value).toBe("Recovered result");
+    } finally {
+      Object.assign(browser, { i18n: previousI18n });
+    }
+  },
+);
+
+it("does not describe an untyped 403 as an expired paid package", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "retained input";
+  document.body.append(field);
+  const show = vi.fn();
+  vi.stubGlobal("alert", show);
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if ((raw as Message).type === "IMPROVE_REQUEST")
+      return {
+        type: "IMPROVE_ERROR",
+        error: { kind: "api", status: 403, detail: "Invalid login" },
+      };
+    return { ok: true };
+  });
+  await expect(handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" })).rejects.toThrow("403");
+  expect(show).not.toHaveBeenCalled();
+  expect(field.value).toBe("retained input");
+});
+
+it("does not show a stale package refusal after account custody changes", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "retained input";
+  document.body.append(field);
+  const show = vi.fn();
+  vi.stubGlobal("alert", show);
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ portal_auth_epoch: "other-owner" });
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if ((raw as Message).type === "IMPROVE_REQUEST")
+      return {
+        type: "IMPROVE_ERROR",
+        account_epoch: "",
+        error: {
+          kind: "api",
+          status: 403,
+          detail: "Package expired",
+          code: "paid_admission_refused",
+        },
+      };
+    return { ok: true };
+  });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  expect(show).not.toHaveBeenCalled();
+  expect(field.value).toBe("retained input");
+});
