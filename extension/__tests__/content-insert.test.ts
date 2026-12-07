@@ -610,3 +610,53 @@ it.each(["current", "changed"])(
     expect(track).not.toHaveBeenCalled();
   },
 );
+
+it.each(["restored", "readonly", "detached"])(
+  "keeps paid recovery when the editor becomes %s during the final account check",
+  async (mode) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    field.focus();
+    let entered!: () => void;
+    const checking = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let checks = 0;
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
+      if (msg.type === "ASSERT_ACCOUNT_EPOCH" && ++checks === 2) {
+        entered();
+        await gate;
+      }
+      return { ok: true };
+    });
+    const work = handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    try {
+      await checking;
+      expect(field.value).toBe("Improved");
+      if (mode === "restored") field.value = "Original";
+      else if (mode === "readonly") field.readOnly = true;
+      else field.remove();
+    } finally {
+      release();
+    }
+    await work;
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  },
+);

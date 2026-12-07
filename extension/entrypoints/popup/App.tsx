@@ -17,6 +17,7 @@ import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
 import {
   type PopupSessionDraft,
+  getPopupPaidHistoryReceipt,
   getAll,
   LibraryStorageError,
   save,
@@ -364,7 +365,7 @@ function OptimizerApp({
     [],
   );
   const recoverQuota = useCallback(
-    (paidRefusal = false) => {
+    (paidRefusal = false, refusalError?: ErrorInfo) => {
       const isCurrent = startQuotaLookup();
       void sendViewMessage({ type: "GET_LIMITS" })
         .then((response) => {
@@ -373,16 +374,18 @@ function OptimizerApp({
           if (info) {
             applyQuota(info, true, "lookup");
             if (paidRefusal && info.quota_source === "paid") {
-              setError(
-                (info.remaining ?? info.per_day_remaining) > 0
-                  ? null
-                  : {
-                      type: "rate-limit",
-                      message:
-                        (info.pending_improvements ?? 0) > 0
-                          ? t.quotaPending
-                          : t.paidQuotaExhausted,
-                    },
+              setError((current) =>
+                current !== refusalError
+                  ? current
+                  : (info.remaining ?? info.per_day_remaining) > 0
+                    ? null
+                    : {
+                        type: "rate-limit",
+                        message:
+                          (info.pending_improvements ?? 0) > 0
+                            ? t.quotaPending
+                            : t.paidQuotaExhausted,
+                      },
               );
             }
           }
@@ -516,8 +519,10 @@ function OptimizerApp({
           improved_text: draft.improved,
           paid_receipt: draft.paidReceipt,
         });
-        pendingPaidDelivery.current =
-          restoredPaidResult?.paid_receipt && draft.improved.trim()
+        const restoredHistoryReceipt = getPopupPaidHistoryReceipt(draft);
+        pendingPaidDelivery.current = restoredHistoryReceipt
+          ? { id: draft.lastRequestId!, text: draft.improved, history: restoredHistoryReceipt }
+          : restoredPaidResult?.paid_receipt && draft.improved.trim()
             ? {
                 id: restoredPaidResult.request_id,
                 text: restoredPaidResult.improved_text,
@@ -664,6 +669,21 @@ function OptimizerApp({
       pendingPaidDelivery.current.text === improved
         ? { paidReceipt: pendingPaidDelivery.current.result.paid_receipt }
         : {}),
+      ...(pendingPaidDelivery.current?.history &&
+      pendingPaidDelivery.current.id === lastRequestId &&
+      pendingPaidDelivery.current.text === improved &&
+      pendingPaidDelivery.current.history.operation_id === lastRequestId &&
+      pendingPaidDelivery.current.history.original_text === original &&
+      pendingPaidDelivery.current.history.audience_mode === audienceMode &&
+      pendingPaidDelivery.current.history.goal === goal
+        ? {
+            paidHistoryDelivery: {
+              requestId: pendingPaidDelivery.current.id,
+              text: pendingPaidDelivery.current.text,
+              receipt: pendingPaidDelivery.current.history,
+            },
+          }
+        : {}),
       lastRequestId,
       lastRequestContextKey,
       lastModel,
@@ -722,8 +742,10 @@ function OptimizerApp({
         return;
       if (delivery.result)
         await acknowledgePaidResult(delivery.result, sessionDraft.accountEpoch ?? "");
-      if (delivery.history)
+      if (delivery.history) {
+        if (!getPopupPaidHistoryReceipt(sessionDraft)) return;
         await acknowledgePaidHistory(delivery.history, sessionDraft.accountEpoch ?? "");
+      }
       if (pendingPaidDelivery.current === delivery) pendingPaidDelivery.current = null;
     })();
     return () => {
@@ -1125,7 +1147,10 @@ function OptimizerApp({
       const info = mapErrorToToast(err);
       setError(info);
       if (info.type === "rate-limit") {
-        recoverQuota(err instanceof ApiError && err.status === 429 && err.quota_source === "paid");
+        recoverQuota(
+          err instanceof ApiError && err.status === 429 && err.quota_source === "paid",
+          info,
+        );
       }
     } finally {
       owner?.close();

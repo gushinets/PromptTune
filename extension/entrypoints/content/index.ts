@@ -187,7 +187,7 @@ export default defineContentScript({
               },
             ).catch(() => false);
             if (inserted) await new Promise((resolve) => setTimeout(resolve, 0));
-            const retained =
+            let retained =
               inserted &&
               canInsertIntoField(field) &&
               adapter.getText(field) === result.improved_text;
@@ -197,6 +197,11 @@ export default defineContentScript({
               } catch {
                 return;
               }
+              // Account validation can yield while a controlled editor reconciles.
+              retained =
+                canInsertIntoField(field) && adapter.getText(field) === result.improved_text;
+            }
+            if (retained) {
               void acknowledgePaidResult(result, result.account_epoch ?? submittedEpoch);
               void trackEvent(
                 "result_displayed",

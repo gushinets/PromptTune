@@ -9,7 +9,13 @@ import {
 } from "./portal-session";
 import { ensureBrowserSessionId, getBrowserSessionId } from "./browser-target";
 import { STORAGE_KEYS, LIMITS } from "./constants";
-import type { AudienceMode, ImproveGoal, OptimizerRequestContext, PaidReceipt } from "./types";
+import type {
+  AudienceMode,
+  ImproveGoal,
+  OptimizerRequestContext,
+  PaidReceipt,
+  PaidHistoryReceipt,
+} from "./types";
 import { isOptimizerRequestContext } from "./goal-options";
 
 export interface LibraryEntry {
@@ -30,6 +36,7 @@ export function popupHandoffKey(windowId: number): string {
 
 export interface PopupSessionDraft {
   paidReceipt?: PaidReceipt;
+  paidHistoryDelivery?: { requestId: string; text: string; receipt: PaidHistoryReceipt };
   accountEpoch?: string;
   audienceMode?: AudienceMode | null;
   saveOnEditOnly?: boolean;
@@ -68,12 +75,46 @@ function isStandaloneTarget(value: unknown): boolean {
   );
 }
 
+/** Restore only the receipt belonging to this draft's committed result and input. */
+export function getPopupPaidHistoryReceipt(value: unknown): PaidHistoryReceipt | null {
+  if (!value || typeof value !== "object") return null;
+  const draft = value as Record<string, unknown>;
+  const delivery = draft.paidHistoryDelivery as Record<string, unknown> | undefined;
+  if (!delivery || typeof delivery !== "object") return null;
+  const receipt = delivery.receipt as Record<string, unknown> | undefined;
+  if (
+    typeof draft.accountEpoch !== "string" ||
+    typeof draft.lastRequestId !== "string" ||
+    !draft.lastRequestId ||
+    delivery.requestId !== draft.lastRequestId ||
+    typeof draft.improved !== "string" ||
+    !draft.improved.trim() ||
+    delivery.text !== draft.improved ||
+    !receipt ||
+    typeof receipt !== "object" ||
+    typeof receipt.operation_id !== "string" ||
+    !receipt.operation_id ||
+    receipt.operation_id !== draft.lastRequestId ||
+    typeof receipt.idempotency_key !== "string" ||
+    !receipt.idempotency_key ||
+    receipt.status !== "succeeded" ||
+    typeof receipt.original_text !== "string" ||
+    receipt.original_text !== draft.original ||
+    receipt.audience_mode !== draft.audienceMode ||
+    receipt.goal !== draft.goal ||
+    !isOptimizerRequestContext({ mode: receipt.audience_mode, goal: receipt.goal })
+  )
+    return null;
+  return receipt as unknown as PaidHistoryReceipt;
+}
+
 /** Validate a draft before accepting a session from another extension surface. */
 export function isPopupSessionDraft(value: unknown): value is PopupSessionDraft {
   if (!value || typeof value !== "object") return false;
 
   const draft = value as Record<string, unknown>;
   return (
+    (draft.paidHistoryDelivery === undefined || getPopupPaidHistoryReceipt(draft) !== null) &&
     (draft.saveOnEditOnly === undefined || typeof draft.saveOnEditOnly === "boolean") &&
     (draft.goalIsUserSelected === undefined || typeof draft.goalIsUserSelected === "boolean") &&
     (draft.audienceMode === undefined ||

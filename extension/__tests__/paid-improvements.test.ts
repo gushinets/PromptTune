@@ -144,6 +144,24 @@ beforeEach(() => {
   paths = [];
 });
 
+function checkpoint() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function abortListenerEntered(signal: AbortSignal) {
+  const entered = checkpoint();
+  const original = signal.addEventListener.bind(signal);
+  vi.spyOn(signal, "addEventListener").mockImplementation((type, listener, options) => {
+    original(type, listener, options);
+    if (type === "abort") entered.resolve();
+  });
+  return entered.promise;
+}
+
 function network(paid: (key: string) => Promise<Response>) {
   vi.stubGlobal(
     "fetch",
@@ -845,18 +863,25 @@ it("keeps later retries behind the entire pending cancellation fence", async () 
   controller.abort(new DOMException("Disconnected", "AbortError"));
   await disconnected;
   const secondController = new AbortController();
+  const secondEntered = abortListenerEntered(secondController.signal);
   const second = apiClient.improve(
     { ...req, text: "fence barrier" },
     secondController.signal,
     "epoch-a",
   );
   const cancelled = expect(second).rejects.toThrow("User cancelled");
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await secondEntered;
   secondController.abort(new DOMException("User cancelled improvement", "AbortError"));
   finishAbort();
   await cancelling;
-  const third = apiClient.improve({ ...req, text: "fence barrier" }, undefined, "epoch-a");
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  const thirdController = new AbortController();
+  const thirdEntered = abortListenerEntered(thirdController.signal);
+  const third = apiClient.improve(
+    { ...req, text: "fence barrier" },
+    thirdController.signal,
+    "epoch-a",
+  );
+  await thirdEntered;
   try {
     expect(keys).toHaveLength(1);
   } finally {
@@ -974,13 +999,14 @@ it("carries explicit cancellation through a prior disconnected flight to its ori
   original.abort(new DOMException("Disconnected", "AbortError"));
   await disconnected;
   const retryController = new AbortController();
+  const retryEntered = abortListenerEntered(retryController.signal);
   const retry = apiClient.improve(
     { ...req, text: "cancel during cleanup" },
     retryController.signal,
     "epoch-a",
   );
   const cancelled = expect(retry).rejects.toThrow("User cancelled");
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await retryEntered;
   retryController.abort(new DOMException("User cancelled improvement", "AbortError"));
   release();
   await cancelled;
@@ -1100,4 +1126,233 @@ it("preflight cancellation aborts and awaits an existing shared paid flight", as
   ).toBe("paid result");
   expect(keys).toHaveLength(2);
   expect(keys[1]).not.toBe(keys[0]);
+});
+
+it("cancels distinct captured journal keys independently and waits for every fence", async () => {
+  const input = { ...req, text: "distinct cancellation identities" };
+  network(async () => {
+    throw new TypeError("lost response");
+  });
+  await expect(paidImprovements.improve(input, undefined, "epoch-a")).rejects.toThrow(
+    "lost response",
+  );
+  const oldKey = keys[0];
+  if (oldKey === undefined) throw new Error("Initial operation was not journaled");
+  const cancelOld = await paidImprovements.bindRecoveryCancellation(input, "epoch-a");
+  await paidImprovements.acknowledgeHistory(
+    {
+      operation_id: "op-one",
+      idempotency_key: oldKey,
+      original_text: input.text,
+      audience_mode: "ai",
+      goal: "general",
+      status: "succeeded",
+    },
+    "epoch-a",
+  );
+  const posted = checkpoint();
+  const cleanup = checkpoint();
+  const controller = new AbortController();
+  network(async () => {
+    posted.resolve();
+    return new Promise<Response>((_resolve, reject) => {
+      controller.signal.addEventListener(
+        "abort",
+        () => {
+          void cleanup.promise.then(() => reject(controller.signal.reason));
+        },
+        { once: true },
+      );
+    });
+  });
+  const work = paidImprovements.improve(input, controller.signal, "epoch-a");
+  const disconnected = expect(work).rejects.toThrow("Disconnected");
+  await posted.promise;
+  const newKey = keys[1];
+  controller.abort(new DOMException("Disconnected", "AbortError"));
+  await disconnected;
+  const retryController = new AbortController();
+  const retryEntered = abortListenerEntered(retryController.signal);
+  const retry = paidImprovements.improve(input, retryController.signal, "epoch-a");
+  const cancelled = expect(retry).rejects.toThrow("User cancelled");
+  await retryEntered;
+  const previous = global.fetch;
+  const oldEntered = checkpoint();
+  const finishOld = checkpoint();
+  const newEntered = checkpoint();
+  const finishNew = checkpoint();
+  const cancellations: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-improvements/cancel") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        cancellations.push(key);
+        (key === oldKey ? oldEntered : newEntered).resolve();
+        await (key === oldKey ? finishOld : finishNew).promise;
+        return reply(operation(key, "cancelled"));
+      }
+      if (new URL(url).pathname === "/v1/paid-improvements") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        keys.push(key);
+        return reply(operation(key));
+      }
+      return previous(url, init);
+    }),
+  );
+  const oldCancellation = cancelOld();
+  await oldEntered.promise;
+  retryController.abort(new DOMException("User cancelled improvement", "AbortError"));
+  cleanup.resolve();
+  finishOld.resolve();
+  await oldCancellation;
+  // With the broken input-only coalescing, the retry finishes without cancelling its own key.
+  await Promise.race([newEntered.promise, cancelled]);
+  try {
+    expect(cancellations).toEqual([oldKey, newKey]);
+    const thirdController = new AbortController();
+    const thirdEntered = abortListenerEntered(thirdController.signal);
+    const third = paidImprovements.improve(input, thirdController.signal, "epoch-a");
+    await thirdEntered;
+    expect(keys).toHaveLength(2);
+    finishNew.resolve();
+    expect((await third)?.improved_text).toBe("paid result");
+    await cancelled;
+  } finally {
+    finishNew.resolve();
+    await cancelled;
+  }
+});
+
+it("keeps cancellation during cleanup credentials bound to the previous flight", async () => {
+  const input = { ...req, text: "cancel during cleanup credentials" };
+  const original = new AbortController();
+  const posted = checkpoint();
+  const cleanup = checkpoint();
+  let attempts = 0;
+  network(async (key) => {
+    if (++attempts > 1) return reply(operation(key));
+    posted.resolve();
+    return new Promise<Response>((_resolve, reject) => {
+      original.signal.addEventListener(
+        "abort",
+        () => {
+          void cleanup.promise.then(() => reject(original.signal.reason));
+        },
+        { once: true },
+      );
+    });
+  });
+  const previous = global.fetch;
+  const cancellations: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-improvements/cancel") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        cancellations.push(key);
+        return reply(operation(key, "cancelled"));
+      }
+      return previous(url, init);
+    }),
+  );
+  const first = paidImprovements.improve(input, original.signal, "epoch-a");
+  const disconnected = expect(first).rejects.toThrow("Disconnected");
+  await posted.promise;
+  original.abort(new DOMException("Disconnected", "AbortError"));
+  await disconnected;
+  const replacementController = new AbortController();
+  const replacementEntered = abortListenerEntered(replacementController.signal);
+  const replacement = paidImprovements.improve(input, replacementController.signal, "epoch-a");
+  // Attach immediately so the deliberately broken implementation cannot leak a rejection.
+  const replacementOutcome = replacement.then(
+    (value) => ({ value }),
+    (error) => ({ error }),
+  );
+  await replacementEntered;
+  const retryController = new AbortController();
+  const retryEntered = abortListenerEntered(retryController.signal);
+  const retry = paidImprovements.improve(input, retryController.signal, "epoch-a");
+  const cancelled = expect(retry).rejects.toThrow("User cancelled");
+  await retryEntered;
+  const credentialsEntered = checkpoint();
+  const credentialsGate = checkpoint();
+  const sessionGet = vi.mocked(browser.storage.session.get).getMockImplementation()!;
+  let credentialReads = 0;
+  vi.mocked(browser.storage.session.get).mockImplementation(async (key) => {
+    if (key === AUTH_SESSION_KEY && ++credentialReads === 2) {
+      credentialsEntered.resolve();
+      await credentialsGate.promise;
+    }
+    return sessionGet(key);
+  });
+  cleanup.resolve();
+  await credentialsEntered.promise;
+  retryController.abort(new DOMException("User cancelled improvement", "AbortError"));
+  credentialsGate.resolve();
+  await cancelled;
+  expect(await replacementOutcome).toMatchObject({ value: { improved_text: "paid result" } });
+  expect(cancellations).toEqual([keys[0]]);
+});
+
+it("does not attach a cancellation delayed by input hashing to a replacement flight", async () => {
+  const input = { ...req, text: "cancel during initial input hashing" };
+  const hashing = checkpoint();
+  const hashGate = checkpoint();
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  let hashes = 0;
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (algorithm, data) => {
+    if (++hashes === 1) {
+      hashing.resolve();
+      await hashGate.promise;
+    }
+    return digest(algorithm, data);
+  });
+  network(async () => {
+    throw new Error("overridden below");
+  });
+  const previous = global.fetch;
+  const posted = checkpoint();
+  const cancellations: string[] = [];
+  let finish!: () => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/v1/paid-improvements") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        keys.push(key);
+        return new Promise<Response>((resolve, reject) => {
+          finish = () => resolve(reply(operation(key)));
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+            once: true,
+          });
+          posted.resolve();
+        });
+      }
+      if (path === "/v1/paid-improvements/cancel") {
+        const key = JSON.parse(init?.body as string).idempotency_key;
+        cancellations.push(key);
+        return reply(operation(key, "cancelled"));
+      }
+      return previous(url, init);
+    }),
+  );
+  const controller = new AbortController();
+  const stale = paidImprovements.improve(input, controller.signal, "epoch-a");
+  const cancelled = expect(stale).rejects.toThrow("User cancelled");
+  await hashing.promise;
+  controller.abort(new DOMException("User cancelled improvement", "AbortError"));
+  const replacement = paidImprovements.improve(input, undefined, "epoch-a");
+  const replacementOutcome = replacement.then(
+    (value) => ({ value }),
+    (error) => ({ error }),
+  );
+  await posted.promise;
+  hashGate.resolve();
+  await cancelled;
+  finish();
+  expect(await replacementOutcome).toMatchObject({ value: { improved_text: "paid result" } });
+  expect(cancellations).toEqual([]);
+  expect(keys).toHaveLength(1);
 });

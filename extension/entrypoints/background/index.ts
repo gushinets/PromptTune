@@ -51,6 +51,7 @@ type MessageSender = browser.Runtime.MessageSender;
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_QUEUE_ITEMS = 500;
 const ANALYTICS_BATCH_SIZE = 50;
+const MAX_REQUEST_OWNERS = 128;
 const FIREFOX_ANALYTICS_PERMISSION = {
   data_collection: ["technicalAndInteraction" as const],
 };
@@ -78,7 +79,24 @@ export default defineBackground(() => {
   const pendingRequests = new Map<string, AbortController>();
   const pendingRequestEpochs = new Map<string, string>();
   const pendingPaidCancellations = new Map<string, () => Promise<void>>();
-  const requestOwners = new Map<string, { controller: AbortController; started: boolean }>();
+  type RequestOwner = {
+    controller: AbortController;
+    started: boolean;
+    sender?: MessageSender;
+  };
+  // Refuse new ownership at capacity rather than evict an explicit cancellation
+  // before its delayed submission can identify and fence the recovery journal.
+  const requestOwners = new Map<string, RequestOwner>();
+  const isExplicitlyCancelled = (owner: RequestOwner) =>
+    owner.controller.signal.aborted &&
+    owner.controller.signal.reason?.message === USER_CANCELLED_IMPROVEMENT;
+  const ownsSender = (owner: RequestOwner, sender?: MessageSender) =>
+    !owner.sender ||
+    (owner.sender.url === sender?.url &&
+      owner.sender.tab?.id === sender?.tab?.id &&
+      owner.sender.frameId === sender?.frameId &&
+      (owner.sender as MessageSender & { documentId?: string }).documentId ===
+        (sender as (MessageSender & { documentId?: string }) | undefined)?.documentId);
 
   browser.runtime.onConnect.addListener((port) => {
     if (port.name === ACCOUNT_INSERTION_PORT) {
@@ -87,24 +105,41 @@ export default defineBackground(() => {
     }
     if (port.name !== IMPROVE_OWNER_PORT) return;
     let requestId: string | null = null;
+    let portOwner: RequestOwner | undefined;
     let disconnected = false;
     port.onDisconnect.addListener(() => {
       if (disconnected) return;
       disconnected = true;
       if (!requestId) return;
-      requestOwners.get(requestId)?.controller.abort();
+      const owner = requestOwners.get(requestId);
+      if (!owner || owner !== portOwner) return;
+      owner.controller.abort();
+      // A toolbar message may still be waiting for its hosting window. Keep only
+      // an explicit Cancel long enough to bind that delayed request's journal.
+      if (!owner.started && isExplicitlyCancelled(owner)) return;
       requestOwners.delete(requestId);
     });
     port.onMessage.addListener((raw: unknown) => {
       if (disconnected || requestId) return;
       const id = (raw as { client_request_id?: unknown } | null)?.client_request_id;
-      if (typeof id !== "string" || !id || requestOwners.has(id) || pendingRequests.has(id)) {
+      if (
+        typeof id !== "string" ||
+        !id ||
+        requestOwners.has(id) ||
+        pendingRequests.has(id) ||
+        requestOwners.size >= MAX_REQUEST_OWNERS
+      ) {
         disconnected = true;
         port.disconnect();
         return;
       }
       requestId = id;
-      requestOwners.set(id, { controller: new AbortController(), started: false });
+      portOwner = {
+        controller: new AbortController(),
+        started: false,
+        sender: port.sender,
+      };
+      requestOwners.set(id, portOwner);
       port.postMessage({ ready: true, client_request_id: id });
     });
   });
@@ -609,6 +644,8 @@ export default defineBackground(() => {
       case "PAID_HISTORY":
       case "PAID_REOPEN": {
         try {
+          if (!(await allowsPaidWork(sender, msg.source_window_id)))
+            throw new Error("Paid history unavailable in this context");
           await preparePortalView();
           await assertAccountEpoch(msg.account_epoch);
           const value =
@@ -623,6 +660,11 @@ export default defineBackground(() => {
       }
 
       case "CANCEL_IMPROVE": {
+        const owner = requestOwners.get(msg.payload.client_request_id);
+        if (owner && !ownsSender(owner, sender)) return { canceled: false };
+        if (owner && msg.payload.cancel_paid) {
+          owner.controller.abort(new DOMException(USER_CANCELLED_IMPROVEMENT, "AbortError"));
+        }
         pendingRequests
           .get(msg.payload.client_request_id)
           ?.abort(
@@ -675,7 +717,10 @@ export default defineBackground(() => {
         const owner = msg.payload.owner_required ? requestOwners.get(requestKey) : undefined;
         if (
           msg.payload.owner_required &&
-          (!owner || owner.started || owner.controller.signal.aborted)
+          (!owner ||
+            owner.started ||
+            !ownsSender(owner, sender) ||
+            (owner.controller.signal.aborted && !isExplicitlyCancelled(owner)))
         )
           throw new Error("Improve request owner unavailable");
         if (owner) owner.started = true;
@@ -839,6 +884,7 @@ export default defineBackground(() => {
           pendingRequests.delete(requestKey);
           pendingRequestEpochs.delete(requestKey);
           pendingPaidCancellations.delete(requestKey);
+          if (owner && requestOwners.get(requestKey) === owner) requestOwners.delete(requestKey);
         }
       }
 

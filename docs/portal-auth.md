@@ -271,7 +271,9 @@ paid-first work; private or unresolved contexts use installation work and do not
 admit paid recovery. Private quota-only windows explicitly request
 `GET_LIMITS` with `installation_only=true`; normal verified optimizer contexts
 retain paid-first limits. Private input cannot enter the shared paid journal or
-account-wide paid history through these routes.
+account-wide paid history through these routes. Both history listing and result
+reopening enforce the same verified normal sender context before accessing paid
+data; private and unresolved contexts are rejected.
 
 Overlapping calls with the same owner/input share in-flight work before the
 authority lookup. A disconnected caller does not cancel work still awaited by
@@ -297,8 +299,17 @@ waits for that flight's cleanup and fences its captured original journal key.
 It never targets a newer journal for the same input; plain disconnect alone
 still does not assert server cancellation. The background binds an existing
 owner/input journal before configuration lookup so explicit Cancel during that
-preflight also fences the captured original key. Later retries share the same
-cancellation barrier.
+preflight also fences the captured original key. Explicit Cancel received before
+the toolbar submits its window-resolved request remains attached to the
+registered request owner, including after port disconnect. A delayed matching
+submission validates sender and epoch, fences recovery and exits before model
+execution. Ordinary closure does not retain a server-cancellation intent. Owner
+registrations are capped at 128; capacity rejects new claims instead of evicting
+an outstanding explicit cancellation. Later retries share the same
+cancellation barrier. Cancellation promises coalesce only for the same captured
+idempotency key (or pre-journal flight); retries wait for every outstanding
+fence for that logical input. Cancel during post-cleanup credential validation
+still targets the captured old operation, rather than a replacement flight.
 Cancellation fences do not enforce the current new-work text limit: a request
 accepted by an older instance can still be cancelled on an instance with a
 lower limit during rollout.
@@ -333,9 +344,13 @@ When a controlled composer rejects the last paid result, the quota-window draft
 carries its paid receipt. Merely creating that window does not acknowledge the
 operation: the receiving editor restores the receipt and acknowledges only after
 its matching result draft commits. Failed window creation or draft persistence
-retains recovery. Draft transfers and reopening keep unacknowledged receipts.
+retains recovery. Draft transfers and reopening keep unacknowledged result and history receipts.
+Native insertion rechecks the live editor and its text after the final account
+validation before acknowledging; a late editor rollback retains recovery.
 A typed paid 429 refreshes the popup's balance; fresh paid limits distinguish a
-fully used package from units temporarily reserved by pending improvements.
+fully used package from units temporarily reserved by pending improvements. The
+lookup can update an error only if it still belongs to the refusal that started
+that lookup, preserving errors from newer requests.
 
 Optional page URL, site and client version metadata are omitted when they exceed
 backend field limits, before a new exact request is journaled. Retries preserve

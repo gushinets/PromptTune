@@ -171,22 +171,34 @@ interface Flight {
   cancelAttempted?: boolean;
 }
 const flights = new Map<string, Flight>();
-const cancellationFences = new Map<string, Promise<void>>();
+const cancellationFences = new Map<string, Map<string | Flight, Promise<void>>>();
 
-function withCancellationFence(key: string, operation: () => Promise<void>): Promise<void> {
-  const existing = cancellationFences.get(key);
+function withCancellationFence(
+  key: string,
+  identity: string | Flight,
+  operation: () => Promise<void>,
+): Promise<void> {
+  let fences = cancellationFences.get(key);
+  if (!fences) {
+    fences = new Map();
+    cancellationFences.set(key, fences);
+  }
+  const existing = fences.get(identity);
   if (existing) return existing;
+  const outstanding = fences;
   const fence = Promise.resolve()
     .then(operation)
     .finally(() => {
-      if (cancellationFences.get(key) === fence) cancellationFences.delete(key);
+      outstanding.delete(identity);
+      if (outstanding.size === 0 && cancellationFences.get(key) === outstanding)
+        cancellationFences.delete(key);
     });
-  cancellationFences.set(key, fence);
+  outstanding.set(identity, fence);
   return fence;
 }
 
 function cancelFlight(flight: Flight, owner: string, key: string, epoch?: string): Promise<void> {
-  return withCancellationFence(key, async () => {
+  return withCancellationFence(key, flight.journal?.key ?? flight, async () => {
     await flight.promise.catch(() => undefined);
     if (!flight.cancelAttempted && flight.journal) {
       flight.cancelAttempted = true;
@@ -465,7 +477,7 @@ export const paidImprovements = {
     });
     return journal
       ? () =>
-          withCancellationFence(key, async () => {
+          withCancellationFence(key, journal.key, async () => {
             const flight = flights.get(key);
             const saved = await withPortalAccountLock(async () => {
               await assertAccountEpoch(epoch);
@@ -556,9 +568,11 @@ export const paidImprovements = {
     const auth = await credentials(epoch);
     if (!auth) return null;
     const key = await journalKey(auth.owner, req);
+    signal?.throwIfAborted();
     let flight: Flight | undefined;
     while (true) {
-      const fence = cancellationFences.get(key);
+      const fences = cancellationFences.get(key);
+      const fence = fences ? Promise.all(fences.values()).then(() => {}) : undefined;
       const previous = flights.get(key);
       if (!fence && !previous?.controller.signal.aborted) {
         flight = previous;
@@ -570,7 +584,12 @@ export const paidImprovements = {
         () => fence ?? cancelFlight(previous!, auth.owner, key, epoch),
       );
       signal?.throwIfAborted();
-      await credentials(epoch, auth.owner);
+      await waitForCleanup(
+        credentials(epoch, auth.owner),
+        signal,
+        () => fence ?? cancelFlight(previous!, auth.owner, key, epoch),
+      );
+      signal?.throwIfAborted();
     }
     if (!flight) {
       const controller = new AbortController();

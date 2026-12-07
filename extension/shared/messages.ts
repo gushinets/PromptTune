@@ -14,10 +14,11 @@ export type Message =
   | { type: "AUTH_STATUS" | "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
   | {
       type: "PAID_HISTORY";
+      source_window_id?: number;
       account_epoch: string;
       before?: { created_at: string; operation_id: string };
     }
-  | { type: "PAID_REOPEN"; account_epoch: string; operation_id: string }
+  | { type: "PAID_REOPEN"; account_epoch: string; operation_id: string; source_window_id?: number }
   | { type: "ACK_PAID_RESULT"; account_epoch: string; receipt: PaidReceipt }
   | { type: "ACK_PAID_HISTORY"; account_epoch: string; receipt: PaidHistoryReceipt }
   | {

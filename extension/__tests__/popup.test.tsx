@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { ApiError, apiClient } from "@shared/api-client";
+import { isPopupSessionDraft, type PopupSessionDraft } from "@shared/storage";
 import { FEATURES, LIMITS } from "@shared/constants";
 import { App } from "../entrypoints/popup/App";
 
@@ -190,6 +191,59 @@ describe("App", () => {
     },
   );
 
+  it("keeps a newer network error when an older paid refusal refresh completes", async () => {
+    let release!: (value: unknown) => void;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    let lookups = 0;
+    let requests = 0;
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type } = message as { type: string };
+      if (type === "GET_LIMITS" && ++lookups > 1) return gate;
+      if (type === "IMPROVE_REQUEST") {
+        if (++requests === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 429,
+              detail: "Reserved",
+              quota_source: "paid",
+            },
+          };
+        throw new Error("Failed to fetch");
+      }
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    await act(async () => getImproveButton(container).click());
+    await act(async () => getImproveButton(container).click());
+    expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+    await act(async () =>
+      release({
+        type: "LIMITS_RESULT",
+        payload: {
+          rate_limit: {
+            quota_source: "paid",
+            remaining: 7,
+            total: 10,
+            per_day_remaining: 7,
+            per_day_total: 10,
+            per_minute_remaining: 4,
+            per_minute_total: 5,
+          },
+        },
+      }),
+    );
+    expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+    expect(findButton(container, "Retry")).toBeTruthy();
+    expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("7/10");
+  });
+
   async function mountPaidHistory(reopen?: () => Promise<unknown>) {
     const saved = {
       operation_id: "history-op",
@@ -263,6 +317,91 @@ describe("App", () => {
         status: saved.status,
       },
     });
+  });
+
+  it.each([
+    "matching",
+    "request",
+    "operation",
+    "text",
+    "input",
+    "mode",
+    "goal",
+    "malformed",
+    "owner",
+  ])(
+    "restores only a matching history receipt after a serialized draft transfer: %s",
+    async (variant) => {
+      let serialized = "";
+      vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+        const draft = Object.values(values).find(
+          (value) => (value as { lastRequestId?: string })?.lastRequestId === "history-op",
+        );
+        if (draft) {
+          serialized = JSON.stringify(draft);
+          throw new Error("disk full");
+        }
+      });
+      await mountPaidHistory();
+      await act(async () => findButton(container, "history prompt").click());
+      await flushEffects();
+      const ack = expect.objectContaining({ type: "ACK_PAID_HISTORY" });
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+      expect(serialized).not.toBe("");
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await act(async () => root.render(<App initialDraft={JSON.parse(serialized)} />));
+      await flushEffects();
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      vi.mocked(browser.storage.local.set).mockResolvedValue(undefined);
+      const transferred = JSON.parse(serialized);
+      if (variant === "request") transferred.lastRequestId = "other-operation";
+      if (variant === "operation")
+        transferred.paidHistoryDelivery.receipt.operation_id = "other-operation";
+      if (variant === "text") transferred.improved = "other result";
+      if (variant === "input") transferred.original = "other prompt";
+      if (variant === "mode") transferred.audienceMode = "ai";
+      if (variant === "goal") transferred.goal = "general";
+      if (variant === "malformed") transferred.paidHistoryDelivery.receipt.status = "pending";
+      if (variant === "owner") transferred.accountEpoch = "other-owner";
+      await act(async () => root.render(<App initialDraft={transferred} />));
+      await flushEffects();
+      if (variant === "matching") {
+        expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+          "history result",
+        );
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack);
+      } else {
+        expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+      }
+    },
+  );
+
+  it("keeps an edited history draft valid without acknowledging its unmatched pending receipt", async () => {
+    let failWrites = true;
+    let committed: PopupSessionDraft | undefined;
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      const draft = Object.values(values).find(
+        (value) => (value as PopupSessionDraft)?.lastRequestId === "history-op",
+      ) as PopupSessionDraft | undefined;
+      if (!draft) return;
+      if (failWrites) throw new Error("disk full");
+      committed = structuredClone(draft);
+    });
+    await mountPaidHistory();
+    await act(async () => findButton(container, "history prompt").click());
+    const ack = expect.objectContaining({ type: "ACK_PAID_HISTORY" });
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+    failWrites = false;
+    await act(async () => selectGoal(container, "general"));
+    await flushEffects();
+    expect(committed?.goal).toBe("general");
+    expect(committed?.improved).toBe("history result");
+    expect(isPopupSessionDraft(committed)).toBe(true);
+    expect(committed?.paidHistoryDelivery).toBeUndefined();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
   });
 
   it("acknowledges a paid result only after receiving and applying it", async () => {

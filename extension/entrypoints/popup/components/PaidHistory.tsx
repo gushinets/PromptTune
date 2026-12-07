@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import browser from "webextension-polyfill";
+import { sendViewMessage } from "@shared/paid-context";
 import { useT } from "@shared/i18n";
 import type { PaidOperation } from "@shared/types";
 
@@ -43,7 +43,7 @@ export function PaidHistory({
     setBusy(true);
     setFailed(false);
     try {
-      const response = (await browser.runtime.sendMessage(
+      const response = (await sendViewMessage(
         operationId
           ? { type: "PAID_REOPEN", account_epoch: epoch, operation_id: operationId }
           : {
