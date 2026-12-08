@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import PaidAllowance
+from app.db.models import PaidAllowance, PaidImprovement
 from app.services.portal_access import DATABASE_ERRORS, SAFE_MAX, CanonicalUUID, ContractModel
 
 
@@ -27,9 +27,23 @@ async def read_usage(db: AsyncSession, user_id: str, allowance_ids: list[str]) -
     try:
         # One statement supplies both row snapshots and read time. No bucket
         # creation, recovery, authority refresh or counter update on this path.
+        # A crashed worker's expired reservation can remain in the bucket until
+        # lazy recovery. Project only live leases, at the same time/snapshot as
+        # the counters, so readback does not understate admissible capacity.
+        active_reserved = (
+            select(func.count())
+            .select_from(PaidImprovement)
+            .where(
+                PaidImprovement.bucket_id == PaidAllowance.id,
+                PaidImprovement.status == "pending",
+                PaidImprovement.expires_at > func.statement_timestamp(),
+            )
+            .correlate(PaidAllowance)
+            .scalar_subquery()
+        )
         rows = (
             await db.execute(
-                select(PaidAllowance, func.statement_timestamp()).where(
+                select(PaidAllowance, active_reserved, func.statement_timestamp()).where(
                     PaidAllowance.consumer_id == settings.portal_consumer_id,
                     PaidAllowance.tenant_id == settings.portal_tenant_id,
                     PaidAllowance.region == settings.portal_region,
@@ -39,13 +53,13 @@ async def read_usage(db: AsyncSession, user_id: str, allowance_ids: list[str]) -
             )
         ).all()
         observed = {}
-        for bucket, read_at in rows:
+        for bucket, reserved, read_at in rows:
             if (
                 any(
                     value < 0 or value > SAFE_MAX
-                    for value in (bucket.quantity, bucket.consumed, bucket.reserved)
+                    for value in (bucket.quantity, bucket.consumed, reserved)
                 )
-                or bucket.consumed + bucket.reserved > bucket.quantity
+                or bucket.consumed + reserved > bucket.quantity
             ):
                 raise ValueError("Inconsistent retained usage")
             observed[bucket.allowance_id] = {
@@ -56,9 +70,9 @@ async def read_usage(db: AsyncSession, user_id: str, allowance_ids: list[str]) -
                 "unit": bucket.unit,
                 "quantity": bucket.quantity,
                 "successful_used": bucket.consumed,
-                "reserved": bucket.reserved,
+                "reserved": reserved,
                 "remaining": max(bucket.quantity - bucket.consumed, 0),
-                "available": max(bucket.quantity - bucket.consumed - bucket.reserved, 0),
+                "available": max(bucket.quantity - bucket.consumed - reserved, 0),
                 "read_at": read_at.isoformat(),
             }
         return {

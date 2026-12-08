@@ -1,12 +1,13 @@
 """Portal readback must never manufacture or mutate purchased usage."""
 
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from app.config import settings
-from app.db.models import PaidAllowance
+from app.db.models import PaidAllowance, PaidImprovement
 from app.dependencies import get_db
 from app.main import app
 from tests.test_paid_improvements import paid_owner as _paid_owner
@@ -54,6 +55,24 @@ async def seed(sessions, **overrides):
     values.update(overrides)
     async with sessions() as db:
         db.add(PaidAllowance(**values))
+        # Model the operations that own these live reservations, as admission
+        # does in production. Readback derives active reserves from their leases.
+        for _ in range(values["reserved"]):
+            db.add(
+                PaidImprovement(
+                    id=str(uuid4()),
+                    **{
+                        key: values[key]
+                        for key in ("consumer_id", "tenant_id", "region", "user_id", "allowance_id")
+                    },
+                    idempotency_key=str(uuid4()),
+                    fingerprint="0" * 64,
+                    bucket_id=values["id"],
+                    request={},
+                    status="pending",
+                    expires_at=func.clock_timestamp() + timedelta(minutes=15),
+                )
+            )
         await db.commit()
 
 
@@ -255,3 +274,98 @@ async def test_quantity_reduction_conflicting_with_portal_contract_is_unavailabl
     response = await client.get(PATH + f"&allowance_id={ALLOWANCE}", headers=HEADERS)
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "usage_unavailable"
+
+
+async def test_expired_last_unit_is_available_before_recovery_without_mutating_ledger(
+    client,
+    usage_config,
+    usage_db,
+    quota_sessions,
+    paid_owner,
+):
+    from app.services.paid_improvements import PaidImprovementService
+    from tests.test_paid_improvements import result, start
+
+    operation, _ = await start(quota_sessions, paid_owner, str(uuid4()))
+    async with quota_sessions() as db:
+        await db.execute(
+            update(PaidImprovement)
+            .where(PaidImprovement.id == operation.id)
+            .values(
+                expires_at=func.clock_timestamp() - timedelta(seconds=1),
+            )
+        )
+        await db.commit()
+    for _ in range(2):
+        response = await client.get(PATH + f"&allowance_id={ALLOWANCE}", headers=HEADERS)
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert (
+            item["successful_used"],
+            item["reserved"],
+            item["remaining"],
+            item["available"],
+        ) == (0, 0, 1, 1)
+    async with quota_sessions() as db:
+        bucket = (await db.scalars(select(PaidAllowance))).one()
+        retained = await db.get(PaidImprovement, operation.id)
+        # Usage GET projects live capacity without running lazy recovery.
+        assert (bucket.consumed, bucket.reserved, retained.status) == (0, 1, "pending")
+        late = await PaidImprovementService(db).finish(
+            paid_owner, operation.id, result(operation.id)
+        )
+        assert late.status == "expired" and late.result is None
+
+
+async def test_usage_counts_only_live_pending_reservations_in_mixed_ledger(
+    client,
+    usage_config,
+    usage_db,
+    quota_sessions,
+    paid_owner,
+    monkeypatch,
+):
+    from app.services import portal_access
+    from app.services.paid_improvements import PaidImprovementService
+    from tests.test_paid_improvements import result, start
+    from tests.test_portal_access import snapshot
+
+    async def fetch(identity):
+        body = snapshot()
+        body["allowances"][0]["quantity"] = 10
+        return body
+
+    monkeypatch.setattr(portal_access, "fetch_snapshot", fetch)
+    operations = []
+    for _ in range(7):
+        operation, _ = await start(quota_sessions, paid_owner, str(uuid4()))
+        operations.append(operation)
+    async with quota_sessions() as db:
+        service = PaidImprovementService(db)
+        for operation in operations[:3]:
+            await service.finish(paid_owner, operation.id, result(operation.id))
+        await service.fail(paid_owner, operations[3].id)
+        await service.cancel(paid_owner, operations[4].id)
+        await db.execute(
+            update(PaidImprovement)
+            .where(PaidImprovement.id == operations[5].id)
+            .values(
+                expires_at=func.clock_timestamp() - timedelta(seconds=1),
+            )
+        )
+        await db.commit()
+    response = await client.get(PATH + f"&allowance_id={ALLOWANCE}", headers=HEADERS)
+    assert response.status_code == 200
+    item = response.json()["items"][0]
+    assert (item["successful_used"], item["reserved"], item["remaining"], item["available"]) == (
+        3,
+        1,
+        7,
+        6,
+    )
+    async with quota_sessions() as db:
+        bucket = (await db.scalars(select(PaidAllowance))).one()
+        expired = await db.get(PaidImprovement, operations[5].id)
+        active = await db.get(PaidImprovement, operations[6].id)
+        assert (bucket.consumed, bucket.reserved) == (3, 2)
+        assert expired.status == active.status == "pending"

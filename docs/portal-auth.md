@@ -475,8 +475,10 @@ PostgreSQL statement. `remaining=max(quantity-successful_used,0)` and
 `available=max(quantity-successful_used-reserved,0)`: 10 purchased, 3 successful
 and 2 reserved gives 7 remaining and 5 available. A reserved last unit gives
 remaining 1, available 0, rather than final exhaustion. Releasing it restores
-availability without changing successes. These are retained ledger counters;
-existing paid-operation recovery releases expired reservations. Usage GET itself
+availability without changing successes. Successful usage comes from the retained
+ledger; active reservations are pending operations whose `expires_at` is strictly
+later than the same statement's read time. Expired leases do not reduce available
+capacity, even before paid-operation recovery updates the stored bucket. Usage GET itself
 never creates buckets, recovers leases, refreshes authority or writes counters.
 
 Unknown and foreign packages return exactly `{allowance_id, status: "unobserved"}`.
