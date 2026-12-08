@@ -255,18 +255,22 @@ async def test_dispatcher_never_claims_another_configured_owner(
 
 async def test_lifespan_starts_and_stops_enabled_dispatcher(monkeypatch):
     from app import main
+    from app.services import allowance_exhaustions
 
     started, stopped = asyncio.Event(), asyncio.Event()
+    clients = []
 
-    async def worker(sessions):
+    async def worker(dispatcher):
+        clients.append(dispatcher.http)
         started.set()
         try:
             await asyncio.Event().wait()
         finally:
+            assert not dispatcher.http.is_closed
             stopped.set()
 
     monkeypatch.setattr(settings, "portal_exhaustion_delivery_enabled", True)
-    monkeypatch.setattr(main, "run_exhaustion_dispatcher", worker)
+    monkeypatch.setattr(allowance_exhaustions, "run_exhaustion_dispatcher", worker)
     # Logging setup replaces global handlers; it is unrelated to worker custody
     # and would leak into other tests' caplog capture.
     monkeypatch.setattr(main, "setup_logging", lambda: None)
@@ -275,6 +279,30 @@ async def test_lifespan_starts_and_stops_enabled_dispatcher(monkeypatch):
         await asyncio.wait_for(started.wait(), timeout=1)
         assert not stopped.is_set()
     assert stopped.is_set()
+    assert clients[0].is_closed
+
+
+async def test_lifespan_refuses_startup_when_dispatcher_ca_file_is_missing(monkeypatch, tmp_path):
+    from app import main
+
+    monkeypatch.setattr(settings, "portal_exhaustion_delivery_enabled", True)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ca.pem"))
+    monkeypatch.setattr(main, "setup_logging", lambda: None)
+    monkeypatch.setattr(main, "setup_file_logging", lambda: None)
+    with pytest.raises(FileNotFoundError):
+        async with main.lifespan(main.app):
+            pytest.fail("API reported startup success before dispatcher initialization")
+
+
+async def test_disabled_dispatcher_does_not_initialize_tls(monkeypatch, tmp_path):
+    from app import main
+
+    monkeypatch.setattr(settings, "portal_exhaustion_delivery_enabled", False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ca.pem"))
+    monkeypatch.setattr(main, "setup_logging", lambda: None)
+    monkeypatch.setattr(main, "setup_file_logging", lambda: None)
+    async with main.lifespan(main.app):
+        pass
 
 
 async def test_concurrent_last_finalization_commits_one_debit_and_event(quota_sessions, paid_owner):

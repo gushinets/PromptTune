@@ -1,5 +1,4 @@
-import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,7 +12,7 @@ from app.logging_config import setup_logging
 from app.middleware.logging import LoggingMiddleware
 from app.middleware.portal_boundary import PortalBoundaryMiddleware
 from app.middleware.request_id import RequestIdMiddleware
-from app.services.allowance_exhaustions import run_exhaustion_dispatcher
+from app.services.allowance_exhaustions import exhaustion_dispatcher_lifespan
 from app.services.errors import (
     PaidOperationTerminalError,
     UpstreamAuthError,
@@ -30,18 +29,14 @@ async def lifespan(app: FastAPI):
     # Startup
     setup_logging()
     setup_file_logging()
-    dispatcher = (
-        asyncio.create_task(run_exhaustion_dispatcher(async_session_factory))
-        if settings.portal_exhaustion_delivery_enabled
-        else None
-    )
     try:
-        yield
+        async with AsyncExitStack() as resources:
+            if settings.portal_exhaustion_delivery_enabled:
+                await resources.enter_async_context(
+                    exhaustion_dispatcher_lifespan(async_session_factory)
+                )
+            yield
     finally:
-        if dispatcher is not None:
-            dispatcher.cancel()
-            with suppress(asyncio.CancelledError):
-                await dispatcher
         await close_litellm_http_clients()
         await engine.dispose()
 

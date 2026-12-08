@@ -500,6 +500,9 @@ Enable delivery with `PORTAL_EXHAUSTION_DELIVERY_ENABLED=true` after adding
 registration at Portal. The existing validated `PORTAL_API_URL` and configured
 consumer/tenant/region select its destination and rows. Events accumulate durably
 even while delivery is disabled. Each API process runs one sequential dispatcher;
+its TLS configuration and HTTP pool initialize before API startup succeeds.
+An invalid CA file fails startup instead of leaving delivery silently stopped.
+Shutdown cancels and awaits the worker before closing its HTTP pool.
 PostgreSQL `SKIP LOCKED` and 30-second claim leases coordinate multiple instances.
 No database connection or transaction is held during the POST to
 `/internal/v1/allowance-exhaustions`. HTTP has a two-second transport timeout and

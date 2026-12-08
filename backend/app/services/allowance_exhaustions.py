@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import uuid4
@@ -175,7 +176,10 @@ class ExhaustionDispatcher:
         return True
 
 
-async def run_exhaustion_dispatcher(sessions) -> None:
+@asynccontextmanager
+async def exhaustion_dispatcher_lifespan(sessions):
+    # Initialize TLS, the HTTP pool and dispatcher before reporting API startup
+    # success. An invalid CA path must not silently disable delivery until restart.
     async with httpx.AsyncClient(
         trust_env=False,
         verify=snapshot_tls_verification(),
@@ -183,10 +187,20 @@ async def run_exhaustion_dispatcher(sessions) -> None:
         follow_redirects=False,
     ) as http:
         dispatcher = ExhaustionDispatcher(sessions, http)
-        while True:
-            try:
-                if await dispatcher.deliver_one():
-                    continue
-            except DATABASE_ERRORS:
-                logger.warning("Portal exhaustion delivery storage unavailable")
-            await asyncio.sleep(1)
+        task = asyncio.create_task(run_exhaustion_dispatcher(dispatcher))
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+async def run_exhaustion_dispatcher(dispatcher: ExhaustionDispatcher) -> None:
+    while True:
+        try:
+            if await dispatcher.deliver_one():
+                continue
+        except DATABASE_ERRORS:
+            logger.warning("Portal exhaustion delivery storage unavailable")
+        await asyncio.sleep(1)
