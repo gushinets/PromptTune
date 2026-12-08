@@ -497,9 +497,28 @@ and new allowance admission do not create events. Replaying a completed operatio
 cannot create another debit or notification. A quantity reduction that already
 puts usage at/above quantity is not a successful debit crossing and emits no hint.
 
-Enable delivery with `PORTAL_EXHAUSTION_DELIVERY_ENABLED=true` after adding
-`allowance-exhaustion:write` to the backend's existing `PORTAL_SERVICE_KEY`
-registration at Portal. The existing validated `PORTAL_API_URL` and configured
+For an already installed Portal consumer, enable delivery in this order:
+
+1. Keep PromptTune's `PORTAL_EXHAUSTION_DELIVERY_ENABLED=false` during the change;
+   exhaustion events continue accumulating durably.
+2. Add `allowance-exhaustion:write` to the consumer registration for the existing
+   `PORTAL_SERVICE_KEY`, and raise `consumer_policy_revision` above the **installed**
+   revision for that consumer/tenant/region (for example, installed 2 → configured 3).
+   Permissions participate in `BackendConsumer.policy_digest`. Changing them at
+   the same revision causes `install_policy` to reject the conflicting digest;
+   Portal's startup calls `initialize_backend_consumers` and fails rather than
+   accepting that configuration. A lower revision is also rejected.
+3. Perform a coordinated Portal cutover: stop/drain API replicas and workers using
+   the old registration, apply the same complete consumer configuration and new
+   revision to every Portal API and worker process, then start them. Verify that
+   policy installation and API/worker startup succeed before proceeding. Do not
+   leave old-policy processes running alongside the new policy; their current-policy
+   checks reject the mismatch. Sign in again for delegated sessions at the new
+   policy revision as described above.
+4. Only after Portal is healthy with the new policy, set PromptTune's
+   `PORTAL_EXHAUSTION_DELIVERY_ENABLED=true` and restart its API processes.
+
+The existing validated `PORTAL_API_URL` and configured
 consumer/tenant/region select its destination and rows. Events accumulate durably
 even while delivery is disabled. Each API process runs one sequential dispatcher;
 its TLS configuration and HTTP pool initialize before API startup succeeds.
