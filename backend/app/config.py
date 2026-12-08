@@ -120,6 +120,7 @@ class BotConfig:
     portal_backend_previous_service_key: str | None = None
     portal_backend_permissions: str = ""
     portal_paid_access_enabled: bool = False
+    paid_compact_fence_limit: int = 1024
     llm_reasoning_effort: str | None = None
     free_req_per_ip_min: int = 50
     smtp_host: str | None = None
@@ -151,6 +152,7 @@ class BotConfig:
             portal_backend_previous_service_key=_get_env("PORTAL_BACKEND_PREVIOUS_SERVICE_KEY"),
             portal_backend_permissions=_get_env("PORTAL_BACKEND_PERMISSIONS", "") or "",
             portal_paid_access_enabled=_get_bool_env("PORTAL_PAID_ACCESS_ENABLED", False),
+            paid_compact_fence_limit=_get_int_env("PAID_COMPACT_FENCE_LIMIT", 1024),
             database_url=_get_env(
                 "DATABASE_URL",
                 "postgresql+asyncpg://prompttune:prompttune@localhost:5432/prompttune",
@@ -198,6 +200,8 @@ class BotConfig:
 
     def validate(self) -> None:
         """Validate configuration consistency and business rules."""
+        if self.paid_compact_fence_limit < 1:
+            raise ValueError("PAID_COMPACT_FENCE_LIMIT must be positive")
         portal_values = (
             self.portal_api_url,
             self.portal_authorize_url,

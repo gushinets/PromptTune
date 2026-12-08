@@ -10,11 +10,16 @@ import { OptimizerResult } from "./components/OptimizerResult";
 import { ActionBar } from "./components/ActionBar";
 import { SiteIcons } from "./components/SiteIcons";
 import { AccountControl } from "./components/AccountControl";
+import { sendViewMessage } from "@shared/paid-context";
+import { acknowledgePaidResult, acknowledgePaidHistory } from "@shared/paid-result";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
 import {
   type PopupSessionDraft,
+  getPopupPaidHistoryReceipt,
+  compactPopupPaidHistoryDelivery,
+  type CompactPaidHistoryDelivery,
   getAll,
   LibraryStorageError,
   save,
@@ -45,6 +50,8 @@ import type {
   ImproveGoal,
   PromptInputLimit,
   OptimizerRequestContext,
+  ImproveResponse,
+  PaidHistoryReceipt,
 } from "@shared/types";
 
 import { resolveBrowserTarget } from "@shared/browser-target";
@@ -94,7 +101,7 @@ type TabId = "improve" | "library";
 export type ViewMode = "popup" | "sidepanel";
 
 export interface ErrorInfo {
-  type: "rate-limit" | "network" | "auth" | "generic";
+  type: "rate-limit" | "network" | "auth" | "paid-access" | "generic";
   message: string;
 }
 
@@ -303,6 +310,16 @@ function OptimizerApp({
   const [editingOriginal, setEditingOriginal] = useState(false);
   const activeRequestRef = useRef<string | null>(null);
   const activeOwnerRef = useRef<ImproveOwner | null>(null);
+  const explicitCancellations = useRef(new Map<string, Promise<unknown>>());
+  const draftRevision = useRef(0);
+  const pendingPaidDelivery = useRef<{
+    id: string;
+    text: string;
+    result?: ImproveResponse;
+    history?: PaidHistoryReceipt;
+    compactHistory?: CompactPaidHistoryDelivery;
+    committed?: boolean;
+  } | null>(null);
   const [error, setError] = useState<ErrorInfo | null>(() =>
     selectionLaunchFailed ? { type: "generic", message: t.errorSelectionUnavailable } : null,
   );
@@ -333,10 +350,28 @@ function OptimizerApp({
       ),
   );
   const [emailBonusNotice, setEmailBonusNotice] = useState(false);
+  const pendingPaidRefusal = useRef<ErrorInfo | null>(null);
   const applyQuota = useCallback(
     (info: RateLimitInfo, offer = false, source: "mutation" | "lookup" = "mutation") => {
       if (source === "mutation") quotaMutationVersion.current += 1;
       const remaining = info.remaining ?? info.per_day_remaining;
+      const refusal = pendingPaidRefusal.current;
+      if (refusal && (info.quota_source === "paid" || info.paid_capability_absent === true)) {
+        const exhausted = isPeriodQuotaExhausted(info);
+        const next: ErrorInfo | null =
+          remaining > 0
+            ? null
+            : {
+                type: "rate-limit",
+                message: exhausted
+                  ? info.quota_source === "paid"
+                    ? t.paidQuotaExhausted
+                    : t.errorRateLimitMessage(info.total ?? info.per_day_total)
+                  : t.quotaPending,
+              };
+        pendingPaidRefusal.current = next;
+        setError((current) => (current === refusal ? next : current));
+      }
       if (remaining > 0 || info.bonus_claimed || !isPeriodQuotaExhausted(info))
         setShowEmailBonus(false);
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
@@ -351,21 +386,26 @@ function OptimizerApp({
       )
         setShowEmailBonus(true);
     },
-    [],
+    [t],
   );
-  const recoverQuota = useCallback(() => {
-    const isCurrent = startQuotaLookup();
-    void browser.runtime
-      .sendMessage({ type: "GET_LIMITS" })
-      .then((response) => {
-        if (!isCurrent()) return;
-        const info = extractRateLimitResponse(response);
-        if (info) applyQuota(info, true, "lookup");
-      })
-      .catch(() => {
-        if (isCurrent()) setLimitsUnavailable(true);
-      });
-  }, [applyQuota, startQuotaLookup]);
+  const recoverQuota = useCallback(
+    (paidRefusal = false, refusalError?: ErrorInfo) => {
+      if (paidRefusal && refusalError) pendingPaidRefusal.current = refusalError;
+      const isCurrent = startQuotaLookup();
+      void sendViewMessage({ type: "GET_LIMITS" })
+        .then((response) => {
+          if (!isCurrent()) return;
+          const info = extractRateLimitResponse(response);
+          if (info) {
+            applyQuota(info, true, "lookup");
+          }
+        })
+        .catch(() => {
+          if (isCurrent()) setLimitsUnavailable(true);
+        });
+    },
+    [applyQuota, startQuotaLookup],
+  );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
     goal: AiImproveGoal;
@@ -461,6 +501,9 @@ function OptimizerApp({
   }, [refreshLibraryCount]);
 
   useEffect(() => {
+    let cancelled = false;
+    const revisionAtLoad = draftRevision.current;
+    setSessionDraftLoaded(false);
     Promise.all([
       // The global preference must not block restoration of a transferred draft.
       getAudienceMode().catch(() => null),
@@ -472,7 +515,8 @@ function OptimizerApp({
             ? Promise.resolve(null)
             : getPopupSessionDraft(viewMode === "popup", { independent: true }),
     ])
-      .then(([mode, draft]) => {
+      .then(async ([mode, draft]) => {
+        if (cancelled) return;
         if (viewEpoch !== undefined && draft && (draft.accountEpoch ?? "") !== viewEpoch)
           draft = null;
         const resultMode =
@@ -480,11 +524,50 @@ function OptimizerApp({
             ? draft.result_context.mode
             : null;
         const restoredMode = draft?.audienceMode ?? mode ?? resultMode;
+        if (initialSelection || !draft) {
+          setAudienceModeState(restoredMode);
+          return;
+        }
+
+        const restoredPaidResult = extractImproveResponse({
+          request_id: draft.lastRequestId,
+          improved_text: draft.improved,
+          paid_receipt: draft.paidReceipt,
+        });
+        let restoredHistoryReceipt: PaidHistoryReceipt | null = null;
+        let compactHistory: CompactPaidHistoryDelivery | undefined;
+        let verificationFailed = false;
+        try {
+          restoredHistoryReceipt = await getPopupPaidHistoryReceipt(draft);
+          compactHistory = restoredHistoryReceipt
+            ? await compactPopupPaidHistoryDelivery(draft)
+            : undefined;
+        } catch {
+          // Keep the committed content and receipt available for a later retry.
+          verificationFailed = true;
+        }
+        if (cancelled) return;
         setAudienceModeState(restoredMode);
-
-        if (initialSelection || !draft) return;
-
-        setSaveOnEditOnly(draft.saveOnEditOnly ?? false);
+        const committed = !initialDraft && !initialSelection && !isSelectionLaunch;
+        pendingPaidDelivery.current = verificationFailed
+          ? null
+          : restoredHistoryReceipt
+            ? {
+                id: draft.lastRequestId!,
+                text: draft.improved,
+                history: restoredHistoryReceipt,
+                compactHistory,
+                committed,
+              }
+            : restoredPaidResult?.paid_receipt && draft.improved.trim()
+              ? {
+                  id: restoredPaidResult.request_id,
+                  text: restoredPaidResult.improved_text,
+                  result: restoredPaidResult,
+                  committed,
+                }
+              : null;
+        setSaveOnEditOnly(verificationFailed || (draft.saveOnEditOnly ?? false));
         if (draft.draftSessionId) setDraftSessionId(draft.draftSessionId);
         if (typeof draft.draftCreatedAt === "number") setDraftCreatedAt(draft.draftCreatedAt);
         setSourceTabId(draft.sourceTabId);
@@ -495,7 +578,7 @@ function OptimizerApp({
               ? { tabId: draft.sourceTabId, sessionId: draft.sourceSessionId }
               : undefined),
         );
-        setActiveTab(draft.activeTab);
+        if (draftRevision.current === revisionAtLoad) setActiveTab(draft.activeTab);
         setOriginal(draft.original);
         setImproved(draft.improved);
         const [requestMode, requestGoal] = draft.lastRequestContextKey?.split("|") ?? [];
@@ -526,9 +609,13 @@ function OptimizerApp({
         }
       })
       .finally(() => {
+        if (cancelled) return;
         setSessionDraftLoaded(true);
         setModeReady(true);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [initialSelection, initialDraft, viewMode, isSelectionLaunch, viewEpoch]);
 
   useEffect(() => {
@@ -619,6 +706,23 @@ function OptimizerApp({
       changes,
       goal,
       goalIsUserSelected,
+      ...(pendingPaidDelivery.current?.result?.paid_receipt &&
+      pendingPaidDelivery.current.id === lastRequestId &&
+      pendingPaidDelivery.current.text === improved
+        ? { paidReceipt: pendingPaidDelivery.current.result.paid_receipt }
+        : {}),
+      ...(pendingPaidDelivery.current?.history &&
+      pendingPaidDelivery.current.compactHistory &&
+      pendingPaidDelivery.current.id === lastRequestId &&
+      pendingPaidDelivery.current.text === improved &&
+      pendingPaidDelivery.current.history.operation_id === lastRequestId &&
+      pendingPaidDelivery.current.history.original_text === original &&
+      pendingPaidDelivery.current.history.audience_mode === audienceMode &&
+      pendingPaidDelivery.current.history.goal === goal
+        ? {
+            paidHistoryDelivery: pendingPaidDelivery.current.compactHistory,
+          }
+        : {}),
       lastRequestId,
       lastRequestContextKey,
       lastModel,
@@ -653,13 +757,49 @@ function OptimizerApp({
   );
 
   useEffect(() => {
-    if (!sessionDraftLoaded || saveOnEditOnly) return;
+    if (!sessionDraftLoaded) return;
+    const delivery = pendingPaidDelivery.current;
+    if (saveOnEditOnly && !delivery?.committed) return;
     // An unsuccessful selection launch must not become a newer blank restore candidate.
     if (!maySaveSelectionDraftRef.current) {
       if (!sessionDraft.original && !sessionDraft.improved) return;
       maySaveSelectionDraftRef.current = true;
     }
-    void setPopupSessionDraft(sessionDraft).catch(() => undefined);
+    let active = true;
+    void (async () => {
+      try {
+        if (!saveOnEditOnly && !(await setPopupSessionDraft(sessionDraft))) return;
+      } catch {
+        return;
+      }
+      if (
+        !active ||
+        !delivery ||
+        pendingPaidDelivery.current !== delivery ||
+        sessionDraft.lastRequestId !== delivery.id ||
+        sessionDraft.improved !== delivery.text
+      )
+        return;
+      if (
+        delivery.result &&
+        !(await acknowledgePaidResult(delivery.result, sessionDraft.accountEpoch ?? ""))
+      )
+        return;
+      if (delivery.history) {
+        if (
+          !(await getPopupPaidHistoryReceipt(sessionDraft)) ||
+          !active ||
+          pendingPaidDelivery.current !== delivery
+        )
+          return;
+        if (!(await acknowledgePaidHistory(delivery.history, sessionDraft.accountEpoch ?? "")))
+          return;
+      }
+      if (pendingPaidDelivery.current === delivery) pendingPaidDelivery.current = null;
+    })();
+    return () => {
+      active = false;
+    };
   }, [sessionDraftLoaded, sessionDraft, saveOnEditOnly]);
 
   useEffect(() => {
@@ -668,8 +808,7 @@ function OptimizerApp({
     let initial = !initialQuotaSnapshot;
     const refresh = () => {
       const isCurrent = startQuotaLookup();
-      void browser.runtime
-        .sendMessage({ type: "GET_LIMITS" })
+      void sendViewMessage({ type: "GET_LIMITS" })
         .then((response) => {
           if (!active || !isCurrent()) return;
           const info = extractRateLimitResponse(response);
@@ -788,6 +927,53 @@ function OptimizerApp({
 
   // ── Derived state ────────────────────────────────────────────────────────────
   const isExhausted = BACKEND_MODE === "fastapi" && limitsLoaded ? rateLimit.remaining <= 0 : false;
+  const recoveryInputKey = JSON.stringify([original.trim(), audienceMode, goal]);
+  const [recoverablePaidInput, setRecoverablePaidInput] = useState<string | null>(null);
+  const canRecoverPaid = recoverablePaidInput === recoveryInputKey;
+  useEffect(() => {
+    let active = true;
+    if (
+      BACKEND_MODE !== "fastapi" ||
+      (!isOriginalOverLimit && !isExhausted) ||
+      !original.trim() ||
+      !audienceMode
+    ) {
+      setRecoverablePaidInput(null);
+      return;
+    }
+    void sendViewMessage({
+      type: "HAS_PAID_RECOVERY",
+      account_epoch: accountEpoch ?? "",
+      text: original.trim(),
+      audience_mode: audienceMode,
+      goal,
+    })
+      .then((value) => {
+        const response = value as { recoverable?: boolean; account_epoch?: string } | undefined;
+        if (active)
+          setRecoverablePaidInput(
+            response?.recoverable && response.account_epoch === (accountEpoch ?? "")
+              ? recoveryInputKey
+              : null,
+          );
+      })
+      .catch(() => {
+        if (active) setRecoverablePaidInput(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    accountEpoch,
+    audienceMode,
+    goal,
+    original,
+    recoveryInputKey,
+    loading,
+    isOriginalOverLimit,
+    isExhausted,
+  ]);
+  const isPaidQuota = quotaInfo?.quota_source === "paid";
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
   const isWarning =
     BACKEND_MODE === "fastapi" && limitsLoaded
@@ -802,7 +988,9 @@ function OptimizerApp({
         ? limitsUnavailable
           ? t.rateLimitUnavailable
           : t.rateLimitLoading
-        : t.rateLimitToday(rateLimit.remaining, rateLimit.total);
+        : isPaidQuota
+          ? t.quotaAvailable(rateLimit.remaining)
+          : t.rateLimitToday(rateLimit.remaining, rateLimit.total);
 
   const handleTooltipBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
     const nextTarget = event.relatedTarget as Node | null;
@@ -843,6 +1031,12 @@ function OptimizerApp({
         return { type: "rate-limit", message: t.quotaPending };
       }
       if (err instanceof ApiError) {
+        if (err.status === 429 && err.quota_source === "paid") {
+          return { type: "rate-limit", message: t.quotaPending };
+        }
+        if (err.status === 403 && err.code === "paid_admission_refused") {
+          return { type: "paid-access", message: t.errorPaidAccessMessage };
+        }
         if (err.status === 403 || err.detail.toLowerCase().includes("login is invalid")) {
           return { type: "auth", message: t.errorAuthMessage };
         }
@@ -885,7 +1079,7 @@ function OptimizerApp({
     if (
       siteContextPendingRef.current ||
       !sourceContextReady ||
-      isOriginalOverLimit ||
+      (isOriginalOverLimit && !canRecoverPaid) ||
       activeRequestRef.current ||
       layoutTransitionRef.current
     )
@@ -900,6 +1094,7 @@ function OptimizerApp({
       !!lastRequestContextKey &&
       lastRequestContextKey === currentRequestContextKey;
 
+    draftRevision.current++;
     const requestKey = crypto.randomUUID();
     activeRequestRef.current = requestKey;
     setProcessingContext({ mode: audienceMode, goal });
@@ -909,13 +1104,11 @@ function OptimizerApp({
     let owner: ImproveOwner | null = null;
     let submitted = false;
     try {
-      if (isExhausted) {
+      if (isExhausted && quotaInfo?.quota_source !== "paid" && !canRecoverPaid) {
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
         const isCurrent = startQuotaLookup();
-        const limits = extractRateLimitResponse(
-          await browser.runtime.sendMessage({ type: "GET_LIMITS" }),
-        );
+        const limits = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
         if (activeRequestRef.current !== requestKey || !isCurrent()) return;
         if (!limits) throw new Error(t.tooltipUnavailable);
         applyQuota(limits, true, "lookup");
@@ -925,39 +1118,60 @@ function OptimizerApp({
           setError({
             type: "rate-limit",
             message: isPeriodQuotaExhausted(limits)
-              ? t.errorRateLimitMessage(limits.total ?? limits.per_day_total)
+              ? limits.quota_source === "paid"
+                ? t.paidQuotaExhausted
+                : t.errorRateLimitMessage(limits.total ?? limits.per_day_total)
               : t.quotaPending,
           });
           return;
         }
       }
-      owner = createImproveOwner(requestKey);
+      owner = createImproveOwner(requestKey, {
+        text: trimmed,
+        audience_mode: audienceMode,
+        goal,
+        account_epoch: accountEpoch ?? "",
+      });
       activeOwnerRef.current = owner;
       await owner.ready;
-      if (activeRequestRef.current !== requestKey) return;
+      const cancellation = explicitCancellations.current.get(requestKey);
+      if (activeRequestRef.current !== requestKey && !cancellation) return;
+      // Cancellation owns its source-verified cleanup, independently of dispatching
+      // an improvement. Never submit the captured prompt after an explicit Cancel.
+      if (cancellation) {
+        await cancellation;
+        return;
+      }
       submitted = true;
       setSaveOnEditOnly(false);
       setEditingOriginal(false);
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
-      const response = await browser.runtime.sendMessage({
-        type: "IMPROVE_REQUEST",
-        payload: {
-          text: trimmed,
-          account_epoch: accountEpoch ?? "",
-          client_request_id: requestKey,
-          owner_required: true,
-          audience_mode: audienceMode,
-          goal,
-          site: siteHostname,
-          analytics_context: { source: viewMode, view_mode: viewMode, attempt_n: nextAttempt },
+      const response = await sendViewMessage(
+        {
+          type: "IMPROVE_REQUEST",
+          payload: {
+            text: trimmed,
+            account_epoch: accountEpoch ?? "",
+            client_request_id: requestKey,
+            owner_required: true,
+            audience_mode: audienceMode,
+            goal,
+            site: siteHostname,
+            analytics_context: { source: viewMode, view_mode: viewMode, attempt_n: nextAttempt },
+          },
         },
-      });
+        () =>
+          activeRequestRef.current === requestKey && !explicitCancellations.current.has(requestKey),
+      );
       if (activeRequestRef.current !== requestKey) return;
       throwIfBackgroundFailed(response);
       const result = extractImproveResponse(response);
 
       if (result) {
         if (!result.improved_text.trim()) throw new Error(t.errorEmptyResponse);
+        pendingPaidDelivery.current = result.paid_receipt
+          ? { id: result.request_id, text: result.improved_text, result }
+          : null;
         if (sourceTabId === undefined && !standaloneTarget && surfaceTarget) {
           // A result generated here keeps the borrowed launch target across surface transfers.
           setStandaloneTarget(surfaceTarget);
@@ -994,6 +1208,8 @@ function OptimizerApp({
           applyQuota(result.rate_limit, true);
           setLimitsUnavailable(false);
           setLimitsLoaded(true);
+        } else if (result.paid_receipt) {
+          recoverQuota();
         }
       } else {
         throw new Error(describeUnexpectedBackgroundResponse(response));
@@ -1004,10 +1220,18 @@ function OptimizerApp({
         return;
       const info = mapErrorToToast(err);
       setError(info);
+      if (info.type === "paid-access") recoverQuota();
       if (info.type === "rate-limit") {
-        recoverQuota();
+        recoverQuota(
+          err instanceof ApiError && err.status === 429 && err.quota_source === "paid",
+          info,
+        );
       }
     } finally {
+      // A raw abort can finish an already-submitted request before the verified
+      // cleanup obtains its hosting window. Retain ownership until that task settles.
+      await explicitCancellations.current.get(requestKey);
+      explicitCancellations.current.delete(requestKey);
       owner?.close();
       if (activeOwnerRef.current === owner) activeOwnerRef.current = null;
       if (activeRequestRef.current === requestKey) {
@@ -1023,8 +1247,10 @@ function OptimizerApp({
     attemptN,
     goal,
     isExhausted,
+    quotaInfo?.quota_source,
     startQuotaLookup,
     isOriginalOverLimit,
+    canRecoverPaid,
     lastRequestId,
     lastRequestContextKey,
     mapErrorToToast,
@@ -1045,16 +1271,30 @@ function OptimizerApp({
   const handleCancel = useCallback(() => {
     const requestKey = activeRequestRef.current;
     activeRequestRef.current = null;
-    activeOwnerRef.current?.close();
+    const owner = activeOwnerRef.current;
     activeOwnerRef.current = null;
     setLoading(false);
     setProcessingContext(null);
     setEditingOriginal(true);
     setError(null);
-    if (requestKey)
+    if (requestKey) {
+      // Abort immediately even while READY or the hosting-window lookup is pending.
+      // A lost fast-abort acknowledgement must not suppress verified paid cleanup.
       void browser.runtime
-        .sendMessage({ type: "CANCEL_IMPROVE", payload: { client_request_id: requestKey } })
+        .sendMessage({
+          type: "CANCEL_IMPROVE",
+          payload: { client_request_id: requestKey, cancel_paid: true },
+        })
         .catch(() => undefined);
+      const cancellation = (async () => {
+        if (owner) await owner.ready;
+        return sendViewMessage({
+          type: "CANCEL_IMPROVE",
+          payload: { client_request_id: requestKey, cancel_paid: true },
+        });
+      })().catch(() => undefined);
+      explicitCancellations.current.set(requestKey, cancellation);
+    } else owner?.close();
   }, []);
 
   useEffect(
@@ -1092,6 +1332,7 @@ function OptimizerApp({
 
   const handleNew = useCallback(() => {
     if (layoutTransitionRef.current) return;
+    draftRevision.current++;
     setSaveOnEditOnly(false);
     // New in the side panel follows the active tab; a standalone window keeps its launch target.
     setSourceTabId(undefined);
@@ -1186,6 +1427,7 @@ function OptimizerApp({
   const handleGoalChange = useCallback((nextGoal: ImproveGoal) => {
     if (layoutTransitionRef.current) return;
     setSaveOnEditOnly(false);
+    draftRevision.current++;
     setGoalIsUserSelected(true);
     setGoal(nextGoal);
   }, []);
@@ -1193,6 +1435,7 @@ function OptimizerApp({
   const handleModeSelection = useCallback(
     async (mode: AudienceMode) => {
       if (layoutTransitionRef.current || mode === audienceMode) return;
+      draftRevision.current++;
       setSaveOnEditOnly(false);
       setGoalIsUserSelected(false);
       setAudienceModeState(mode);
@@ -1300,6 +1543,10 @@ function OptimizerApp({
                   <p>{t.tooltipLoading}</p>
                 ) : !limitsLoaded ? (
                   <p>{t.tooltipUnavailable}</p>
+                ) : isPaidQuota ? (
+                  <p>
+                    <strong>{t.quotaAvailable(rateLimit.remaining)}</strong>
+                  </p>
                 ) : (
                   <>
                     <p>
@@ -1317,14 +1564,91 @@ function OptimizerApp({
           </div>
         </div>
       </header>
-      <AccountControl disabled={loading || saving || layoutTransition} />
+      <AccountControl
+        disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
+        epoch={accountEpoch}
+        onOpenPaidIntent={() => {
+          const revision = ++draftRevision.current;
+          return () => revision === draftRevision.current;
+        }}
+        onOpenPaid={async (operation) => {
+          if (
+            !sessionDraftLoaded ||
+            !operation.result ||
+            activeRequestRef.current ||
+            saveInFlightRef.current ||
+            layoutTransitionRef.current
+          )
+            return;
+          const result = operation.result;
+          const revision = draftRevision.current;
+          const history: PaidHistoryReceipt = {
+            operation_id: operation.operation_id,
+            idempotency_key: operation.idempotency_key,
+            original_text: operation.original_text,
+            audience_mode: operation.audience_mode,
+            goal: operation.goal,
+            status: operation.status,
+          };
+          const compactHistory = await compactPopupPaidHistoryDelivery({
+            ...sessionDraft,
+            accountEpoch: accountEpoch ?? "",
+            original: operation.original_text,
+            improved: result.improved_text,
+            audienceMode: operation.audience_mode,
+            goal: operation.goal,
+            lastRequestId: result.request_id,
+            paidHistoryDelivery: {
+              requestId: result.request_id,
+              text: result.improved_text,
+              receipt: history,
+            },
+          });
+          if (
+            !compactHistory ||
+            revision !== draftRevision.current ||
+            activeRequestRef.current ||
+            saveInFlightRef.current ||
+            layoutTransitionRef.current
+          )
+            return;
+          pendingPaidDelivery.current = {
+            id: result.request_id,
+            text: result.improved_text,
+            history,
+            compactHistory,
+          };
+          setOriginal(operation.original_text);
+          setImproved(result.improved_text);
+          setAudienceModeState(operation.audience_mode);
+          setGoal(operation.goal);
+          setGoalIsUserSelected(true);
+          setResultContext({ mode: operation.audience_mode, goal: operation.goal });
+          setChanges(result.changes ?? []);
+          setLastRequestId(result.request_id);
+          setLastRequestContextKey(
+            `${operation.audience_mode}|${operation.goal}|${operation.original_text.trim()}`,
+          );
+          setLastModel(result.model ?? null);
+          setLastLatencyMs(result.latency_ms ?? null);
+          setResultCompletedAt(Date.parse(operation.finished_at ?? operation.created_at));
+          setEditingOriginal(false);
+          setSaveOnEditOnly(false);
+          setSourceTabId(undefined);
+          setSourceSessionId(undefined);
+          setError(null);
+          setActiveTab("improve");
+        }}
+      />
 
       <nav className="tab-bar">
         <button
           className={`tab${activeTab === "improve" ? " active" : ""}`}
           disabled={layoutTransition}
           onClick={() => {
-            if (!layoutTransitionRef.current) setActiveTab("improve");
+            if (layoutTransitionRef.current) return;
+            if (activeTab !== "improve") draftRevision.current++;
+            setActiveTab("improve");
           }}
         >
           {t.tabImprove}
@@ -1334,6 +1658,7 @@ function OptimizerApp({
           disabled={layoutTransition}
           onClick={() => {
             if (layoutTransitionRef.current) return;
+            if (activeTab !== "library") draftRevision.current++;
             setActiveTab("library");
             refreshLibraryCount();
           }}
@@ -1349,7 +1674,9 @@ function OptimizerApp({
             error={error}
             onDismiss={handleDismissError}
             onRetry={
-              activeTab === "improve" && error.type === "network" ? handleImprove : undefined
+              activeTab === "improve" && (error.type === "network" || error.type === "paid-access")
+                ? handleImprove
+                : undefined
             }
           />
         )}
@@ -1357,9 +1684,17 @@ function OptimizerApp({
           <>
             {isExhausted && (
               <div className="upgrade-banner">
-                <p>{isQuotaPending ? t.quotaPending : t.exhaustedTitle}</p>
-                {emailBonusNotice && <p role="status">{t.emailBonusAlreadyClaimed}</p>}
-                {!isQuotaPending && (
+                <p>
+                  {isQuotaPending
+                    ? t.quotaPending
+                    : isPaidQuota
+                      ? t.paidQuotaExhausted
+                      : t.exhaustedTitle}
+                </p>
+                {!isPaidQuota && emailBonusNotice && (
+                  <p role="status">{t.emailBonusAlreadyClaimed}</p>
+                )}
+                {!isQuotaPending && !isPaidQuota && (
                   <>
                     <p>{renewalMessage}</p>
                     {!quotaInfo?.bonus_claimed && (
@@ -1376,15 +1711,23 @@ function OptimizerApp({
                 <PromptForm
                   original={original}
                   maxInputChars={BACKEND_MODE === "fastapi" ? promptInputMaxChars : null}
+                  allowRecovery={canRecoverPaid}
                   mode={audienceMode}
                   goal={goal}
                   loading={loading || layoutTransition}
-                  submitDisabled={!sourceContextReady || (isExhausted && !isQuotaPending)}
+                  submitDisabled={
+                    !sourceContextReady ||
+                    (isExhausted &&
+                      !isQuotaPending &&
+                      quotaInfo?.quota_source !== "paid" &&
+                      !canRecoverPaid)
+                  }
                   hidden={loading || Boolean(improved && !editingOriginal)}
                   onGoalChange={handleGoalChange}
                   onOriginalChange={(text) => {
                     if (layoutTransitionRef.current) return;
                     setSaveOnEditOnly(false);
+                    draftRevision.current++;
                     setOriginal(text);
                     setEditingOriginal(true);
                     if (error?.message === t.errorInputTooLong(promptInputMaxChars)) setError(null);
@@ -1477,7 +1820,12 @@ function OptimizerApp({
             )}
           </>
         ) : (
-          <Library onCountChange={setLibraryCount} />
+          <Library
+            onCountChange={setLibraryCount}
+            onSearchChange={() => {
+              draftRevision.current++;
+            }}
+          />
         )}
       </div>
       <footer className="utility-footer">

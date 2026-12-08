@@ -1,6 +1,12 @@
+import { paidAccessMessages } from "../paid-access-message";
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 export const en = {
+  paidQuotaExhausted: "Your purchased improvements have been used. Add a new package to continue.",
+  paidHistory: "Paid improvement history",
+  paidHistoryOlder: "Older results",
+  paidHistoryEmpty: "No completed paid improvements yet.",
+  paidHistoryError: "Could not load paid results. Try again.",
   accountInitError: "Could not initialize your account. Retry to open the editor.",
   accountSignIn: "Sign in",
   accountSignOut: "Sign out",
@@ -194,6 +200,7 @@ export const en = {
   openAndPasteTitle: (site: string) => `Open & Paste in ${site}`,
 
   // Errors
+  errorPaidAccessMessage: paidAccessMessages.en,
   errorAuthMessage: "Your login is invalid. Try refreshing the extension or reinstalling.",
   errorNetworkMessage: "Check your internet and try again.",
   errorServiceUnavailable:

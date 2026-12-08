@@ -30,6 +30,18 @@ function toImproveResponse(value: Record<string, unknown>): ImproveResponse | nu
   };
 
   if (typeof value.account_epoch === "string") response.account_epoch = value.account_epoch;
+  if (
+    isRecord(value.paid_receipt) &&
+    typeof value.paid_receipt.journal_key === "string" &&
+    typeof value.paid_receipt.idempotency_key === "string" &&
+    value.paid_receipt.operation_id === value.request_id
+  ) {
+    response.paid_receipt = {
+      journal_key: value.paid_receipt.journal_key,
+      idempotency_key: value.paid_receipt.idempotency_key,
+      operation_id: value.paid_receipt.operation_id,
+    };
+  }
   if ("rate_limit" in value && isRateLimitInfo(value.rate_limit)) {
     response.rate_limit = value.rate_limit;
   }
@@ -125,7 +137,8 @@ export function describeUnexpectedBackgroundResponse(value: unknown): string {
 export function isPeriodQuotaExhausted(info: RateLimitInfo): boolean {
   return (
     (info.remaining ?? info.per_day_remaining) <= 0 &&
-    info.exhausted !== false &&
-    (info.pending_improvements ?? 0) === 0
+    // Paid exhaustion describes committed usage, even if other work is reserved.
+    ((info.quota_source === "paid" && info.exhausted === true) ||
+      (info.exhausted !== false && (info.pending_improvements ?? 0) === 0))
   );
 }

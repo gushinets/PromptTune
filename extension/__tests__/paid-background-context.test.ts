@@ -1,0 +1,317 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import browser from "webextension-polyfill";
+import { apiClient } from "@shared/api-client";
+import { assertAccountEpoch } from "@shared/portal-session";
+import { preparePortalView } from "@shared/portal-auth";
+import { paidImprovements } from "@shared/paid-improvements";
+import { createPortPair } from "./port-mock";
+vi.mock("@shared/constants", async (original) => ({
+  ...(await original<typeof import("@shared/constants")>()),
+  ANALYTICS_ENABLED: false,
+}));
+vi.mock("@shared/portal-auth", () => ({ preparePortalView: vi.fn() }));
+vi.mock("@shared/portal-session", () => ({
+  AUTH_EPOCH_KEY: "portal_auth_epoch",
+  assertAccountEpoch: vi.fn(async () => undefined),
+  withPortalAccountLock: async (run: () => unknown) => run(),
+}));
+vi.mock("@shared/paid-improvements", () => ({
+  USER_CANCELLED_IMPROVEMENT: "User cancelled improvement",
+  paidImprovements: {
+    history: vi.fn(async () => []),
+    reopen: vi.fn(async () => ({ operation_id: "saved" })),
+    bindRecoveryCancellation: vi.fn(),
+  },
+}));
+let handle: (message: unknown, sender?: unknown) => Promise<unknown>;
+const sender = { url: "popup.html", documentId: "view-a" };
+const cancelJournal = vi.fn(async (): Promise<void> => undefined);
+beforeEach(async () => {
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  vi.stubGlobal("defineBackground", (main: () => void) => main);
+  Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+  Object.assign(browser.runtime, { onInstalled: { addListener: vi.fn() } });
+  Object.assign(browser.windows, { get: vi.fn(async (id) => ({ id, incognito: false })) });
+  vi.mocked(paidImprovements.bindRecoveryCancellation).mockResolvedValue(cancelJournal);
+  const { default: main } = await import("../entrypoints/background/index");
+  (main as unknown as () => void)();
+  handle = vi
+    .mocked(browser.runtime.onMessage.addListener)
+    .mock.calls.at(-1)![0] as unknown as typeof handle;
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+it.each([
+  { window: undefined, installationOnly: false, paid: false, verified: false },
+  { window: 21, installationOnly: false, paid: false, verified: true },
+  { window: 21, installationOnly: true, paid: false, verified: false },
+  { window: 21, installationOnly: false, paid: true, verified: false },
+])("marks paid capability absence only after a permitted lookup: %j", async (context) => {
+  const limits = vi.spyOn(apiClient, "limits").mockResolvedValue({
+    quota_source: context.paid ? "paid" : "installation",
+    per_day_remaining: 4,
+    per_day_total: 5,
+    per_minute_remaining: 4,
+    per_minute_total: 5,
+  });
+  const response = await handle(
+    {
+      type: "GET_LIMITS",
+      source_window_id: context.window,
+      installation_only: context.installationOnly,
+    },
+    sender,
+  );
+  expect(limits).toHaveBeenCalledWith(expect.any(String), {
+    allowPaid: context.window !== undefined && !context.installationOnly,
+    ...(context.window !== undefined && !context.installationOnly
+      ? { beforeInstallation: expect.any(Function) }
+      : {}),
+  });
+  expect(response).toMatchObject({
+    type: "LIMITS_RESULT",
+    payload: { rate_limit: { paid_capability_absent: context.verified } },
+  });
+});
+it.each(["PAID_HISTORY", "PAID_REOPEN"])(
+  "blocks %s before touching paid operations in private or unknown contexts",
+  async (type) => {
+    for (const context of [{ tab: { incognito: true } }, {}, { url: "popup.html" }])
+      await handle({ type, account_epoch: "epoch-a", operation_id: "saved" }, context);
+    expect(paidImprovements.history).not.toHaveBeenCalled();
+    expect(paidImprovements.reopen).not.toHaveBeenCalled();
+    expect(preparePortalView).not.toHaveBeenCalled();
+  },
+);
+it.each(["PAID_HISTORY", "PAID_REOPEN"])(
+  "allows %s from a resolved normal toolbar window",
+  async (type) => {
+    expect(
+      await handle(
+        { type, account_epoch: "epoch-a", operation_id: "saved", source_window_id: 21 },
+        { url: "popup.html" },
+      ),
+    ).toMatchObject({ account_epoch: "epoch-a" });
+    expect(
+      type === "PAID_HISTORY" ? paidImprovements.history : paidImprovements.reopen,
+    ).toHaveBeenCalledOnce();
+  },
+);
+async function owner(id: string, accepted = true, capture = true) {
+  const { client, server } = createPortPair();
+  Object.assign(server, { sender });
+  vi.mocked(browser.runtime.onConnect.addListener).mock.calls.at(-1)![0](server);
+  client.postMessage({
+    client_request_id: id,
+    ...(capture ? { recovery_input: { text: " original ", account_epoch: "epoch-a" } } : {}),
+  });
+  await Promise.resolve();
+  if (accepted)
+    expect(server.postMessage).toHaveBeenCalledWith({ ready: true, client_request_id: id });
+  else expect(server.postMessage).not.toHaveBeenCalled();
+  return client;
+}
+const improve = (id: string) => ({
+  type: "IMPROVE_REQUEST",
+  source_window_id: 21,
+  payload: {
+    text: " original ",
+    account_epoch: "epoch-a",
+    client_request_id: id,
+    owner_required: true,
+  },
+});
+const cancel = (id: string) => ({
+  type: "CANCEL_IMPROVE",
+  source_window_id: 21,
+  payload: { client_request_id: id, cancel_paid: true },
+});
+it("executes explicit cancellation without a delayed submission and immediately frees the owner", async () => {
+  const model = vi.spyOn(apiClient, "improve");
+  const config = vi.spyOn(apiClient, "promptInputLimit");
+  const port = await owner("early");
+  await handle(cancel("early"), sender);
+  expect(cancelJournal).toHaveBeenCalledOnce();
+  await expect(handle(improve("early"), sender)).rejects.toThrow("owner unavailable");
+  const next = await owner("early");
+  port.disconnect();
+  await handle(cancel("early"), sender);
+  expect(cancelJournal).toHaveBeenCalledTimes(2);
+  expect(model).not.toHaveBeenCalled();
+  expect(config).not.toHaveBeenCalled();
+  next.disconnect();
+});
+it("does not invoke captured journal cancellation after an ordinary owner disconnect", async () => {
+  const port = await owner("closed");
+  port.disconnect();
+  await Promise.resolve();
+  await expect(handle(improve("closed"), sender)).rejects.toThrow("owner unavailable");
+  expect(cancelJournal).not.toHaveBeenCalled();
+});
+it("does not release or execute another document's owner", async () => {
+  const port = await owner("custody");
+  expect(await handle(cancel("custody"), { ...sender, documentId: "other" })).toEqual({
+    canceled: false,
+  });
+  await owner("custody", false);
+  expect(cancelJournal).not.toHaveBeenCalled();
+  await handle(cancel("custody"), sender);
+  expect(cancelJournal).toHaveBeenCalledOnce();
+  port.disconnect();
+});
+it("does not execute a captured cancellation under a stale account epoch", async () => {
+  const port = await owner("stale");
+  vi.mocked(assertAccountEpoch).mockRejectedValueOnce(
+    new DOMException("Account changed", "AbortError"),
+  );
+  await handle(cancel("stale"), sender);
+  expect(cancelJournal).not.toHaveBeenCalled();
+  port.disconnect();
+});
+it("frees disconnected owners while a background cancellation is still pending", async () => {
+  let finish!: () => void;
+  cancelJournal.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const first = await owner("pending");
+  const cancellation = handle(cancel("pending"), sender);
+  await vi.waitFor(() => expect(cancelJournal).toHaveBeenCalledOnce());
+  first.disconnect();
+  await Promise.resolve();
+  const live = [];
+  for (let index = 0; index < 128; index++) live.push(await owner(`live-${index}`));
+  await owner("over-capacity", false);
+  await expect(handle(improve("pending"), sender)).rejects.toThrow("owner unavailable");
+  finish();
+  await cancellation;
+  for (const port of live) port.disconnect();
+});
+it("does not remember cancellation for an unregistered request ID", async () => {
+  await handle(cancel("unregistered"), sender);
+  const port = await owner("unregistered");
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    installation_id: "i",
+    registered_installation_id: "i",
+    install_at: "2026-01-01T00:00:00Z",
+  });
+  vi.spyOn(apiClient, "promptInputLimit").mockResolvedValue({ max_chars: 30000, fallback: false });
+  const submit = vi
+    .spyOn(apiClient, "improve")
+    .mockResolvedValue({ request_id: "new-live-owner", improved_text: "accepted" });
+  vi.spyOn(apiClient, "registerInstallation").mockResolvedValue({ registered: true });
+  Object.assign(browser.runtime, {
+    getPlatformInfo: vi.fn().mockResolvedValue({ os: "mac", arch: "arm" }),
+  });
+  expect(await handle(improve("unregistered"), sender)).toMatchObject({
+    type: "IMPROVE_RESULT",
+    payload: { request_id: "new-live-owner", improved_text: "accepted" },
+  });
+  expect(submit).toHaveBeenCalledOnce();
+  expect(cancelJournal).not.toHaveBeenCalled();
+  port.disconnect();
+});
+
+it.each(["PAID_HISTORY", "PAID_REOPEN"])(
+  "blocks %s from a resolved private toolbar window",
+  async (type) => {
+    vi.mocked(browser.windows.get).mockResolvedValue({ id: 21, incognito: true } as never);
+    await handle(
+      { type, account_epoch: "epoch-a", operation_id: "saved", source_window_id: 21 },
+      { url: "popup.html" },
+    );
+    expect(paidImprovements.history).not.toHaveBeenCalled();
+    expect(paidImprovements.reopen).not.toHaveBeenCalled();
+    expect(preparePortalView).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["text", "audience_mode", "goal", "account_epoch"])(
+  "does not consume the captured owner when submission changes %s",
+  async (field) => {
+    const port = await owner("input-custody");
+    const request = improve("input-custody");
+    Object.assign(request.payload, {
+      [field]: field === "audience_mode" ? "content" : field === "goal" ? "chatgpt" : "different",
+    });
+    await expect(handle(request, sender)).rejects.toThrow("owner unavailable");
+    expect(cancelJournal).not.toHaveBeenCalled();
+    await handle(cancel("input-custody"), sender);
+    expect(cancelJournal).toHaveBeenCalledOnce();
+    port.disconnect();
+  },
+);
+
+it("does not bind a late legacy Cancel to a newer journal when the claim had no input", async () => {
+  const port = await owner("legacy-cancel", true, false);
+  await handle(cancel("legacy-cancel"), sender);
+  await expect(handle(improve("legacy-cancel"), sender)).rejects.toThrow("owner unavailable");
+  expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
+  expect(cancelJournal).not.toHaveBeenCalled();
+  port.disconnect();
+});
+
+it("does not invoke a captured cancellation in a private hosting window", async () => {
+  const port = await owner("private-cancel");
+  vi.mocked(browser.windows.get).mockResolvedValue({ id: 21, incognito: true } as never);
+  await handle(cancel("private-cancel"), sender);
+  port.disconnect();
+  await Promise.resolve();
+  await expect(handle(improve("private-cancel"), sender)).rejects.toThrow("owner unavailable");
+  expect(cancelJournal).not.toHaveBeenCalled();
+  port.disconnect();
+});
+
+it("preserves the live owner after a fast unverified abort for the verified cancellation", async () => {
+  const port = await owner("verify-later");
+  await handle(
+    { type: "CANCEL_IMPROVE", payload: { client_request_id: "verify-later", cancel_paid: true } },
+    sender,
+  );
+  expect(cancelJournal).not.toHaveBeenCalled();
+  await handle(cancel("verify-later"), sender);
+  expect(cancelJournal).toHaveBeenCalledOnce();
+  const replacement = await owner("verify-later");
+  port.disconnect();
+  replacement.disconnect();
+});
+
+it("retains captured recovery after an unresolved-window request exits until verified Cancel consumes it", async () => {
+  const port = await owner("unresolved-recovery");
+  vi.mocked(browser.windows.get).mockResolvedValueOnce(undefined as never);
+  let entered!: () => void;
+  const configuring = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.spyOn(apiClient, "promptInputLimit").mockImplementation(async () => {
+    entered();
+    await gate;
+    return { max_chars: 30000, fallback: false };
+  });
+  const work = handle(improve("unresolved-recovery"), sender);
+  await configuring;
+  await handle(
+    {
+      type: "CANCEL_IMPROVE",
+      payload: { client_request_id: "unresolved-recovery", cancel_paid: true },
+    },
+    sender,
+  );
+  expect(cancelJournal).not.toHaveBeenCalled();
+  release();
+  expect(await work).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+  await handle(cancel("unresolved-recovery"), sender);
+  expect(cancelJournal).toHaveBeenCalledOnce();
+  const replacement = await owner("unresolved-recovery");
+  port.disconnect();
+  replacement.disconnect();
+});

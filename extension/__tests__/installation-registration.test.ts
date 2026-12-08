@@ -3,6 +3,8 @@ import browser from "webextension-polyfill";
 import { apiClient } from "../shared/api-client";
 import { WELCOME_PAGE_URL } from "../shared/constants";
 import { getInstallationId } from "../shared/storage";
+import { paidImprovements } from "../shared/paid-improvements";
+import { ApiError } from "../shared/api-error";
 import {
   createInstallationRegistrar,
   INSTALLATION_REGISTRATION_ALARM,
@@ -35,6 +37,66 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+it.each([
+  { type: "GET_LIMITS", paid: true },
+  { type: "IMPROVE_REQUEST", paid: true },
+  { type: "GET_LIMITS", paid: false },
+  { type: "IMPROVE_REQUEST", paid: false },
+])("checks paid $type before registration throttling (paid=$paid)", async ({ type, paid }) => {
+  vi.stubGlobal("defineBackground", (main: () => void) => main);
+  Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+  Object.assign(browser.runtime, { onInstalled: { addListener: vi.fn() } });
+  Object.assign(browser.windows, { get: vi.fn().mockResolvedValue({ id: 21, incognito: false }) });
+  const registration = vi
+    .spyOn(apiClient, "registerInstallation")
+    .mockRejectedValue(new ApiError(429, "IP registration limit"));
+  vi.spyOn(apiClient, "promptInputLimit").mockResolvedValue({ max_chars: 30000, fallback: false });
+  const paidResult = { request_id: "paid-op", improved_text: "paid result" };
+  const improve = vi.spyOn(paidImprovements, "improve").mockResolvedValue(paid ? paidResult : null);
+  const limits = vi.spyOn(paidImprovements, "limits").mockResolvedValue(
+    paid
+      ? {
+          quota_source: "paid",
+          per_day_remaining: 3,
+          per_day_total: 4,
+          per_minute_remaining: 3,
+          per_minute_total: 4,
+        }
+      : null,
+  );
+  const http = vi.spyOn(globalThis, "fetch");
+  const { default: main } = await import("../entrypoints/background/index");
+  (main as unknown as () => void)();
+  const handle = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+  const response = await handle(
+    { type, source_window_id: 21, payload: { text: "original", account_epoch: "" } },
+    { url: "popup.html" },
+    vi.fn(),
+  );
+  if (!paid) {
+    expect(response).toMatchObject({
+      type: type === "GET_LIMITS" ? "LIMITS_ERROR" : "IMPROVE_ERROR",
+      error: { status: 429 },
+    });
+    expect(registration).toHaveBeenCalledOnce();
+    const lookup = type === "GET_LIMITS" ? limits : improve;
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(lookup.mock.invocationCallOrder[0]).toBeLessThan(
+      registration.mock.invocationCallOrder[0]!,
+    );
+  } else if (type === "GET_LIMITS") {
+    expect(response).toMatchObject({
+      type: "LIMITS_RESULT",
+      payload: { rate_limit: { quota_source: "paid" } },
+    });
+    expect(limits).toHaveBeenCalledOnce();
+  } else {
+    expect(response).toMatchObject({ type: "IMPROVE_RESULT", payload: paidResult });
+    expect(improve).toHaveBeenCalledOnce();
+  }
+  if (paid) expect(registration).not.toHaveBeenCalled();
+  expect(http).not.toHaveBeenCalled();
 });
 it("retries an offline registration with the original install timestamp and marks success", async () => {
   const request = vi
@@ -101,7 +163,7 @@ it.each([true, false])(
     await expect(handle({ type: "GET_LIMITS" }, {}, vi.fn())).resolves.toMatchObject({
       type: "LIMITS_RESULT",
     });
-    expect(limits).toHaveBeenCalledWith("installed");
+    expect(limits).toHaveBeenCalledWith("installed", { allowPaid: false });
     expect(request).not.toHaveBeenCalled();
   },
 );
@@ -173,7 +235,7 @@ it("waits for installation registration before the first quota lookup", async ()
   expect(limits).not.toHaveBeenCalled();
   finish({ registered: true });
   await result;
-  expect(limits).toHaveBeenCalledWith("installed");
+  expect(limits).toHaveBeenCalledWith("installed", { allowPaid: false });
 });
 
 it("keeps registration and first quota access on the same ID during a concurrent analytics lookup", async () => {
@@ -211,7 +273,7 @@ it("keeps registration and first quota access on the same ID during a concurrent
   const id = await analyticsId;
   expect(id).toEqual(expect.any(String));
   expect(request).toHaveBeenCalledWith(id, "2026-01-31T20:59:59.000Z");
-  expect(limits).toHaveBeenCalledWith(id);
+  expect(limits).toHaveBeenCalledWith(id, { allowPaid: false });
   expect(state.installation_id).toBe(id);
 });
 

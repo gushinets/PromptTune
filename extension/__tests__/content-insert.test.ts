@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import type { Message } from "@shared/messages";
 import * as analytics from "@shared/analytics";
+import { en } from "@shared/i18n/en";
+import { ru } from "@shared/i18n/ru";
 
 let handle: (message: Message) => Promise<unknown>;
 let focusListener: EventListener;
@@ -128,6 +130,37 @@ it("acknowledges insertion into a live editable composer", async () => {
   expect(field.value).toBe("New prompt");
 });
 
+it("shows a quota outcome for paid exhaustion instead of silently abandoning the hotkey", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "original paid input";
+  document.body.append(field);
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const msg = raw as Message;
+    if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if (msg.type === "IMPROVE_REQUEST")
+      return {
+        type: "IMPROVE_ERROR",
+        account_epoch: "",
+        error: {
+          kind: "api",
+          status: 429,
+          detail: "Purchased improvement quota exhausted or reserved",
+          quota_source: "paid",
+        },
+      };
+    return { ok: true };
+  });
+  await expect(
+    handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" }),
+  ).resolves.toBeUndefined();
+  expect(field.value).toBe("original paid input");
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+    type: "SHOW_QUOTA",
+    payload: { original: "original paid input", account_epoch: "", goal: "chatgpt" },
+  });
+});
+
 it.each(["textarea", "input"])(
   "updates a React-controlled %s and survives re-render",
   async (tag) => {
@@ -216,6 +249,51 @@ it("does not acknowledge a React-controlled composer that rejects the change", a
     });
   }
 });
+
+it.each([true, false])(
+  "acknowledges a paid hotkey only when the controlled composer accepts it (%s)",
+  async (accepted) => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    function Composer() {
+      const [value, setValue] = useState("Original");
+      return createElement("textarea", {
+        id: "prompt-textarea",
+        value,
+        onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+          if (accepted) setValue(event.target.value);
+        },
+      });
+    }
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
+      return { ok: true };
+    });
+    try {
+      await act(async () => root.render(createElement(Composer)));
+      const field = host.querySelector("textarea")!;
+      field.focus();
+      await act(async () => {
+        await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+      });
+      expect(field.value).toBe(accepted ? "Improved" : "Original");
+      const ack = expect.objectContaining({ type: "ACK_PAID_RESULT" });
+      if (accepted) expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack);
+      else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  },
+);
 
 it.each(["password", "email", "tel", "url"])(
   "preserves a focused %s field when the supported site has no composer",
@@ -532,5 +610,183 @@ it.each(["current", "changed"])(
     if (account === "current") expect(browser.runtime.sendMessage).toHaveBeenCalledWith(showQuota);
     else expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(showQuota);
     expect(track).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["restored", "readonly", "detached"])(
+  "keeps paid recovery when the editor becomes %s during the final account check",
+  async (mode) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    field.focus();
+    let entered!: () => void;
+    const checking = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let checks = 0;
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
+      if (msg.type === "ASSERT_ACCOUNT_EPOCH" && ++checks === 2) {
+        entered();
+        await gate;
+      }
+      return { ok: true };
+    });
+    const work = handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    try {
+      await checking;
+      expect(field.value).toBe("Improved");
+      if (mode === "restored") field.value = "Original";
+      else if (mode === "readonly") field.readOnly = true;
+      else field.remove();
+    } finally {
+      release();
+    }
+    await work;
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  },
+);
+
+it.each(["en", "ru"])(
+  "explains a typed package refusal from the hotkey in %s and permits retry",
+  async (language) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "original paid input";
+    document.body.append(field);
+    const previousI18n = browser.i18n;
+    Object.assign(browser, { i18n: { getUILanguage: () => language } });
+    const show = vi.fn();
+    vi.stubGlobal("alert", show);
+    const texts: string[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST") {
+        texts.push(msg.payload.text);
+        if (texts.length === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 403,
+              detail: "Package expired",
+              code: "paid_admission_refused",
+            },
+          };
+        return { request_id: "retried", improved_text: "Recovered result" };
+      }
+      return { ok: true };
+    });
+    try {
+      await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+      expect(show).toHaveBeenCalledWith((language === "ru" ? ru : en).errorPaidAccessMessage);
+      expect(field.value).toBe("original paid input");
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "SHOW_QUOTA" }),
+      );
+      await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+      expect(texts).toEqual(["original paid input", "original paid input"]);
+      expect(field.value).toBe("Recovered result");
+    } finally {
+      Object.assign(browser, { i18n: previousI18n });
+    }
+  },
+);
+
+it("does not describe an untyped 403 as an expired paid package", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "retained input";
+  document.body.append(field);
+  const show = vi.fn();
+  vi.stubGlobal("alert", show);
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if ((raw as Message).type === "IMPROVE_REQUEST")
+      return {
+        type: "IMPROVE_ERROR",
+        error: { kind: "api", status: 403, detail: "Invalid login" },
+      };
+    return { ok: true };
+  });
+  await expect(handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" })).rejects.toThrow("403");
+  expect(show).not.toHaveBeenCalled();
+  expect(field.value).toBe("retained input");
+});
+
+it("does not show a stale package refusal after account custody changes", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "retained input";
+  document.body.append(field);
+  const show = vi.fn();
+  vi.stubGlobal("alert", show);
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ portal_auth_epoch: "other-owner" });
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as Message).type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if ((raw as Message).type === "IMPROVE_REQUEST")
+      return {
+        type: "IMPROVE_ERROR",
+        error: {
+          kind: "api",
+          status: 403,
+          detail: "Package expired",
+          code: "paid_admission_refused",
+        },
+      };
+    return { ok: true };
+  });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  expect(show).not.toHaveBeenCalled();
+  expect(field.value).toBe("retained input");
+});
+
+it.each(["\r\n", "\r"])(
+  "acknowledges a retained paid result after textarea normalizes %j",
+  async (newline) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return {
+          request_id: "paid-op",
+          improved_text: `First${newline}Second`,
+          paid_receipt: receipt,
+        };
+      return { ok: true };
+    });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    expect(field.value).toBe("First\nSecond");
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+      type: "ACK_PAID_RESULT",
+      account_epoch: "",
+      receipt,
+    });
   },
 );

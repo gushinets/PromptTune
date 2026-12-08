@@ -1,5 +1,13 @@
 import browser from "webextension-polyfill";
 import { IMPROVE_OWNER_PORT } from "./messages";
+import type { AudienceMode, ImproveGoal } from "./types";
+
+export interface ImproveOwnerInput {
+  text: string;
+  audience_mode?: AudienceMode;
+  goal?: ImproveGoal;
+  account_epoch: string;
+}
 
 export interface ImproveOwner {
   ready: Promise<void>;
@@ -7,7 +15,10 @@ export interface ImproveOwner {
 }
 
 /** Establish ownership before POSTing; the background aborts on document disconnect. */
-export function createImproveOwner(requestId: string): ImproveOwner {
+export function createImproveOwner(
+  requestId: string,
+  recoveryInput?: ImproveOwnerInput,
+): ImproveOwner {
   const port = browser.runtime.connect({ name: IMPROVE_OWNER_PORT });
   let closed = false;
   let cancelReady = () => {};
@@ -30,7 +41,10 @@ export function createImproveOwner(requestId: string): ImproveOwner {
     port.onMessage.addListener(onReady);
     port.onDisconnect.addListener(onDisconnect);
     try {
-      port.postMessage({ client_request_id: requestId });
+      port.postMessage({
+        client_request_id: requestId,
+        ...(recoveryInput ? { recovery_input: recoveryInput } : {}),
+      });
     } catch (error) {
       finish(error instanceof Error ? error : new Error(String(error)));
     }

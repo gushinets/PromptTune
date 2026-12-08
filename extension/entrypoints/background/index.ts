@@ -16,10 +16,14 @@ import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
 import { apiClient, ApiError } from "@shared/api-client";
+import { allowsPaidWork } from "@shared/paid-context";
+import { paidImprovements, USER_CANCELLED_IMPROVEMENT } from "@shared/paid-improvements";
 import { serializeBackgroundError } from "@shared/background-error";
 import { ANALYTICS_ENABLED, BACKEND_MODE, STORAGE_KEYS, WELCOME_PAGE_URL } from "@shared/constants";
 import { getInstallationId } from "@shared/storage";
 import type { Message } from "@shared/messages";
+import type { ImproveOwnerInput } from "@shared/improve-owner";
+import { isOptimizerRequestContext } from "@shared/goal-options";
 import {
   openOptimizerPanel,
   closePanelForRollback,
@@ -49,6 +53,7 @@ type MessageSender = browser.Runtime.MessageSender;
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_QUEUE_ITEMS = 500;
 const ANALYTICS_BATCH_SIZE = 50;
+const MAX_REQUEST_OWNERS = 128;
 const FIREFOX_ANALYTICS_PERMISSION = {
   data_collection: ["technicalAndInteraction" as const],
 };
@@ -75,7 +80,27 @@ export default defineBackground(() => {
   const retryInstallationRegistration = () => registerInstallation().catch(() => undefined);
   const pendingRequests = new Map<string, AbortController>();
   const pendingRequestEpochs = new Map<string, string>();
-  const requestOwners = new Map<string, { controller: AbortController; started: boolean }>();
+  const pendingPaidCancellations = new Map<string, () => Promise<void>>();
+  type RequestOwner = {
+    controller: AbortController;
+    started: boolean;
+    sender?: MessageSender;
+    recoveryInput?: ImproveOwnerInput;
+    cancellation?: Promise<void>;
+    recoverySnapshot?: Promise<{ cancel: () => Promise<void> } | { error: unknown }>;
+  };
+  // Live ports own bounded admission slots; disconnect always frees their slot.
+  const requestOwners = new Map<string, RequestOwner>();
+  const isExplicitlyCancelled = (owner: RequestOwner) =>
+    owner.controller.signal.aborted &&
+    owner.controller.signal.reason?.message === USER_CANCELLED_IMPROVEMENT;
+  const ownsSender = (owner: RequestOwner, sender?: MessageSender) =>
+    !owner.sender ||
+    (owner.sender.url === sender?.url &&
+      owner.sender.tab?.id === sender?.tab?.id &&
+      owner.sender.frameId === sender?.frameId &&
+      (owner.sender as MessageSender & { documentId?: string }).documentId ===
+        (sender as (MessageSender & { documentId?: string }) | undefined)?.documentId);
 
   browser.runtime.onConnect.addListener((port) => {
     if (port.name === ACCOUNT_INSERTION_PORT) {
@@ -84,24 +109,73 @@ export default defineBackground(() => {
     }
     if (port.name !== IMPROVE_OWNER_PORT) return;
     let requestId: string | null = null;
+    let portOwner: RequestOwner | undefined;
     let disconnected = false;
     port.onDisconnect.addListener(() => {
       if (disconnected) return;
       disconnected = true;
       if (!requestId) return;
-      requestOwners.get(requestId)?.controller.abort();
+      const owner = requestOwners.get(requestId);
+      if (!owner || owner !== portOwner) return;
+      owner.controller.abort();
       requestOwners.delete(requestId);
     });
     port.onMessage.addListener((raw: unknown) => {
       if (disconnected || requestId) return;
       const id = (raw as { client_request_id?: unknown } | null)?.client_request_id;
-      if (typeof id !== "string" || !id || requestOwners.has(id) || pendingRequests.has(id)) {
+      if (
+        typeof id !== "string" ||
+        !id ||
+        requestOwners.has(id) ||
+        pendingRequests.has(id) ||
+        requestOwners.size >= MAX_REQUEST_OWNERS
+      ) {
         disconnected = true;
         port.disconnect();
         return;
       }
+      const rawInput = (raw as { recovery_input?: unknown }).recovery_input;
+      let recoveryInput: ImproveOwnerInput | undefined;
+      if (rawInput !== undefined) {
+        const input = rawInput as Partial<ImproveOwnerInput> | null;
+        if (
+          !input ||
+          typeof input.text !== "string" ||
+          typeof input.account_epoch !== "string" ||
+          !isOptimizerRequestContext({
+            mode: input.audience_mode ?? "ai",
+            goal: input.goal ?? "general",
+          })
+        ) {
+          disconnected = true;
+          port.disconnect();
+          return;
+        }
+        recoveryInput = {
+          text: input.text.trim(),
+          account_epoch: input.account_epoch,
+          audience_mode: input.audience_mode ?? "ai",
+          goal: input.goal ?? "general",
+        };
+      }
       requestId = id;
-      requestOwners.set(id, { controller: new AbortController(), started: false });
+      portOwner = {
+        controller: new AbortController(),
+        started: false,
+        sender: port.sender,
+        recoveryInput,
+        // Capture even absence before ready/window resolution. Consume rejection
+        // immediately, but never execute cancellation before verified privacy.
+        recoverySnapshot: recoveryInput
+          ? paidImprovements
+              .bindRecoveryCancellation(recoveryInput, recoveryInput.account_epoch)
+              .then(
+                (cancel) => ({ cancel }),
+                (error: unknown) => ({ error }),
+              )
+          : undefined,
+      };
+      requestOwners.set(id, portOwner);
       port.postMessage({ ready: true, client_request_id: id });
     });
   });
@@ -603,18 +677,120 @@ export default defineBackground(() => {
         return apiClient.promptInputLimit(true);
       }
 
+      case "PAID_HISTORY":
+      case "PAID_REOPEN": {
+        try {
+          if (!(await allowsPaidWork(sender, msg.source_window_id)))
+            throw new Error("Paid history unavailable in this context");
+          await preparePortalView();
+          await assertAccountEpoch(msg.account_epoch);
+          const value =
+            msg.type === "PAID_HISTORY"
+              ? { operations: await paidImprovements.history(msg.account_epoch, msg.before) }
+              : { operation: await paidImprovements.reopen(msg.operation_id, msg.account_epoch) };
+          await withPortalAccountLock(() => assertAccountEpoch(msg.account_epoch));
+          return { ...value, account_epoch: msg.account_epoch };
+        } catch (error) {
+          return serializeBackgroundError(error);
+        }
+      }
+
       case "CANCEL_IMPROVE": {
-        pendingRequests.get(msg.payload.client_request_id)?.abort();
+        const owner = requestOwners.get(msg.payload.client_request_id);
+        if (owner && !ownsSender(owner, sender)) return { canceled: false };
+        if (owner && msg.payload.cancel_paid) {
+          owner.controller.abort(new DOMException(USER_CANCELLED_IMPROVEMENT, "AbortError"));
+        }
+        pendingRequests
+          .get(msg.payload.client_request_id)
+          ?.abort(
+            msg.payload.cancel_paid
+              ? new DOMException(USER_CANCELLED_IMPROVEMENT, "AbortError")
+              : undefined,
+          );
+        const activeCancel = pendingPaidCancellations.get(msg.payload.client_request_id);
+        if (
+          msg.payload.cancel_paid &&
+          (activeCancel || (await allowsPaidWork(sender, msg.source_window_id)))
+        ) {
+          // Capture the owner in this handler: the popup may disappear while its
+          // exact recovery target is being cancelled. Never rediscover a target.
+          if (owner) {
+            owner.cancellation ??= (async () => {
+              try {
+                if (owner.recoveryInput)
+                  await assertAccountEpoch(owner.recoveryInput.account_epoch);
+                if (activeCancel) await activeCancel();
+                else if (owner.recoverySnapshot) {
+                  const snapshot = await owner.recoverySnapshot;
+                  if ("error" in snapshot) throw snapshot.error;
+                  await snapshot.cancel();
+                }
+              } catch {
+                // Unknown outcomes retain the journal for later recovery.
+              } finally {
+                if (
+                  !pendingRequests.has(msg.payload.client_request_id) &&
+                  requestOwners.get(msg.payload.client_request_id) === owner
+                )
+                  requestOwners.delete(msg.payload.client_request_id);
+              }
+            })();
+            await owner.cancellation;
+          } else {
+            await activeCancel?.().catch(() => undefined);
+          }
+        }
         return { canceled: true };
       }
 
+      case "ACK_PAID_RESULT": {
+        try {
+          await paidImprovements.acknowledge(msg.receipt, msg.account_epoch);
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+
+      case "ACK_PAID_HISTORY": {
+        try {
+          await paidImprovements.acknowledgeHistory(msg.receipt, msg.account_epoch);
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+
+      case "HAS_PAID_RECOVERY": {
+        try {
+          if (!(await allowsPaidWork(sender, msg.source_window_id)))
+            return { recoverable: false, account_epoch: msg.account_epoch };
+          await assertAccountEpoch(msg.account_epoch);
+          const recoverable = await paidImprovements.hasRecovery(msg, msg.account_epoch);
+          await assertAccountEpoch(msg.account_epoch);
+          return { recoverable, account_epoch: msg.account_epoch };
+        } catch {
+          return { recoverable: false };
+        }
+      }
+
       case "IMPROVE_REQUEST": {
+        // Paid receipts are acknowledged separately by the receiving surface.
         const requestKey = msg.payload.client_request_id ?? crypto.randomUUID();
         if (pendingRequests.has(requestKey)) throw new Error("Duplicate improve request");
         const owner = msg.payload.owner_required ? requestOwners.get(requestKey) : undefined;
         if (
           msg.payload.owner_required &&
-          (!owner || owner.started || owner.controller.signal.aborted)
+          (!owner ||
+            owner.started ||
+            !ownsSender(owner, sender) ||
+            (owner.recoveryInput &&
+              (owner.recoveryInput.account_epoch !== (msg.payload.account_epoch ?? "") ||
+                owner.recoveryInput.text !== msg.payload.text.trim() ||
+                owner.recoveryInput.audience_mode !== (msg.payload.audience_mode ?? "ai") ||
+                owner.recoveryInput.goal !== (msg.payload.goal ?? "general"))) ||
+            owner.controller.signal.aborted)
         )
           throw new Error("Improve request owner unavailable");
         if (owner) owner.started = true;
@@ -623,15 +799,53 @@ export default defineBackground(() => {
         const authEpoch = msg.payload.account_epoch ?? "";
         pendingRequestEpochs.set(requestKey, authEpoch);
         try {
+          const allowPaid = await allowsPaidWork(sender, msg.source_window_id);
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
+          if (allowPaid) {
+            let cancel: () => Promise<void>;
+            if (owner?.recoverySnapshot) {
+              const snapshot = await owner.recoverySnapshot;
+              if ("error" in snapshot) throw snapshot.error;
+              cancel = snapshot.cancel;
+            } else if (owner && isExplicitlyCancelled(owner)) {
+              // An old protocol claim supplied no original target. Never let a
+              // cancelled claim discover and cancel a newer operation now.
+              cancel = async () => {};
+            } else {
+              cancel = await paidImprovements.bindRecoveryCancellation(
+                { ...msg.payload, text: msg.payload.text.trim() },
+                authEpoch,
+              );
+            }
+            pendingPaidCancellations.set(requestKey, cancel);
+            if (
+              controller.signal.aborted &&
+              controller.signal.reason?.message === USER_CANCELLED_IMPROVEMENT
+            )
+              await cancel();
+          }
+          controller.signal.throwIfAborted();
           if (BACKEND_MODE === "fastapi") {
             await apiClient.promptInputLimit(true);
-            apiClient.validateImproveInput(msg.payload.text);
+            try {
+              apiClient.validateImproveInput(msg.payload.text);
+            } catch (error) {
+              if (
+                !(error instanceof ApiError) ||
+                error.status !== 422 ||
+                !allowPaid ||
+                !(await paidImprovements.hasRecovery(
+                  { ...msg.payload, text: msg.payload.text.trim() },
+                  authEpoch,
+                ))
+              )
+                throw error;
+            }
           }
           controller.signal.throwIfAborted();
 
-          await registerInstallation();
+          if (!allowPaid) await registerInstallation();
           const installationId = await getInstallationId();
           const trimmed = msg.payload.text.trim();
 
@@ -692,13 +906,14 @@ export default defineBackground(() => {
               },
               controller.signal,
               typeof authEpoch === "string" ? authEpoch : "",
+              { allowPaid, ...(allowPaid ? { beforeInstallation: registerInstallation } : {}) },
             );
 
             controller.signal.throwIfAborted();
             await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
             controller.signal.throwIfAborted();
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
-            result.completed_at = Date.now();
+            result.completed_at ??= Date.now();
             if (typeof result.latency_ms !== "number") {
               result.latency_ms = Date.now() - startedAt;
             }
@@ -727,7 +942,9 @@ export default defineBackground(() => {
                   msg.payload.analytics_context?.source ?? "background",
                 );
                 await enqueueEvent(apiErrorEvent);
-                await flushAnalytics();
+                void flushAnalytics().catch((analyticsError) => {
+                  console.warn("Analytics failed during api_error tracking", analyticsError);
+                });
               } catch (analyticsError) {
                 console.warn("Analytics failed during api_error tracking", analyticsError);
               }
@@ -749,6 +966,15 @@ export default defineBackground(() => {
         } finally {
           pendingRequests.delete(requestKey);
           pendingRequestEpochs.delete(requestKey);
+          pendingPaidCancellations.delete(requestKey);
+          // A connected view can still be resolving privacy for its verified
+          // Cancel. Keep its exact snapshot until consumed or the port closes.
+          if (
+            owner &&
+            requestOwners.get(requestKey) === owner &&
+            (!owner.recoverySnapshot || owner.cancellation)
+          )
+            requestOwners.delete(requestKey);
         }
       }
 
@@ -781,10 +1007,24 @@ export default defineBackground(() => {
       }
       case "GET_LIMITS": {
         try {
-          await registerInstallation();
+          await preparePortalView();
+          const allowPaid =
+            msg.installation_only !== true && (await allowsPaidWork(sender, msg.source_window_id));
+          if (!allowPaid) await registerInstallation();
           const installationId = await getInstallationId();
-          const rate_limit = await apiClient.limits(installationId);
-          return { type: "LIMITS_RESULT", payload: { rate_limit } };
+          const rate_limit = await apiClient.limits(installationId, {
+            allowPaid,
+            ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
+          });
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                ...rate_limit,
+                paid_capability_absent: allowPaid && rate_limit.quota_source === "installation",
+              },
+            },
+          };
         } catch (error) {
           return serializeBackgroundError(error, "LIMITS_ERROR");
         }

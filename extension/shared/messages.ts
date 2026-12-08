@@ -1,10 +1,34 @@
-import type { AudienceMode, ImproveGoal, ImproveResponse, RateLimitInfo } from "./types";
+import type {
+  AudienceMode,
+  ImproveGoal,
+  ImproveResponse,
+  RateLimitInfo,
+  PaidReceipt,
+  PaidHistoryReceipt,
+} from "./types";
 import type { AnalyticsTrackPayload, AnalyticsTrackContext } from "./analytics-types";
 
 export const IMPROVE_OWNER_PORT = "prompttune-improve-owner";
 
 export type Message =
   | { type: "AUTH_STATUS" | "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
+  | {
+      type: "PAID_HISTORY";
+      source_window_id?: number;
+      account_epoch: string;
+      before?: { created_at: string; operation_id: string };
+    }
+  | { type: "PAID_REOPEN"; account_epoch: string; operation_id: string; source_window_id?: number }
+  | { type: "ACK_PAID_RESULT"; account_epoch: string; receipt: PaidReceipt }
+  | { type: "ACK_PAID_HISTORY"; account_epoch: string; receipt: PaidHistoryReceipt }
+  | {
+      type: "HAS_PAID_RECOVERY";
+      source_window_id?: number;
+      account_epoch: string;
+      text: string;
+      audience_mode?: AudienceMode;
+      goal?: ImproveGoal;
+    }
   | { type: "GET_PENDING_PANEL_HANDOFFS"; windowId: number }
   | { type: "CONFIRM_PANEL_HANDOFF"; windowId: number; id: string }
   | {
@@ -16,6 +40,7 @@ export type Message =
   | import("./panel-handoff").OpenOptimizerPanel
   | {
       type: "IMPROVE_REQUEST";
+      source_window_id?: number;
       payload: {
         text: string;
         account_epoch?: string;
@@ -31,12 +56,16 @@ export type Message =
         };
       };
     }
-  | { type: "CANCEL_IMPROVE"; payload: { client_request_id: string } }
+  | {
+      type: "CANCEL_IMPROVE";
+      source_window_id?: number;
+      payload: { client_request_id: string; cancel_paid?: boolean };
+    }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
   | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
-  | { type: "GET_LIMITS" }
+  | { type: "GET_LIMITS"; installation_only?: boolean; source_window_id?: number }
   | {
       type: "SHOW_QUOTA";
       payload: {

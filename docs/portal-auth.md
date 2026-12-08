@@ -1,6 +1,6 @@
 # Payment Portal login (ANY-955)
 
-Chrome login uses background-owned PKCE and Portal V2. The registered backend callback is a fragment relay page; delegated Portal credentials stay on the backend, while the extension receives an independent opaque session handle. ANY-956 adds manifest publication and purchased authority below. Paid execution, reservation, consumption and result replay belong to ANY-957.
+Chrome login uses background-owned PKCE and Portal V2. The registered backend callback is a fragment relay page; delegated Portal credentials stay on the backend, while the extension receives an independent opaque session handle. ANY-956 adds manifest publication and purchased authority below. DEV-957 adds durable paid execution, reservation, consumption and owner-only result replay.
 
 ## Paid capability and access (ANY-956)
 
@@ -156,20 +156,254 @@ The observational route returns:
 - 401: missing/invalid/expired user session;
 - 403 with `detail.code=paid_access_denied`: verified absence of a usable package,
   expired grant or zero purchased quantity;
-- 503 with `detail.code=paid_access_unavailable`: disabled integration, failed
+- 503 with `detail.code=paid_access_disabled`: paid execution is explicitly disabled;
+  signed-in new work may use the installation quota while login remains enabled;
+- 503 with `detail.code=paid_access_unavailable`: failed
   service read/storage, malformed/foreign/expired snapshot, stale P/R or semantic
   conflict. This is distinct from quota exhaustion (429 in the execution layer).
 
 Existing guest/legacy `/v1/improve` requests retain installation quota behavior.
-ANY-956 does not expose a paid execution route. ANY-957 must call
-`PortalAccessService.admit(identity, identity.policy_revision)` outside its job
-transaction, then `lock_admission(authority)` in the transaction that atomically
-reserves capacity and accepts the job. Keep that coherence row locked through
-commit, recheck principal liveness before committing and roll back on refusal.
-The helper does not commit, create a usage bucket or reset allowance usage. Paid
-reservation, once-only debit, owner-readable results, replay and recovery must be
-implemented before a client can start paid work. Historical result reads must
-not depend on a current grant.
+
+### Durable paid execution (DEV-957)
+
+Migration `011` adds `paid_allowances` and `paid_improvements`. Allowance counters
+are scoped by verified consumer/tenant/region/user and the original `allowance_id`.
+Snapshot refresh, loss of access, logout and restoring the same allowance never
+reset consumed or reserved units. Accepted authority quantity changes are persisted
+under the allowance lock during balance reads, so later completion reports the
+updated total while retaining those counters. A new allowance has independent counters.
+
+All paid endpoints require the opaque backend Portal session and send
+`Cache-Control: no-store`, including errors. No identity in a request body or
+installation ID authorizes access to a paid operation.
+
+- `POST /v1/paid-improvements`: normal improve fields plus `idempotency_key`
+  (16–128 ASCII letters/digits/underscore/hyphen). Returns an operation envelope
+  with `operation_id`, key, original input/context, allowance, timestamps, status
+  and nullable `result`. A completed success contains the normal improve result.
+  In-flight duplicates return 202 and `Retry-After: 1`; terminal replay returns 200.
+  Different input with the same owner/key returns 409. Installation ID and client
+  timestamp are telemetry and do not change the logical fingerprint.
+- `GET /v1/paid-improvements`: owner history, newest first; `limit` defaults to 50
+  (maximum 100). Page backwards with both `before` (aware creation timestamp) and
+  `before_id` from the last envelope, preserving equal-timestamp entries.
+- `GET /v1/paid-improvements/{operation_id}`: owner-only status or historical
+  result; foreign and unknown IDs both return 404. Reads and key replay require
+  identity but never a current package, so expired or revoked grants do not hide
+  previously paid results.
+- `POST /v1/paid-improvements/{operation_id}/cancel`: persist a cancellation fence
+  and release a pending unit atomically. Repeated cancellation is harmless;
+  completed success cannot be cancelled/refunded.
+- `POST /v1/paid-improvements/cancel`: the original request plus key cancels by
+  owner/key even before an operation ID has reached the client. If the execution
+  POST is still reading Portal authority, cancellation saves a terminal operation
+  without an allowance/reservation (`allowance_id=null`). Admission checks that
+  same owner/key under the coherence lock and never starts the model afterwards.
+- `GET /v1/paid-limits`: fresh paid admission and account-wide available capacity,
+  pending count and exhaustion. `quota_source=paid` distinguishes this from the
+  installation quota. This read does not create an allowance bucket or consume.
+
+New paid work first calls `PortalAccessService.admit` outside the acceptance
+transaction, then holds `lock_admission(authority)` through bucket locking,
+capacity check, operation insert and one-unit reservation commit. Session and
+authority deadlines are rechecked before commit. PostgreSQL row locks serialize
+independent service instances; the unique owner/key constraint is a final guard.
+No transaction/connection is retained during the model call. The provider may
+retry internally, but the operation keeps one reservation. Validated success,
+saved result and conversion of one reserved unit into one consumed unit share
+one transaction. Repeating completion, or losing commit acknowledgement, cannot
+debit or refund that successful operation again.
+
+Operations have a 15-minute publication lease. Status reads, new admission for
+the same allowance and completion recover expired pending reservations under
+the bucket lock. Recovery commits an `expired` fence before freeing capacity;
+even a provider call that completes later can no longer publish or debit. The
+same key never starts a second model call. Final provider errors become `failed`;
+confirmed cancellation becomes `cancelled`; each releases only once. If cleanup
+cannot reach PostgreSQL, the lease retains this recovery guarantee after restart.
+An HTTP disconnect alone is an unknown outcome; a client abort does not assert
+that work was cancelled. A successful result can be recovered by key or history.
+
+The extension checks purchased access for signed-in work. An explicit
+`paid_access_denied` absence or `paid_access_disabled` capability signal permits
+installation quota for new work; outages, malformed
+authority and paid exhaustion never fall back silently. Verified paid absence
+uses a distinct internal marker; a successful null or malformed access/limits
+payload is an error, never installation fallback. Invalid quota enrichment is
+omitted without hiding an already paid result. Before sending paid
+work, the extension saves a random key and exact request under a scoped input
+digest in local storage. This lookup uses text/mode/goal rather than incidental
+client version/site/page metadata, so extension updates and moving the same input
+to another page still recover the original saved request. Failed storage prevents the execution POST. Unknown
+network/abort outcomes retain the key across worker restarts. Matching retries
+reuse the exact saved request and bypass current-package lookup; pending replies
+are polled by operation ID. Successful terminal journals retain a delivery
+receipt across worker shutdown and failed handoff. The popup acknowledges from
+its committed-view autosave effect only after the draft setter explicitly confirms the matching result draft write
+succeeds and while that effect remains active. Closing the view or failing the
+draft write retains recovery. Native insertion acknowledges only after successful
+insertion. `ACK_PAID_RESULT` checks the current owner/epoch and exact journal
+key, idempotency key and operation ID before removal. Draft delivery metadata
+remains pending until the background confirms `{ok:true}`. A lost or failed ACK leaves
+the receipt recoverable; an old ACK cannot clear newer work. A retry reopens the
+same operation through its authenticated owner-only GET. A new intentional
+improvement after acknowledged delivery gets a new key. Failed/cancelled/expired
+operations release their journals after the terminal outcome is confirmed.
+The optional full operation copy in browser storage is best-effort: a rejected
+completion-cache write never prevents delivery of a result already saved and
+charged by the server. The original journal/key remains sufficient for replay.
+After the result draft is persisted, an owner/key ACK may reconcile that journal
+even when its operation cache is absent or still pending.
+Account epoch and verified owner checks surround network/storage boundaries.
+History reopening acknowledges delivery with `ACK_PAID_HISTORY` only after the
+editor commits and persists the matching result draft. History controls and their
+open callback stay disabled until initial draft restoration finishes. A history
+response cannot replace edits or tab navigation made after its opening request
+began; switching to Library invalidates reopening and preserves its search. Matching uses the verified owner and original
+input/context plus idempotency key, so a journal whose first POST response was
+lost can be reconciled even without a saved operation ID. A known mismatched ID
+or key never retires another journal. Native insertion waits for controlled
+composer reconciliation and verifies the actual live field before ACK.
+
+Native hotkey work from a trusted incognito sender tab uses the existing
+installation route, bypassing paid authority lookup and durable paid storage.
+The routing decision uses `sender.tab.incognito` for content messages.
+Popup/sidepanel messages use the trusted sender document ID with
+[`runtime.getContexts`](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-getContexts)
+when available. Ordinary toolbar popups may lack both tab and document ID; the
+view relays the hosting window ID obtained through
+[`windows.getCurrent`](https://developer.chrome.com/docs/extensions/reference/api/windows#method-getCurrent).
+Background accepts this relay only from recognized extension page URLs and
+checks that exact window with `windows.get`, including its browser-owned
+`incognito` flag. It never uses the worker's last active window. A verified normal document keeps
+paid-first work; private or unresolved contexts use installation work and do not
+admit paid recovery. Private quota-only windows explicitly request
+`GET_LIMITS` with `installation_only=true`; normal verified optimizer contexts
+retain paid-first limits. Private input cannot enter the shared paid journal or
+account-wide paid history through these routes. Both history listing and result
+reopening enforce the same verified normal sender context before accessing paid
+data; private and unresolved contexts are rejected.
+
+Overlapping calls with the same owner/input share in-flight work before the
+authority lookup. A disconnected caller does not cancel work still awaited by
+another surface; explicit user cancellation fences their shared logical operation.
+The in-flight entry is cleared when work settles. A retry that encounters an
+already-aborted flight waits for its cancellation/recovery cleanup, including
+the complete server cancellation fence and journal cleanup, then checks
+the journal again instead of inheriting the prior caller's abort. Both the API and background
+admission check for existing paid recovery before rejecting input under a newly
+lowered size limit; the popup allows that exact saved input to be resumed. New
+paid and installation-quota executions still obey the current limit. Returned
+paid results use fresh paid limits rather than the stored quota snapshot. An
+outage or missing current package does not hide an already paid result; its
+quota is omitted and may be refreshed independently. Enrichment has its own
+two-second deadline, combined with the caller's abort signal and racing the
+entire lookup, so a stalled transport cannot hold a paid result indefinitely.
+The explicit Cancel action requests a server cancellation fence with a separate
+bounded request; the view keeps its owner port until its source-bound
+cancellation task settles. Lost connections and document closure alone remain unknown outcomes.
+If the cancellation cannot be confirmed, the journal retains the original key.
+An explicit cancellation made while a retry waits for a disconnected flight
+waits for that flight's cleanup and fences its captured original journal key.
+It never targets a newer journal for the same input; plain disconnect alone
+still does not assert server cancellation. The background binds an existing
+owner/input journal before configuration lookup so explicit Cancel during that
+preflight also fences the captured original key. Explicit Cancel received before
+the toolbar submits its window-resolved request remains attached to the
+registered request owner while the source-bound cancellation is dispatched. Owner registration
+includes normalized input, mode, goal and account epoch. It immediately queues
+an atomic local snapshot under the account lock, holding it through authority
+reads, input hashing and journal lookup. A missing journal is captured as a
+permanent no-op; later work cannot become that cancellation's target. The owner
+ready message does not wait for snapshot completion or hosting-window lookup.
+Snapshot failure is retained safely rather than replaced by a later lookup.
+A normal matching submission validates sender, input/context and epoch before
+paid work. The view rechecks its cancellation guard after hosting-window lookup,
+immediately before message dispatch, so cancelled text is never sent late. Explicit Cancel first aborts the registered request locally, then the
+view resolves its hosting window and sends a source-bound cancellation after
+READY. The background verifies normal context and executes the captured target
+without requiring a future Improve submission or a successful reply to the view.
+Its callback continues independently if the port closes. Disconnect always frees
+the registered owner; a late owned submission cannot start model work after its
+owner is gone. If a connected request exits before privacy is resolved, its
+unconsumed recovery snapshot stays reachable for the verified Cancel until that
+snapshot is consumed or the owner port disconnects. Unknown/private context never executes a paid cancellation
+snapshot, and ordinary closure alone does not assert server cancellation.
+Owner registrations are capped at 128 as an active-ownership guard, with no
+permanent disconnected cancellation entries. Later retries share the same
+cancellation barrier. Cancellation promises coalesce only for the same captured
+idempotency key (or pre-journal flight); retries wait for every outstanding
+fence for that logical input. Cancel during post-cleanup credential validation
+still targets the captured old operation, rather than a replacement flight.
+Cancellation of an existing owner/key operation bypasses the current new-work
+text limit, so an accepted request remains cancellable after a limit reduction.
+A pre-admission cancellation also fences a POST that passed an older replica's
+text limit and is still waiting for Portal authority. Such new tombstones retain
+only owner/key, the original request fingerprint and bounded terminal metadata;
+they never persist the submitted prompt. Oversized cancellation input therefore
+cannot create oversized history rows. Fingerprint comparison still rejects a
+same-key request with different input, and delayed matching admission observes
+the terminal cancellation before reserving or calling the model.
+
+A definitive package absence/disabled capability or exhaustion refusal may
+return `detail.code=paid_admission_refused`, `key_retired=true` and the matching
+`idempotency_key`. The server first serializes with admission under the owner
+coherence lock. If the operation already exists it replays that state; otherwise
+it commits a terminal cancellation fence without a reservation before publishing
+the refusal. The client can then retire that exact unused journal safely.
+Length, blank-input and NUL-string refusals use that same locked retirement
+path. Request strings containing U+0000 are rejected before allowance admission,
+so PostgreSQL JSONB never receives an invalid request. A concurrent operation
+accepted by another replica is replayed rather than retired.
+
+New compact fences have a separate permanent per-owner budget controlled by
+`PAID_COMPACT_FENCE_LIMIT` (default 1024, positive integer). The coherence lock
+serializes the budget check and insertion across different keys. Existing-key
+replay and cancellation remain available, and normal paid admissions do not
+consume this budget. At capacity, a new cancellation/refusal returns unconfirmed
+`429 paid_fence_capacity_exhausted` with no `key_retired` proof; the client keeps
+its original journal. Fences never expire or evict automatically, since doing so
+could allow an old delayed POST to execute. Raising the configured budget is an
+operator decision; deleting durable cancellation fences is not a reset mechanism.
+
+Transport failures, unmarked refusals and mismatched keys retain recovery state.
+A fenced `403 paid_admission_refused` remains a paid-access outcome through the
+background JSON error channel. The popup explains that the package is no longer
+available, refreshes current quota, and offers Retry with the original input;
+a genuine untyped authentication 403 keeps its existing authentication behavior.
+The native hotkey also handles the typed package refusal: after rechecking account
+custody it shows the same localized retry guidance and leaves the composer text
+untouched. It does not automatically retry or enter the exhaustion/bonus flow;
+the next hotkey invocation explicitly submits the retained text again.
+
+When provider execution ends unsuccessfully and the terminal transaction is
+acknowledged, the paid POST returns a structured `paid_operation_terminal`
+error with the owner-scoped operation ID, idempotency key and failed/cancelled/
+expired status. Upstream HTTP status semantics remain unchanged. The extension
+accepts proof only for its exact posted key and removes only the matching
+journal under the current owner/epoch lock. A different saved key/operation or
+a known successful receipt is never retired by this proof. Generic errors,
+unknown commit outcomes, malformed proof and key mismatch retain recovery.
+Failure after a successful commit cannot emit unsuccessful proof. Confirmed
+terminal failures therefore release browser storage without waiting for the
+user to resubmit each original prompt.
+
+Idempotency belongs to the verified owner and the caller's original operation key,
+not to prompt text alone. The originating browser keeps that key in its durable
+journal. Another device recovers a paid result by opening authenticated history;
+submitting the same prompt there without the original key is a new paid operation
+and may consume another unit. Same-key retries across independent sessions still
+replay the original state/result without another debit, as required by DEV-957.
+
+The account control exposes paid history and reopening, including older pages;
+this uses authenticated background messages and works on another device after
+sign-in. Historical quota snapshots are not applied as current capacity. A paid
+zero permits an idempotent retry; admission still refuses new exhausted work.
+Purchase UI, commercial offers and Portal usage delivery remain DEV-959/DEV-958.
+
+Downgrade `011` refuses to discard retained allowance usage or operations. Its
+PostgreSQL guard locks both tables and also executes in generated offline SQL.
+Deploy with `alembic upgrade head` before starting the new backend binaries.
 
 Migration `010` refuses downgrade after any coherence row exists: deleting an
 acknowledged revision floor could resurrect old access. Recovery requires
@@ -178,6 +412,45 @@ The downgrade acquires an exclusive table lock before its emptiness assertion an
 holds it through the drop, so an in-flight invalidation cannot commit a floor
 between the assertion and deletion. The assertion is PostgreSQL code executed by
 both online migrations and generated `alembic downgrade 010:009 --sql` scripts.
+
+When a controlled composer rejects the last paid result, the quota-window draft
+carries its paid receipt. Merely creating that window does not acknowledge the
+operation: the receiving editor restores the receipt and acknowledges only after
+its matching result draft commits. Failed window creation or draft persistence
+retains recovery. Draft transfers and reopening keep unacknowledged result and history receipts.
+New history delivery metadata stores compact identifiers and a SHA-256 binding
+to owner, operation, input, context and result, rather than extra prompt/result
+copies. ACK reconstructs original text only after checking that binding; legacy
+full receipts remain readable and compact on later writes.
+Native insertion rechecks the live editor and its text after the final account
+validation before acknowledging; a late editor rollback retains recovery. Paid
+readback comparison normalizes CRLF and CR to LF so a textarea's normal line-ending
+conversion does not leave a delivered result unacknowledged.
+A typed paid 429 refreshes the popup's balance; fresh paid limits distinguish a
+fully used package from units temporarily reserved by pending improvements. At
+zero availability, the explicit paid `exhausted=true` flag takes precedence over
+remaining reservations: committed usage can exhaust a reduced package even while
+other operations remain pending. A reservation without confirmed exhaustion
+still shows the pending message. Banner and refusal toast share this rule. A
+zero-balance Improve preflight also selects its message from the refreshed
+quota source, including a transition from installation quota to a restored
+purchased package. A paid-refusal refresh can also fall back to installation
+quota after package access ends: available capacity clears that refusal, while
+zero availability uses the refreshed source's exhausted or pending message. The
+lookup can update an error only if it still belongs to the refusal that started
+that refusal, preserving errors from newer requests. Its identity remains tracked
+through subsequent accepted focus and periodic quota refreshes, so reserved work
+finishing can clear the pending message or replace it with confirmed exhaustion. Purchased balances use
+package-specific exhausted copy in the banner, with no free monthly renewal or
+email bonus offer. Paid tooltip and accessible balance text likewise omit
+monthly installation-quota descriptions.
+
+Optional page URL, site and client version metadata are omitted when they exceed
+backend field limits, before a new exact request is journaled. Retries preserve
+an existing journal's original request and key. Paid admission exhaustion carries
+a typed paid-quota error through the background to the content shortcut, which
+opens quota UI without changing the composer input. History keeps the older-page
+action available and defers the empty-state message until pagination is exhausted.
 
 ### Local compatibility evidence (2026-12-03)
 

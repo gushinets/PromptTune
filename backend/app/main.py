@@ -13,6 +13,7 @@ from app.middleware.logging import LoggingMiddleware
 from app.middleware.portal_boundary import PortalBoundaryMiddleware
 from app.middleware.request_id import RequestIdMiddleware
 from app.services.errors import (
+    PaidOperationTerminalError,
     UpstreamAuthError,
     UpstreamBadResponseError,
     UpstreamRateLimitError,
@@ -71,9 +72,11 @@ def _upstream_status_code(exc: UpstreamServiceError) -> int:
 @app.exception_handler(UpstreamServiceError)
 async def handle_upstream_error(_: Request, exc: UpstreamServiceError) -> JSONResponse:
     return JSONResponse(
-        status_code=_upstream_status_code(exc),
+        status_code=_upstream_status_code(
+            exc.cause if isinstance(exc, PaidOperationTerminalError) else exc
+        ),
         content={
-            "detail": str(exc),
+            "detail": exc.detail if isinstance(exc, PaidOperationTerminalError) else str(exc),
             "error_code": exc.error_code,
         },
     )

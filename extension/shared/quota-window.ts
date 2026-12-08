@@ -88,6 +88,7 @@ export async function openQuotaWindow(
       changes: result?.changes ?? [],
       goal,
       result_context: result ? { mode: "ai", goal } : undefined,
+      paidReceipt: result?.paid_receipt,
       lastRequestId: result?.request_id ?? null,
       lastRequestContextKey: result ? `ai|${goal}|${original.trim()}` : null,
       lastModel: result?.model ?? null,

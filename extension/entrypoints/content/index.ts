@@ -5,6 +5,8 @@ import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
 import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response-utils";
 import { ApiError } from "@shared/api-client";
+import { getPaidAccessMessage } from "@shared/paid-access-message";
+import { acknowledgePaidResult } from "@shared/paid-result";
 import { throwIfBackgroundFailed, backgroundAccountEpoch } from "@shared/background-error";
 import type { Message } from "@shared/messages";
 import type { ImproveGoal } from "@shared/types";
@@ -15,6 +17,11 @@ function detectAiGoalFromHostname(hostname: string): ImproveGoal {
   if (host === "claude.ai" || host.endsWith(".claude.ai")) return "claude";
   if (host === "perplexity.ai" || host.endsWith(".perplexity.ai")) return "perplexity";
   return "general";
+}
+
+function sameFieldText(actual: string, expected: string): boolean {
+  const normalize = (text: string) => text.replace(/\r\n?/g, "\n");
+  return normalize(actual) === normalize(expected);
 }
 
 async function assertContentAccountEpoch(epoch: string): Promise<void> {
@@ -146,10 +153,27 @@ export default defineContentScript({
             throwIfBackgroundFailed(response);
           } catch (error) {
             if (
+              error instanceof ApiError &&
+              error.status === 403 &&
+              error.code === "paid_admission_refused"
+            ) {
+              try {
+                await assertContentAccountEpoch(backgroundAccountEpoch(response) ?? submittedEpoch);
+              } catch {
+                return;
+              }
+              alert(getPaidAccessMessage());
+              return;
+            }
+            if (
               (error instanceof ApiError
                 ? error.status === 429
                 : /\bAPI 429\b/i.test(String(error))) &&
-              (String(error).toLowerCase().includes("monthly improvement quota exhausted") ||
+              ((error instanceof ApiError && error.quota_source === "paid") ||
+                String(error)
+                  .toLowerCase()
+                  .includes("purchased improvement quota exhausted or reserved") ||
+                String(error).toLowerCase().includes("monthly improvement quota exhausted") ||
                 String(error).toLowerCase().includes("temporarily reserved by pending requests"))
             ) {
               await browser.runtime.sendMessage({
@@ -181,7 +205,24 @@ export default defineContentScript({
                 return true;
               },
             ).catch(() => false);
-            if (inserted) {
+            if (inserted) await new Promise((resolve) => setTimeout(resolve, 0));
+            let retained =
+              inserted &&
+              canInsertIntoField(field) &&
+              sameFieldText(adapter.getText(field), result.improved_text);
+            if (retained) {
+              try {
+                await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);
+              } catch {
+                return;
+              }
+              // Account validation can yield while a controlled editor reconciles.
+              retained =
+                canInsertIntoField(field) &&
+                sameFieldText(adapter.getText(field), result.improved_text);
+            }
+            if (retained) {
+              void acknowledgePaidResult(result, result.account_epoch ?? submittedEpoch);
               void trackEvent(
                 "result_displayed",
                 {

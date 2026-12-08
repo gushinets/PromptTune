@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import {
   getPopupSessionDraft,
+  getPopupPaidHistoryReceipt,
   initializePopupSessionDraft,
   setOptimizerHandoff,
   preferPopupSessionDraft,
@@ -173,7 +174,7 @@ it("does not load unrelated library payloads when saving a draft", async () => {
         .map((key) => [key, state[key as string]]),
     );
   });
-  await expect(setPopupSessionDraft(draft("2"))).resolves.toBeUndefined();
+  await expect(setPopupSessionDraft(draft("2"))).resolves.toBe(true);
   expect(state.optimizer_draft_2).toMatchObject({ original: "prompt" });
 });
 
@@ -371,3 +372,32 @@ it.each(["saved", "legacy"])(
     await expect(getPopupSessionDraft(false)).resolves.toMatchObject({ original: "prompt" });
   },
 );
+
+it("commits a 100000-emoji history draft and retains a reconstructable receipt within budget", async () => {
+  const original = "😀".repeat(100000);
+  const value: PopupSessionDraft = {
+    ...draft("1", original),
+    accountEpoch: "",
+    audienceMode: "ai",
+    improved: "completed",
+    lastRequestId: "operation",
+    lastRequestContextKey: `ai|general|${original}`,
+    paidHistoryDelivery: {
+      requestId: "operation",
+      text: "completed",
+      receipt: {
+        operation_id: "operation",
+        idempotency_key: "key",
+        original_text: original,
+        audience_mode: "ai",
+        goal: "general",
+        status: "succeeded",
+      },
+    },
+  };
+  await expect(setPopupSessionDraft(value)).resolves.toBe(true);
+  expect(bytes(state)).toBeLessThan(1024 * 1024);
+  const stored = JSON.parse(JSON.stringify(state.optimizer_draft_1));
+  expect(await getPopupPaidHistoryReceipt(stored)).toEqual(value.paidHistoryDelivery!.receipt);
+  expect(JSON.stringify(stored.paidHistoryDelivery)).not.toContain("😀");
+});

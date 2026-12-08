@@ -4,12 +4,29 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { ApiError, apiClient } from "@shared/api-client";
+import {
+  compactPopupPaidHistoryDelivery,
+  POPUP_DRAFT_PREFIX,
+  isPopupSessionDraft,
+  type PopupSessionDraft,
+} from "@shared/storage";
 import { FEATURES, LIMITS } from "@shared/constants";
+import { AccountBoundary } from "@shared/account-boundary";
 import { App } from "../entrypoints/popup/App";
+import { createPortPair } from "./port-mock";
+import { en } from "@shared/i18n/en";
+import { ru } from "@shared/i18n/ru";
 
 function flushEffects() {
   return act(async () => {
     await Promise.resolve();
+  });
+}
+
+async function waitForEffects(assertion: () => void) {
+  await vi.waitFor(async () => {
+    await flushEffects();
+    assertion();
   });
 }
 
@@ -23,6 +40,39 @@ function findButton(container: HTMLElement, text: string): HTMLButtonElement {
   }
 
   return match;
+}
+
+async function savedHistoryDraft(): Promise<PopupSessionDraft> {
+  const draft: PopupSessionDraft = {
+    accountEpoch: "",
+    draftSessionId: "saved-history",
+    draftCreatedAt: Date.now(),
+    activeTab: "improve",
+    original: "saved prompt",
+    improved: "saved result",
+    audienceMode: "ai",
+    goal: "general",
+    changes: [],
+    lastRequestId: "saved-op",
+    lastRequestContextKey: "ai|general|saved prompt",
+    lastModel: null,
+    lastLatencyMs: null,
+    attemptN: 0,
+    paidHistoryDelivery: {
+      requestId: "saved-op",
+      text: "saved result",
+      receipt: {
+        operation_id: "saved-op",
+        idempotency_key: "saved-key",
+        original_text: "saved prompt",
+        audience_mode: "ai",
+        goal: "general",
+        status: "succeeded",
+      },
+    },
+  };
+  draft.paidHistoryDelivery = await compactPopupPaidHistoryDelivery(draft);
+  return draft;
 }
 
 function getImproveButton(container: HTMLElement): HTMLButtonElement {
@@ -132,6 +182,1595 @@ describe("App", () => {
     container.remove();
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it.each([false, true])(
+    "registers recovery before window lookup and respects cancellation (cancel=%s)",
+    async (cancel) => {
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await selectMode(container, "content");
+      await act(async () => selectGoal(container, "seo_article"));
+      await setOriginalPrompt(container, "  recover this article  ");
+      await flushEffects();
+
+      const { client, server } = createPortPair();
+      const registrations: unknown[] = [];
+      server.onMessage.addListener((message: unknown) => {
+        registrations.push(message);
+        server.postMessage({
+          ready: true,
+          client_request_id: (message as { client_request_id: string }).client_request_id,
+        });
+      });
+      vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+      let releaseWindow!: () => void;
+      vi.mocked(browser.windows.getCurrent).mockClear();
+      vi.mocked(browser.windows.getCurrent).mockResolvedValue({
+        id: 7,
+        incognito: false,
+        focused: true,
+        alwaysOnTop: false,
+      });
+      vi.mocked(browser.windows.getCurrent).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseWindow = () =>
+              resolve({ id: 7, incognito: false, focused: true, alwaysOnTop: false });
+          }),
+      );
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(browser.windows.getCurrent).toHaveBeenCalledTimes(1);
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "IMPROVE_REQUEST" }),
+      );
+      expect(registrations).toEqual([
+        {
+          client_request_id: expect.any(String),
+          recovery_input: {
+            text: "recover this article",
+            audience_mode: "content",
+            goal: "seo_article",
+            account_epoch: "",
+          },
+        },
+      ]);
+      if (cancel) await act(async () => findButton(container, "Cancel").click());
+      await act(async () => releaseWindow());
+      await flushEffects();
+      if (cancel) {
+        expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: "IMPROVE_REQUEST" }),
+        );
+        const registeredId = (registrations[0] as { client_request_id: string }).client_request_id;
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+          type: "CANCEL_IMPROVE",
+          payload: { client_request_id: registeredId, cancel_paid: true },
+        });
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+          type: "CANCEL_IMPROVE",
+          source_window_id: 7,
+          payload: { client_request_id: registeredId, cancel_paid: true },
+        });
+      } else {
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "IMPROVE_REQUEST",
+            payload: expect.objectContaining({ text: "recover this article" }),
+          }),
+        );
+      }
+    },
+  );
+
+  it.each([
+    "before READY",
+    "before READY continuation",
+    "lost raw acknowledgement",
+    "lost verified acknowledgement",
+  ])("handles owner registration during explicit cancellation: %s", async (timing) => {
+    vi.mocked(browser.windows.getCurrent).mockResolvedValue({
+      id: 7,
+      incognito: false,
+      focused: true,
+      alwaysOnTop: false,
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "captured prompt");
+    const { client, server } = createPortPair();
+    let registration!: { client_request_id: string; recovery_input: { text: string } };
+    server.onMessage.addListener((message) => {
+      registration = message as typeof registration;
+    });
+    vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+    await act(async () => getImproveButton(container).click());
+    expect(registration.recovery_input.text).toBe("captured prompt");
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    const events: string[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type, source_window_id } = message as {
+        type: string;
+        source_window_id?: number;
+      };
+      if (type === "CANCEL_IMPROVE") {
+        expect(
+          (message as { payload: { client_request_id: string } }).payload.client_request_id,
+        ).toBe(registration.client_request_id);
+        events.push(source_window_id === undefined ? "raw abort" : "verified cancel");
+        if (timing === "lost raw acknowledgement" && source_window_id === undefined)
+          throw new Error("message unavailable");
+        if (timing === "lost verified acknowledgement" && source_window_id !== undefined)
+          throw new Error("message unavailable");
+        return { canceled: true };
+      }
+      if (type === "IMPROVE_REQUEST") {
+        events.push("unexpected submission");
+        return { type: "IMPROVE_ERROR", error: { kind: "abort", message: "cancelled" } };
+      }
+      return normal(message);
+    });
+    if (timing !== "before READY continuation") {
+      await act(async () => findButton(container, "Cancel").click());
+      expect(client.disconnect).not.toHaveBeenCalled();
+      await setOriginalPrompt(container, "newer prompt");
+      await act(async () =>
+        server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
+      );
+    } else {
+      client.onMessage.addListener(() => findButton(container, "Cancel").click());
+      await act(async () =>
+        server.postMessage({ ready: true, client_request_id: registration.client_request_id }),
+      );
+    }
+    await flushEffects();
+    expect(events).toEqual(["raw abort", "verified cancel"]);
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".error-toast")).toBeNull();
+    expect(getImproveButton(container).disabled).toBe(false);
+  });
+
+  it("keeps the submitted owner alive until source-verified cancellation finishes", async () => {
+    vi.mocked(browser.windows.getCurrent).mockResolvedValue({
+      id: 7,
+      incognito: false,
+      focused: true,
+      alwaysOnTop: false,
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "captured prompt");
+    const { client, server } = createPortPair();
+    let registeredId!: string;
+    server.onMessage.addListener((message) => {
+      registeredId = (message as { client_request_id: string }).client_request_id;
+      server.postMessage({
+        ready: true,
+        client_request_id: (message as { client_request_id: string }).client_request_id,
+      });
+    });
+    vi.mocked(browser.runtime.connect).mockReturnValueOnce(client);
+    let completeImprove!: (value: unknown) => void;
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type, source_window_id } = message as { type: string; source_window_id?: number };
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          completeImprove = resolve;
+        });
+      if (type === "CANCEL_IMPROVE") {
+        expect(
+          (message as { payload: { client_request_id: string } }).payload.client_request_id,
+        ).toBe(registeredId);
+        if (source_window_id === undefined)
+          completeImprove({
+            type: "IMPROVE_ERROR",
+            error: { kind: "abort", message: "cancelled" },
+          });
+        return { canceled: true };
+      }
+      return normal(message);
+    });
+    await act(async () => getImproveButton(container).click());
+    let releaseWindow!: () => void;
+    vi.mocked(browser.windows.getCurrent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseWindow = () =>
+            resolve({ id: 7, incognito: false, focused: true, alwaysOnTop: false });
+        }),
+    );
+    await act(async () => findButton(container, "Cancel").click());
+    await flushEffects();
+    expect(client.disconnect).not.toHaveBeenCalled();
+    await act(async () => releaseWindow());
+    await flushEffects();
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+      type: "CANCEL_IMPROVE",
+      source_window_id: 7,
+      payload: { client_request_id: registeredId, cancel_paid: true },
+    });
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("describes available paid improvements without free monthly renewal copy", async () => {
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as { type: string }).type === "GET_LIMITS")
+        return {
+          type: "LIMITS_RESULT",
+          payload: {
+            rate_limit: {
+              quota_source: "paid",
+              remaining: 7,
+              total: 10,
+              next_reset_at: "2027-01-01T00:00:00Z",
+              per_day_remaining: 7,
+              per_day_total: 10,
+              per_minute_remaining: 4,
+              per_minute_total: 5,
+            },
+          },
+        };
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await act(async () =>
+      (container.querySelector(".rate-limit-badge") as HTMLButtonElement).focus(),
+    );
+    expect(container.querySelector(".rate-limit-badge")?.textContent).not.toContain("month");
+    const tooltip = container.querySelector(".rate-limit-tooltip");
+    expect(tooltip?.textContent).toContain("7 improvements available.");
+    expect(tooltip?.textContent).not.toMatch(/free|month|renew|2027/i);
+  });
+
+  it.each([
+    { pending: 0, exhausted: true },
+    { pending: 1, exhausted: false },
+    { pending: 1, exhausted: true },
+  ])(
+    "shows purchased balance copy with $pending pending and exhausted=$exhausted",
+    async ({ pending, exhausted }) => {
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "GET_LIMITS")
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: "paid",
+                remaining: 0,
+                total: 10,
+                pending_improvements: pending,
+                exhausted,
+                per_day_remaining: 0,
+                per_day_total: 10,
+                per_minute_remaining: 4,
+                per_minute_total: 5,
+              },
+            },
+          };
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      const banner = container.querySelector(".upgrade-banner");
+      expect(banner?.textContent).toContain(
+        exhausted
+          ? "Your purchased improvements have been used"
+          : "Improvements are still processing",
+      );
+      expect(banner?.textContent).not.toMatch(/free|month|Get 50 more/i);
+      expect(banner?.querySelector(".btn-upgrade")).toBeNull();
+      await act(async () =>
+        (container.querySelector(".rate-limit-badge") as HTMLButtonElement).focus(),
+      );
+      const tooltip = container.querySelector(".rate-limit-tooltip");
+      expect(tooltip?.textContent).toContain("0 improvements available.");
+      expect(tooltip?.textContent).not.toMatch(/free|month|renew/i);
+    },
+  );
+
+  it.each([
+    { pending: 0, exhausted: true },
+    { pending: 1, exhausted: false },
+    { pending: 1, exhausted: true },
+  ])(
+    "refreshes a paid refusal with $pending pending and exhausted=$exhausted",
+    async ({ pending, exhausted }) => {
+      let limits = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const type = (message as { type: string }).type;
+        if (type === "GET_LIMITS") {
+          limits++;
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: "paid",
+                remaining: limits === 1 ? 1 : 0,
+                total: 1,
+                pending_improvements: limits === 1 ? 0 : pending,
+                exhausted: limits > 1 && exhausted,
+                per_day_remaining: limits === 1 ? 1 : 0,
+                per_day_total: 1,
+                per_minute_remaining: 1,
+                per_minute_total: 1,
+              },
+            },
+          };
+        }
+        if (type === "IMPROVE_REQUEST")
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 429,
+              detail: "Purchased improvement quota exhausted or reserved",
+              quota_source: "paid",
+            },
+          };
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      const before = limits;
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(limits).toBeGreaterThan(before);
+      expect(container.textContent).not.toContain("Too many requests. Please try again shortly.");
+      expect(container.querySelector(".error-toast")?.textContent).toContain(
+        exhausted
+          ? "Your purchased improvements have been used"
+          : "Improvements are still processing",
+      );
+      const banner = container.querySelector(".upgrade-banner");
+      expect(banner?.textContent).toContain(
+        exhausted
+          ? "Your purchased improvements have been used"
+          : "Improvements are still processing",
+      );
+      expect(banner?.textContent).not.toMatch(/free|month|Get 50 more/i);
+      expect(banner?.querySelector(".btn-upgrade")).toBeNull();
+      expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("original");
+    },
+  );
+
+  it.each([
+    { source: "paid", exhausted: true, expected: "Your purchased improvements have been used" },
+    { source: "paid", exhausted: false, expected: "Improvements are still processing" },
+    {
+      source: "installation",
+      exhausted: true,
+      expected: "You've used all 1 improvements this month.",
+    },
+  ])(
+    "uses refreshed $source quota copy when preflight returns exhausted=$exhausted",
+    async ({ source, exhausted, expected }) => {
+      let lookups = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "GET_LIMITS") {
+          lookups++;
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: lookups === 1 ? "installation" : source,
+                remaining: 0,
+                total: 1,
+                pending_improvements: lookups === 1 || !exhausted ? 1 : 0,
+                exhausted: lookups > 1 && exhausted,
+                bonus_claimed: true,
+                per_day_remaining: 0,
+                per_day_total: 1,
+                per_minute_remaining: 1,
+                per_minute_total: 1,
+              },
+            },
+          };
+        }
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      expect(getImproveButton(container).disabled).toBe(false);
+      const before = lookups;
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(lookups).toBeGreaterThan(before);
+      expect(container.querySelector(".error-toast")?.textContent).toContain(expected);
+      if (source === "paid") {
+        expect(container.querySelector(".error-toast")?.textContent).not.toContain("month");
+        expect(container.querySelector(".upgrade-banner")?.textContent).toContain(expected);
+      }
+      expect(
+        vi
+          .mocked(browser.runtime.sendMessage)
+          .mock.calls.some(([msg]) => (msg as { type: string }).type === "IMPROVE_REQUEST"),
+      ).toBe(false);
+      expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("original");
+    },
+  );
+
+  it.each([
+    { remaining: 4, pending: 0, exhausted: false, expected: null, verified: true },
+    {
+      remaining: 0,
+      pending: 0,
+      exhausted: true,
+      expected: "You've used all 5 improvements this month.",
+      verified: true,
+    },
+    {
+      remaining: 0,
+      pending: 1,
+      exhausted: false,
+      expected: "Improvements are still processing",
+      verified: true,
+    },
+    {
+      remaining: 4,
+      pending: 0,
+      exhausted: false,
+      expected: "Improvements are still processing",
+      verified: false,
+    },
+  ])(
+    "reconciles a paid refusal with refreshed installation balance $remaining/5 and $pending pending",
+    async ({ remaining, pending, exhausted, expected, verified }) => {
+      let lookups = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const { type } = message as { type: string };
+        if (type === "GET_LIMITS") {
+          lookups++;
+          return {
+            type: "LIMITS_RESULT",
+            payload: {
+              rate_limit: {
+                quota_source: lookups === 1 ? "paid" : "installation",
+                paid_capability_absent: lookups > 1 && verified,
+                remaining: lookups === 1 ? 1 : remaining,
+                total: lookups === 1 ? 1 : 5,
+                pending_improvements: lookups === 1 ? 0 : pending,
+                exhausted: lookups > 1 && exhausted,
+                bonus_claimed: true,
+                per_day_remaining: lookups === 1 ? 1 : remaining,
+                per_day_total: lookups === 1 ? 1 : 5,
+                per_minute_remaining: 1,
+                per_minute_total: 1,
+              },
+            },
+          };
+        }
+        if (type === "IMPROVE_REQUEST")
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 429,
+              detail: "Paid quota exhausted",
+              quota_source: "paid",
+            },
+          };
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      await act(async () => getImproveButton(container).click());
+      await flushEffects();
+      expect(lookups).toBe(2);
+      if (expected)
+        expect(container.querySelector(".error-toast")?.textContent).toContain(expected);
+      else expect(container.querySelector(".error-toast")).toBeNull();
+      expect(container.querySelector(".rate-limit-badge")?.textContent).toContain(`${remaining}/5`);
+      expect(getImproveButton(container).disabled).toBe(remaining === 0 && exhausted);
+      expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("original");
+    },
+  );
+
+  it("retries typed paid admission refusals with the same input and a new request", async () => {
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    const requests: { payload: { client_request_id: string; text: string } }[] = [];
+    let lookups = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type } = message as { type: string };
+      if (type === "GET_LIMITS") lookups++;
+      if (type === "IMPROVE_REQUEST") {
+        requests.push(message as (typeof requests)[number]);
+        if (requests.length === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 403,
+              detail: "The paid package has expired",
+              code: "paid_admission_refused",
+            },
+          };
+        return {
+          type: "IMPROVE_RESULT",
+          payload: { request_id: "retried-free", improved_text: "Recovered result" },
+        };
+      }
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original retained");
+    await act(async () => getImproveButton(container).click());
+    expect(container.querySelector(".error-toast")?.textContent).toContain(
+      en.errorPaidAccessMessage,
+    );
+    expect(container.querySelector(".error-auth")).toBeNull();
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "original retained",
+    );
+    expect(lookups).toBe(2);
+    await act(async () =>
+      (container.querySelector(".error-toast-retry") as HTMLButtonElement).click(),
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.payload.client_request_id).not.toBe(requests[0]!.payload.client_request_id);
+    expect(requests[1]!.payload.text).toBe(requests[0]!.payload.text);
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "Recovered result",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "AUTH_LOGOUT" }),
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "AUTH_LOGIN" }),
+    );
+  });
+
+  it("keeps a newer error when paid admission limit recovery completes", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    let lookups = 0;
+    let requests = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type } = message as { type: string };
+      if (type === "GET_LIMITS" && ++lookups > 1) return pending;
+      if (type === "IMPROVE_REQUEST") {
+        if (++requests === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 403,
+              detail: "The paid package has expired",
+              code: "paid_admission_refused",
+            },
+          };
+        throw new Error("Failed to fetch");
+      }
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original retained");
+    await act(async () => getImproveButton(container).click());
+    await act(async () =>
+      (container.querySelector(".error-toast-retry") as HTMLButtonElement).click(),
+    );
+    expect(container.querySelector(".error-toast")?.textContent).toContain(en.errorNetworkMessage);
+    await act(async () =>
+      release({
+        type: "LIMITS_RESULT",
+        payload: {
+          rate_limit: {
+            quota_source: "installation",
+            remaining: 7,
+            total: 10,
+            per_day_remaining: 7,
+            per_day_total: 10,
+            per_minute_remaining: 4,
+            per_minute_total: 5,
+          },
+        },
+      }),
+    );
+    expect(container.querySelector(".error-toast")?.textContent).toContain(en.errorNetworkMessage);
+    expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("7/10");
+  });
+
+  it("keeps genuine untyped 403 responses as authentication errors", async () => {
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+      (message as { type: string }).type === "IMPROVE_REQUEST"
+        ? { type: "IMPROVE_ERROR", error: { kind: "api", status: 403, detail: "Login is invalid" } }
+        : normal(message),
+    );
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    await act(async () => getImproveButton(container).click());
+    expect(container.querySelector(".error-auth")?.textContent).toContain(en.errorAuthMessage);
+    expect(container.querySelector(".error-toast-retry")).toBeNull();
+  });
+
+  it.each([en, ru])("explains paid admission expiry and retry in each locale", (strings) => {
+    expect(strings.errorPaidAccessMessage).toMatch(/package|пакет/i);
+    expect(strings.errorPaidAccessMessage).toMatch(/try again|повтор/i);
+    expect(strings.errorPaidAccessMessage).not.toMatch(/login|reinstall|логин|переустанов/i);
+  });
+
+  it.each(["paid", "installation"])(
+    "keeps a newer network error when an older paid refusal refresh returns %s quota",
+    async (source) => {
+      let release!: (value: unknown) => void;
+      const gate = new Promise((resolve) => {
+        release = resolve;
+      });
+      let lookups = 0;
+      let requests = 0;
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const { type } = message as { type: string };
+        if (type === "GET_LIMITS" && ++lookups > 1) return gate;
+        if (type === "IMPROVE_REQUEST") {
+          if (++requests === 1)
+            return {
+              type: "IMPROVE_ERROR",
+              error: {
+                kind: "api",
+                status: 429,
+                detail: "Reserved",
+                quota_source: "paid",
+              },
+            };
+          throw new Error("Failed to fetch");
+        }
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      await act(async () => getImproveButton(container).click());
+      await act(async () => getImproveButton(container).click());
+      expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+      await act(async () =>
+        release({
+          type: "LIMITS_RESULT",
+          payload: {
+            rate_limit: {
+              quota_source: source,
+              remaining: 7,
+              total: 10,
+              per_day_remaining: 7,
+              per_day_total: 10,
+              per_minute_remaining: 4,
+              per_minute_total: 5,
+            },
+          },
+        }),
+      );
+      expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+      expect(findButton(container, "Retry")).toBeTruthy();
+      expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("7/10");
+    },
+  );
+
+  it.each([
+    { refresh: "focus", available: true, supersede: false, newerError: false },
+    { refresh: "periodic", available: false, supersede: false, newerError: false },
+    { refresh: "focus", available: true, supersede: true, newerError: false },
+    { refresh: "focus", available: true, supersede: false, newerError: true },
+  ])(
+    "reconciles a pending refusal on $refresh updates (available=$available, supersede=$supersede, newerError=$newerError)",
+    async ({ refresh, available, supersede, newerError }) => {
+      let lookups = 0;
+      let requests = 0;
+      let release!: (value: unknown) => void;
+      const pending = new Promise((resolve) => {
+        release = resolve;
+      });
+      const quota = (remaining: number, exhausted = false) => ({
+        type: "LIMITS_RESULT",
+        payload: {
+          rate_limit: {
+            quota_source: "paid",
+            remaining,
+            total: 1,
+            pending_improvements: remaining ? 0 : 1,
+            exhausted,
+            per_day_remaining: remaining,
+            per_day_total: 1,
+            per_minute_remaining: 1,
+            per_minute_total: 1,
+          },
+        },
+      });
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const { type } = message as { type: string };
+        if (type === "GET_LIMITS") {
+          ++lookups;
+          if (lookups === 1) return quota(1);
+          if (lookups === 2) return supersede ? pending : quota(0);
+          return quota(available ? 1 : 0, !available);
+        }
+        if (type === "IMPROVE_REQUEST") {
+          if (++requests > 1) throw new Error("Failed to fetch");
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 429,
+              detail: "Reserved",
+              quota_source: "paid",
+            },
+          };
+        }
+        return normal(message);
+      });
+      await act(async () => root.render(<App />));
+      await flushEffects();
+      await setOriginalPrompt(container, "original");
+      await act(async () => getImproveButton(container).click());
+      expect(container.querySelector(".error-toast")?.textContent).toContain(
+        "Improvements are still processing",
+      );
+      if (newerError) await act(async () => getImproveButton(container).click());
+      await act(async () => {
+        if (refresh === "focus") window.dispatchEvent(new Event("focus"));
+        else await vi.advanceTimersByTimeAsync(60_000);
+      });
+      if (newerError)
+        expect(container.querySelector(".error-toast")?.textContent).toContain("Connection failed");
+      else if (available) expect(container.querySelector(".error-toast")).toBeNull();
+      else
+        expect(container.querySelector(".error-toast")?.textContent).toContain(
+          "Your purchased improvements have been used",
+        );
+      if (supersede) {
+        await act(async () => release(quota(0)));
+        expect(container.querySelector(".error-toast")).toBeNull();
+        expect(container.querySelector(".rate-limit-badge")?.textContent).toContain("1/1");
+      }
+    },
+  );
+
+  it("restores content without overwriting its saved draft when receipt hashing fails", async () => {
+    const draft = await savedHistoryDraft();
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValue(new Error("digest unavailable"));
+    await act(async () => root.render(<App initialDraft={draft} />));
+    await waitForEffects(() =>
+      expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "saved result",
+      ),
+    );
+    expect(container.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("saved prompt");
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+    const draftWrites = vi
+      .mocked(browser.storage.local.set)
+      .mock.calls.flatMap(([values]) => Object.values(values))
+      .filter((value) => (value as PopupSessionDraft)?.draftSessionId === draft.draftSessionId);
+    expect(draftWrites).toEqual([]);
+  });
+
+  it.each(["navigation", "replacement"])(
+    "does not let a delayed draft restore undo %s",
+    async (action) => {
+      const draft = await savedHistoryDraft();
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      let release!: () => Promise<void>;
+      const digestSpy = vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(
+        (algorithm, data) =>
+          new Promise((resolve) => {
+            release = async () => {
+              const hash = await digest(algorithm, data);
+              digestSpy.mockResolvedValue(hash);
+              resolve(hash);
+            };
+          }),
+      );
+      await act(async () => root.render(<App initialDraft={draft} />));
+      expect(release).toBeTypeOf("function");
+      if (action === "navigation") {
+        await act(async () => findButton(container, "Library").click());
+        const search = container.querySelector<HTMLInputElement>(".search-bar input")!;
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+            search,
+            "keep search",
+          );
+          search.dispatchEvent(new Event("input", { bubbles: true }));
+          search.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      } else {
+        await act(async () =>
+          root.render(
+            <App
+              initialDraft={{
+                ...draft,
+                accountEpoch: "new-owner",
+                original: "new prompt",
+                improved: "new result",
+                paidHistoryDelivery: undefined,
+                lastRequestId: "new-op",
+              }}
+            />,
+          ),
+        );
+        await waitForEffects(() =>
+          expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+            "new result",
+          ),
+        );
+      }
+      await act(async () => release());
+      await flushEffects();
+      if (action === "navigation") {
+        expect(container.querySelector(".tab.active")?.textContent).toContain("Library");
+        expect(container.querySelector<HTMLInputElement>(".search-bar input")?.value).toBe(
+          "keep search",
+        );
+      } else {
+        expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+          "new result",
+        );
+        expect(container.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("new prompt");
+        expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+          expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+        );
+      }
+    },
+  );
+
+  it("blocks paid history until delayed initial draft restoration completes", async () => {
+    let restore!: (value: Record<string, unknown>) => void;
+    const delayed = new Promise<Record<string, unknown>>((resolve) => {
+      restore = resolve;
+    });
+    const get = vi.mocked(browser.storage.local.get).getMockImplementation()!;
+    vi.mocked(browser.storage.local.get).mockImplementation((keys) =>
+      keys === "audience_mode" ? delayed : get(keys),
+    );
+    await mountPaidHistory();
+    const history = findButton(container, "Paid improvement history");
+    expect(history.disabled).toBe(true);
+    await act(async () => history.click());
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "PAID_HISTORY" }),
+    );
+    await act(async () => restore({ audience_mode: "ai" }));
+    expect(findButton(container, "Paid improvement history").disabled).toBe(false);
+    await act(async () => findButton(container, "Paid improvement history").click());
+    await act(async () => findButton(container, "history prompt").click());
+    await waitForEffects(() =>
+      expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "history result",
+      ),
+    );
+  });
+
+  async function mountPaidHistory(reopen?: () => Promise<unknown>) {
+    const saved = {
+      operation_id: "history-op",
+      idempotency_key: "history-key",
+      allowance_id: "old-package",
+      status: "succeeded",
+      original_text: "history prompt",
+      audience_mode: "content",
+      goal: "seo_article",
+      created_at: "2026-12-01T00:00:00Z",
+      finished_at: "2026-12-01T00:10:00Z",
+      expires_at: "2026-12-01T00:15:00Z",
+      result: { request_id: "history-op", improved_text: "history result" },
+    };
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type } = message as { type: string };
+      if (type === "AUTH_STATUS")
+        return { enabled: true, signedIn: true, pending: false, userId: "owner" };
+      if (type === "PAID_HISTORY") return { operations: [saved], account_epoch: "" };
+      if (type === "PAID_REOPEN")
+        return reopen ? reopen() : { operation: saved, account_epoch: "" };
+      return normal(message);
+    });
+    await act(async () =>
+      root.render(
+        <App
+          initialDraft={{
+            accountEpoch: "",
+            activeTab: "improve",
+            original: "fresh prompt B",
+            improved: "",
+            changes: [],
+            goal: "general",
+            goalIsUserSelected: false,
+            audienceMode: "ai",
+            lastRequestId: null,
+            lastRequestContextKey: null,
+            lastModel: null,
+            lastLatencyMs: null,
+            attemptN: 0,
+          }}
+        />,
+      ),
+    );
+    await flushEffects();
+    await act(async () => findButton(container, "Paid improvement history").click());
+    return saved;
+  }
+
+  it("keeps a newer saved draft when a delayed history reopen completes", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const saved = await mountPaidHistory(() => pending);
+    await act(async () => findButton(container, "history prompt").click());
+    await setOriginalPrompt(container, "newer saved draft");
+    await flushEffects();
+    await act(async () => release({ operation: saved, account_epoch: "" }));
+    await flushEffects();
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "newer saved draft",
+    );
+    expect(container.querySelector(".improved-textarea")).toBeNull();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+    const writes = vi.mocked(browser.storage.local.set).mock.calls;
+    expect(writes.some(([value]) => JSON.stringify(value).includes("newer saved draft"))).toBe(
+      true,
+    );
+    expect(JSON.stringify(writes.at(-1))).not.toContain("history result");
+  });
+
+  it("keeps Library search when a delayed history reopen completes after tab navigation", async () => {
+    let release!: (value: unknown) => void;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const saved = await mountPaidHistory(() => pending);
+    await act(async () => findButton(container, "history prompt").click());
+    await act(async () => findButton(container, "Library").click());
+    const search = container.querySelector(".search-bar input") as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        search,
+        "keep my search",
+      );
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      search.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => release({ operation: saved, account_epoch: "" }));
+    await flushEffects();
+    expect(container.querySelector(".tab.active")?.textContent).toContain("Library");
+    expect((container.querySelector(".search-bar input") as HTMLInputElement)?.value).toBe(
+      "keep my search",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+  });
+
+  it.each([false, true])(
+    "settles a delayed Library reopen after search changes=%s",
+    async (changed) => {
+      let release!: (value: unknown) => void;
+      const pending = new Promise((resolve) => {
+        release = resolve;
+      });
+      const saved = await mountPaidHistory(() => pending);
+      vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new ArrayBuffer(32));
+      await act(async () => findButton(container, "Library").click());
+      await act(async () => findButton(container, "history prompt").click());
+      const search = container.querySelector(".search-bar input") as HTMLInputElement;
+      if (changed)
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+            search,
+            "keep my search",
+          );
+          search.dispatchEvent(new Event("input", { bubbles: true }));
+          search.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      await act(async () => release({ operation: saved, account_epoch: "" }));
+      await flushEffects();
+      if (!changed) {
+        await waitForEffects(() =>
+          expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+            "history result",
+          ),
+        );
+        return;
+      }
+      expect(container.querySelector(".tab.active")?.textContent).toContain("Library");
+      expect((container.querySelector(".search-bar input") as HTMLInputElement)?.value).toBe(
+        "keep my search",
+      );
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+      );
+    },
+  );
+
+  it("supersedes a history result still hashing when a newer reopen begins", async () => {
+    let saved: Awaited<ReturnType<typeof mountPaidHistory>>;
+    let calls = 0;
+    saved = await mountPaidHistory(async () =>
+      ++calls === 1 ? { operation: saved, account_epoch: "" } : new Promise(() => {}),
+    );
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    let release!: () => Promise<void>;
+    vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(
+      (algorithm, data) =>
+        new Promise((resolve) => {
+          release = async () => resolve(await digest(algorithm, data));
+        }),
+    );
+    await act(async () => findButton(container, "history prompt").click());
+    expect(release).toBeTypeOf("function");
+    await act(async () => findButton(container, "Paid improvement history").click());
+    await act(async () => findButton(container, "history prompt").click());
+    await act(async () => release());
+    await flushEffects();
+    expect(container.querySelector(".improved-textarea")).toBeNull();
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "fresh prompt B",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+  });
+
+  it("preserves a reopened operation's saved goal across a mode change", async () => {
+    const saved = await mountPaidHistory();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+    await act(async () => findButton(container, "history prompt").click());
+    await waitForEffects(() =>
+      expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "history result",
+      ),
+    );
+    expect(
+      (container.querySelector('input[value="seo_article"]') as HTMLInputElement).checked,
+    ).toBe(true);
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "history result",
+    );
+    await waitForEffects(() =>
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+        type: "ACK_PAID_HISTORY",
+        account_epoch: "",
+        receipt: {
+          operation_id: saved.operation_id,
+          idempotency_key: saved.idempotency_key,
+          original_text: saved.original_text,
+          audience_mode: saved.audience_mode,
+          goal: saved.goal,
+          status: saved.status,
+        },
+      }),
+    );
+  });
+
+  it.each([
+    "matching",
+    "request",
+    "operation",
+    "text",
+    "input",
+    "mode",
+    "goal",
+    "malformed",
+    "owner",
+  ])(
+    "restores only a matching history receipt after a serialized draft transfer: %s",
+    async (variant) => {
+      let serialized = "";
+      vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+        const draft = Object.values(values).find(
+          (value) => (value as { lastRequestId?: string })?.lastRequestId === "history-op",
+        );
+        if (draft) {
+          serialized = JSON.stringify(draft);
+          throw new Error("disk full");
+        }
+      });
+      await mountPaidHistory();
+      await act(async () => findButton(container, "history prompt").click());
+      await flushEffects();
+      const ack = expect.objectContaining({ type: "ACK_PAID_HISTORY" });
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+      await waitForEffects(() => expect(serialized).not.toBe(""));
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await act(async () => root.render(<App initialDraft={JSON.parse(serialized)} />));
+      await flushEffects();
+      expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      vi.mocked(browser.storage.local.set).mockResolvedValue(undefined);
+      const transferred = JSON.parse(serialized);
+      if (variant === "request") transferred.lastRequestId = "other-operation";
+      if (variant === "operation")
+        transferred.paidHistoryDelivery.receipt.operation_id = "other-operation";
+      if (variant === "text") transferred.improved = "other result";
+      if (variant === "input") transferred.original = "other prompt";
+      if (variant === "mode") transferred.audienceMode = "ai";
+      if (variant === "goal") transferred.goal = "general";
+      if (variant === "malformed") transferred.paidHistoryDelivery.receipt.status = "pending";
+      if (variant === "owner") transferred.accountEpoch = "other-owner";
+      await act(async () =>
+        root.render(
+          <AccountBoundary>
+            <App initialDraft={transferred} />
+          </AccountBoundary>,
+        ),
+      );
+      await flushEffects();
+      if (variant === "matching") {
+        await waitForEffects(() => expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack));
+        expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+          "history result",
+        );
+      } else {
+        expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+        if (variant === "owner") expect(container.querySelector(".improved-textarea")).toBeNull();
+      }
+    },
+  );
+
+  it("keeps an edited history draft valid without acknowledging its unmatched pending receipt", async () => {
+    let failWrites = true;
+    let committed: PopupSessionDraft | undefined;
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      const draft = Object.values(values).find(
+        (value) => (value as PopupSessionDraft)?.lastRequestId === "history-op",
+      ) as PopupSessionDraft | undefined;
+      if (!draft) return;
+      if (failWrites) throw new Error("disk full");
+      committed = structuredClone(draft);
+    });
+    await mountPaidHistory();
+    await act(async () => findButton(container, "history prompt").click());
+    await waitForEffects(() =>
+      expect(container.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "history result",
+      ),
+    );
+    const ack = expect.objectContaining({ type: "ACK_PAID_HISTORY" });
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+    failWrites = false;
+    await act(async () => selectGoal(container, "general"));
+    await flushEffects();
+    await waitForEffects(() => expect(committed?.goal).toBe("general"));
+    expect(committed?.improved).toBe("history result");
+    expect(committed?.resultCompletedAt).toBe(Date.parse("2026-12-01T00:10:00Z"));
+    expect(isPopupSessionDraft(committed)).toBe(true);
+    expect(committed?.paidHistoryDelivery).toBeUndefined();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+  });
+
+  it("acknowledges a paid result only after receiving and applying it", async () => {
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    const receipt = {
+      journal_key: "paid_operation_owner_input",
+      idempotency_key: "key",
+      operation_id: "paid-op",
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const { type } = message as { type: string };
+      if (type === "IMPROVE_REQUEST")
+        return {
+          type: "IMPROVE_RESULT",
+          payload: {
+            request_id: "paid-op",
+            improved_text: "accepted paid result",
+            paid_receipt: receipt,
+          },
+        };
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    expect(
+      vi
+        .mocked(browser.runtime.sendMessage)
+        .mock.calls.some(([msg]) => (msg as { type: string }).type === "ACK_PAID_RESULT"),
+    ).toBe(false);
+    await act(async () => getImproveButton(container).click());
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "accepted paid result",
+    );
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+      type: "ACK_PAID_RESULT",
+      account_epoch: "",
+      receipt,
+    });
+  });
+
+  it.each([
+    { source: "result", toolbar: false },
+    { source: "history", toolbar: false },
+    { source: "result", toolbar: true },
+    { source: "history", toolbar: true },
+  ])(
+    "retries a rejected $source ACK after reopening with toolbar=$toolbar",
+    async ({ source, toolbar }) => {
+      let serialized: PopupSessionDraft | undefined;
+      const requestId = source === "history" ? "history-op" : "paid-op";
+      vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+        const draft = Object.values(values).find(
+          (value) => (value as PopupSessionDraft)?.lastRequestId === requestId,
+        ) as PopupSessionDraft | undefined;
+        if (draft) serialized = JSON.parse(JSON.stringify(draft));
+      });
+      if (source === "history") await mountPaidHistory();
+      const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+      let acceptsAck = false;
+      const ackType = source === "history" ? "ACK_PAID_HISTORY" : "ACK_PAID_RESULT";
+      vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        const type = (message as { type: string }).type;
+        if (type === ackType) return { ok: acceptsAck };
+        if (type === "IMPROVE_REQUEST")
+          return {
+            request_id: "paid-op",
+            improved_text: "paid draft result",
+            paid_receipt: {
+              journal_key: "paid_operation_owner_input",
+              idempotency_key: "key",
+              operation_id: "paid-op",
+            },
+          };
+        return normal(message);
+      });
+      if (source === "history") {
+        await act(async () => findButton(container, "history prompt").click());
+      } else {
+        await act(async () => root.render(<App />));
+        await flushEffects();
+        await setOriginalPrompt(container, "original");
+        await act(async () => getImproveButton(container).click());
+      }
+      await waitForEffects(() =>
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ type: ackType }),
+        ),
+      );
+      await act(async () => findButton(container, "Library").click());
+      await waitForEffects(() => expect(serialized?.activeTab).toBe("library"));
+      expect(
+        source === "history" ? serialized?.paidHistoryDelivery : serialized?.paidReceipt,
+      ).toBeDefined();
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      acceptsAck = true;
+      vi.mocked(browser.runtime.sendMessage).mockClear();
+      if (toolbar) {
+        const get = vi.mocked(browser.storage.local.get).getMockImplementation()!;
+        const saved = { ...serialized, updatedAt: Date.now() };
+        vi.mocked(browser.storage.local.get).mockImplementation(async (keys) => {
+          const data = await get(keys);
+          return keys === null
+            ? { ...data, [`${POPUP_DRAFT_PREFIX}${serialized!.draftSessionId}`]: saved }
+            : data;
+        });
+      }
+      vi.mocked(browser.storage.local.set).mockClear();
+      await act(async () =>
+        root.render(
+          toolbar ? (
+            <AccountBoundary>
+              <App />
+            </AccountBoundary>
+          ) : (
+            <App initialDraft={serialized} />
+          ),
+        ),
+      );
+      await waitForEffects(() =>
+        expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ type: ackType }),
+        ),
+      );
+      if (toolbar)
+        expect(
+          vi
+            .mocked(browser.storage.local.set)
+            .mock.calls.flatMap(([values]) => Object.values(values))
+            .filter((value) => (value as PopupSessionDraft)?.lastRequestId === requestId),
+        ).toEqual([]);
+    },
+  );
+
+  it.each(["result", "history"])(
+    "acknowledges %s delivery only after the committed draft write finishes",
+    async (source) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const requestId = source === "history" ? "history-op" : "paid-op";
+      vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+        if (
+          Object.values(values).some(
+            (value) => (value as { lastRequestId?: string })?.lastRequestId === requestId,
+          )
+        )
+          await gate;
+      });
+      if (source === "history") {
+        await mountPaidHistory();
+        await act(async () => findButton(container, "history prompt").click());
+      } else {
+        const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+        vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+          (message as { type: string }).type === "IMPROVE_REQUEST"
+            ? {
+                request_id: "paid-op",
+                improved_text: "paid draft result",
+                paid_receipt: {
+                  journal_key: "paid_operation_owner_input",
+                  idempotency_key: "key",
+                  operation_id: "paid-op",
+                },
+              }
+            : normal(message),
+        );
+        await act(async () => root.render(<App />));
+        await flushEffects();
+        await setOriginalPrompt(container, "original");
+        await act(async () => getImproveButton(container).click());
+      }
+      const ack = expect.objectContaining({
+        type: source === "history" ? "ACK_PAID_HISTORY" : "ACK_PAID_RESULT",
+      });
+      try {
+        expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(ack);
+      } finally {
+        await act(async () => release());
+      }
+      await flushEffects();
+      await waitForEffects(() => expect(browser.runtime.sendMessage).toHaveBeenCalledWith(ack));
+    },
+  );
+
+  it("retains the paid receipt if the popup closes before its draft write finishes", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      if (
+        Object.values(values).some(
+          (value) => (value as { lastRequestId?: string })?.lastRequestId === "paid-op",
+        )
+      )
+        await gate;
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+      (message as { type: string }).type === "IMPROVE_REQUEST"
+        ? {
+            request_id: "paid-op",
+            improved_text: "paid draft result",
+            paid_receipt: {
+              journal_key: "paid_operation_owner_input",
+              idempotency_key: "key",
+              operation_id: "paid-op",
+            },
+          }
+        : normal(message),
+    );
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    await act(async () => getImproveButton(container).click());
+    try {
+      await act(async () => root.unmount());
+      root = createRoot(container);
+    } finally {
+      await act(async () => release());
+    }
+    await flushEffects();
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  });
+
+  it("retains the paid receipt when its committed result draft cannot be saved", async () => {
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      if (
+        Object.values(values).some(
+          (value) => (value as { lastRequestId?: string })?.lastRequestId === "paid-op",
+        )
+      )
+        throw new DOMException("full", "QuotaExceededError");
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+      (message as { type: string }).type === "IMPROVE_REQUEST"
+        ? {
+            request_id: "paid-op",
+            improved_text: "paid draft result",
+            paid_receipt: {
+              journal_key: "paid_operation_owner_input",
+              idempotency_key: "key",
+              operation_id: "paid-op",
+            },
+          }
+        : normal(message),
+    );
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    await act(async () => getImproveButton(container).click());
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "paid draft result",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  });
+
+  it("does not ACK when a transient epoch read silently skips the result draft", async () => {
+    let armed = false;
+    vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+      if (armed && Array.isArray(key) && key.includes("portal_auth_epoch")) {
+        armed = false;
+        throw new Error("transient epoch lookup");
+      }
+      return { installation_id: "install-1", library: [], audience_mode: "ai" };
+    });
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as { type: string }).type !== "IMPROVE_REQUEST") return normal(message);
+      armed = true;
+      return {
+        request_id: "paid-op",
+        improved_text: "paid result without draft",
+        paid_receipt: {
+          journal_key: "paid_operation_owner_input",
+          idempotency_key: "key",
+          operation_id: "paid-op",
+        },
+      };
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original");
+    vi.mocked(browser.storage.local.set).mockClear();
+    await act(async () => getImproveButton(container).click());
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "paid result without draft",
+    );
+    expect(
+      vi
+        .mocked(browser.storage.local.set)
+        .mock.calls.some(([value]) =>
+          Object.values(value).some(
+            (item) => (item as { lastRequestId?: string })?.lastRequestId === "paid-op",
+          ),
+        ),
+    ).toBe(false);
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_RESULT" }),
+    );
+  });
+
+  it("allows an over-limit paid recovery while blocking new oversized input", async () => {
+    let submitted = 0;
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      const msg = message as { type: string; text?: string };
+      if (msg.type === "GET_PROMPT_LIMIT") return { max_chars: 3, fallback: false };
+      if (msg.type === "HAS_PAID_RECOVERY")
+        return { recoverable: msg.text === "old long input", account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST") {
+        submitted++;
+        return {
+          type: "IMPROVE_RESULT",
+          payload: { request_id: "old-paid", improved_text: "recovered result" },
+        };
+      }
+      return normal(message);
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "new long input");
+    expect(getImproveButton(container).disabled).toBe(true);
+    await setOriginalPrompt(container, "old long input");
+    await flushEffects();
+    expect(getImproveButton(container).disabled).toBe(false);
+    await act(async () => getImproveButton(container).click());
+    expect(submitted).toBe(1);
+  });
+
+  it("discards a delayed history reopen once a new improvement has started", async () => {
+    let reopen!: (value: unknown) => void;
+    const delayed = new Promise((resolve) => {
+      reopen = resolve;
+    });
+    const saved = await mountPaidHistory(() => delayed);
+    await act(async () => findButton(container, "history prompt").click());
+    const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    let complete!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) =>
+      (message as { type: string }).type === "IMPROVE_REQUEST"
+        ? new Promise((resolve) => {
+            complete = resolve;
+          })
+        : normal(message),
+    );
+    await act(async () => getImproveButton(container).click());
+    await act(async () => reopen({ operation: saved, account_epoch: "" }));
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "fresh prompt B",
+    );
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "ACK_PAID_HISTORY" }),
+    );
+    await act(async () =>
+      complete({
+        type: "IMPROVE_RESULT",
+        payload: { request_id: "fresh-op", improved_text: "fresh result B" },
+      }),
+    );
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "fresh result B",
+    );
+  });
+
+  it("can replay a paid operation when the package's last unit is already spent", async () => {
+    let submitted = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message: unknown) => {
+      const { type } = message as { type: string };
+      if (type === "GET_LIMITS")
+        return {
+          type: "LIMITS_RESULT",
+          payload: {
+            rate_limit: {
+              quota_source: "paid",
+              remaining: 0,
+              total: 1,
+              exhausted: true,
+              per_minute_remaining: 0,
+              per_minute_total: 1,
+              per_day_remaining: 0,
+              per_day_total: 1,
+            },
+          },
+        };
+      if (type === "IMPROVE_REQUEST") {
+        submitted++;
+        return {
+          type: "IMPROVE_RESULT",
+          payload: { request_id: "paid-op", improved_text: "Recovered paid result" },
+        };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App />));
+    await flushEffects();
+    await setOriginalPrompt(container, "original paid input");
+    expect(getImproveButton(container).disabled).toBe(false);
+    await act(async () => getImproveButton(container).click());
+    expect(submitted).toBe(1);
+    expect((container.querySelector(".improved-textarea") as HTMLTextAreaElement).value).toBe(
+      "Recovered paid result",
+    );
   });
 
   it.each([

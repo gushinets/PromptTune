@@ -15,6 +15,32 @@ import { withPortalAccountLock } from "@shared/portal-session";
 import { LIMITS, STORAGE_KEYS } from "@shared/constants";
 
 describe("storage", () => {
+  it.each([false, true])(
+    "reports whether a result draft was committed (epoch read succeeds=%s)",
+    async (succeeds) => {
+      vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+        if (!succeeds && Array.isArray(key) && key.includes("portal_auth_epoch"))
+          throw new Error("transient read failure");
+        return {};
+      });
+      const written = await setPopupSessionDraft({
+        accountEpoch: "",
+        draftSessionId: "paid-draft",
+        activeTab: "improve",
+        original: "original",
+        improved: "paid result",
+        changes: [],
+        goal: "general",
+        lastRequestId: "paid-op",
+        lastRequestContextKey: null,
+        lastModel: null,
+        lastLatencyMs: null,
+        attemptN: 1,
+      });
+      expect(written).toBe(succeeds);
+      if (!succeeds) expect(browser.storage.local.set).not.toHaveBeenCalled();
+    },
+  );
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(browser.storage.local.set).mockResolvedValue(undefined);

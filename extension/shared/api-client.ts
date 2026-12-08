@@ -1,4 +1,7 @@
 import { portalHeaders } from "./portal-session";
+import { paidImprovements } from "./paid-improvements";
+import { ApiError } from "./api-error";
+export { ApiError } from "./api-error";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
   API_BASE_URL,
@@ -15,19 +18,6 @@ import type {
   SavePromptResponse,
 } from "./types";
 import type { AnalyticsEventOut } from "./analytics-types";
-
-export class ApiError extends Error {
-  readonly status: number;
-  readonly detail: string;
-
-  constructor(status: number, detail: string) {
-    const safeDetail = detail.trim() || "Request failed";
-    super(`API ${status}: ${safeDetail}`);
-    this.name = "ApiError";
-    this.status = status;
-    this.detail = safeDetail;
-  }
-}
 
 function extractErrorDetail(raw: string, fallback: string): string {
   const text = raw.trim();
@@ -189,6 +179,7 @@ export const apiClient = {
     req: ImproveRequest,
     signal?: AbortSignal,
     expectedEpoch?: string,
+    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
   ): Promise<ImproveResponse> {
     signal?.throwIfAborted();
     if (BACKEND_MODE === "n8n") {
@@ -196,9 +187,33 @@ export const apiClient = {
     }
     await apiClient.promptInputLimit();
     signal?.throwIfAborted();
-    apiClient.validateImproveInput(req.text);
+    const request = { ...req };
+    for (const [field, limit] of [
+      ["page_url", 2048],
+      ["site", 128],
+      ["client_version", 64],
+    ] as const) {
+      const value = request[field];
+      if (value !== undefined && (typeof value !== "string" || Array.from(value).length > limit))
+        delete request[field];
+    }
     try {
-      return await post<ImproveRequest, ImproveResponse>("/v1/improve", req, signal, expectedEpoch);
+      const paid =
+        options.allowPaid === false
+          ? null
+          : await paidImprovements.improve(request, signal, expectedEpoch, () =>
+              apiClient.validateImproveInput(req.text),
+            );
+      if (paid) return paid;
+      apiClient.validateImproveInput(req.text);
+      await options.beforeInstallation?.();
+      signal?.throwIfAborted();
+      return await post<ImproveRequest, ImproveResponse>(
+        "/v1/improve",
+        request,
+        signal,
+        expectedEpoch,
+      );
     } catch (error) {
       rememberInputLengthError(error);
       throw error;
@@ -234,7 +249,10 @@ export const apiClient = {
     );
   },
 
-  limits(installation_id: string): Promise<RateLimitInfo> {
+  async limits(
+    installation_id: string,
+    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
+  ): Promise<RateLimitInfo> {
     if (BACKEND_MODE !== "fastapi") {
       return Promise.resolve({
         per_minute_remaining: 0,
@@ -244,6 +262,9 @@ export const apiClient = {
       });
     }
 
+    const paid = options.allowPaid === false ? null : await paidImprovements.limits();
+    if (paid) return paid;
+    await options.beforeInstallation?.();
     return get("/v1/limits", { installation_id });
   },
 
