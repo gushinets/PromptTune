@@ -942,7 +942,9 @@ export default defineBackground(() => {
                   msg.payload.analytics_context?.source ?? "background",
                 );
                 await enqueueEvent(apiErrorEvent);
-                await flushAnalytics();
+                void flushAnalytics().catch((analyticsError) => {
+                  console.warn("Analytics failed during api_error tracking", analyticsError);
+                });
               } catch (analyticsError) {
                 console.warn("Analytics failed during api_error tracking", analyticsError);
               }
