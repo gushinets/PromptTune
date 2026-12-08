@@ -12,7 +12,7 @@ def test_clean_env_value_strips_inline_comments():
     "change",
     [
         {"portal_backend_service_key": "f" * 64},
-        {"portal_backend_permissions": "usage:read"},
+        {"portal_backend_permissions": "usage:write"},
         {"portal_backend_service_key": None},
         {"portal_backend_service_key": "invalid key"},
         {"portal_paid_access_enabled": True, "portal_backend_permissions": "manifest:read"},
@@ -317,3 +317,30 @@ def test_portal_identity_scope_rejects_over_database_column_limit(monkeypatch, f
     setattr(config, field, "s" * 129)
     with pytest.raises(ValueError, match=field.upper()):
         config.validate()
+
+
+def test_usage_read_permission_is_supported(monkeypatch):
+    config = _local_portal(monkeypatch)
+    config.portal_backend_service_key = "r" * 64
+    config.portal_backend_permissions = "usage:read"
+    config.validate()
+
+
+def test_exhaustion_delivery_requires_configured_portal(monkeypatch):
+    config = BotConfig.from_env()
+    config.portal_exhaustion_delivery_enabled = True
+    for field in (
+        "portal_api_url",
+        "portal_service_key",
+        "portal_consumer_id",
+        "portal_tenant_id",
+        "portal_region",
+    ):
+        setattr(config, field, None)
+    with pytest.raises(ValueError, match="Exhaustion delivery requires configured Portal"):
+        config.validate()
+
+
+def test_exhaustion_delivery_setting_loads_from_environment(monkeypatch):
+    monkeypatch.setenv("PORTAL_EXHAUSTION_DELIVERY_ENABLED", "true")
+    assert BotConfig.from_env().portal_exhaustion_delivery_enabled is True

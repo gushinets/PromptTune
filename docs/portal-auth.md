@@ -452,7 +452,116 @@ a typed paid-quota error through the background to the content shortcut, which
 opens quota UI without changing the composer input. History keeps the older-page
 action available and defers the empty-state message until pagination is exhausted.
 
-### Local compatibility evidence (2026-12-03)
+### Usage readback and exhaustion delivery (DEV-958)
+
+Apply migration `012` before running this backend version. It creates
+`allowance_exhaustion_outbox` without rewriting purchased usage or results.
+Downgrade refuses any retained event, including delivered history. Existing
+historical counters remain readable; migration does not fabricate exhaustion
+events for improvements completed before its installation.
+
+Add `usage:read` to `PORTAL_BACKEND_PERMISSIONS`. Portal calls
+`GET /internal/v1/usage/{user_id}?tenant_id=anytoolai&region=ru&allowance_id=<uuid>`
+with its reverse service Bearer. Repeat `allowance_id` for 1–100 distinct,
+canonical UUIDs. Tenant and region must each appear exactly once. The existing
+reverse-key rotation, scope checks, browser refusal and no-store policy apply.
+No current user session, grant or snapshot refresh is required to read history.
+
+V1 returns `schema_version`, `tenant_id`, `region`, `user_id` and ordered `items`.
+Each observed item contains `allowance_id`, `status=observed`, `product_id`,
+`metric_key`, `unit`, purchased `quantity`, `successful_used`, `reserved`,
+`remaining`, `available` and UTC `read_at`. All rows and read time come from one
+PostgreSQL statement. `remaining=max(quantity-successful_used,0)` and
+`available=max(quantity-successful_used-reserved,0)`: 10 purchased, 3 successful
+and 2 reserved gives 7 remaining and 5 available. A reserved last unit gives
+remaining 1, available 0, rather than final exhaustion. Releasing it restores
+availability without changing successes. Successful usage comes from the retained
+ledger; active reservations are pending operations whose `expires_at` is strictly
+later than the same statement's read time. Expired leases do not reduce available
+capacity, even before paid-operation recovery updates the stored bucket. Usage GET itself
+never creates buckets, recovers leases, refreshes authority or writes counters.
+
+Unknown and foreign packages return exactly `{allowance_id, status: "unobserved"}`.
+Storage failure returns `503` with `detail.code=usage_unavailable`. This is also
+the fail-closed response for incoherent retained counters, including a quantity
+reduction below successes plus reservations: Portal's V1 consumer rejects such
+an observed row. The backend does not invent a larger purchased quantity or
+hide committed usage; repair authority/issue a new allowance at the Portal.
+An observed zero has the complete tuple/counters/read time and is distinct from
+both refusal states. Each historical allowance remains separate from a new one.
+
+The final successful debit writes the immutable V1 event in the same transaction
+as the result and counters. Uniqueness is scoped consumer/tenant/region/user/
+allowance/event type. Reservations, cancellation, provider failure, lease expiry
+and new allowance admission do not create events. Replaying a completed operation
+cannot create another debit or notification. A quantity reduction that already
+puts usage at/above quantity is not a successful debit crossing and emits no hint.
+
+For an already installed Portal consumer, enable delivery in this order:
+
+1. Keep PromptTune's `PORTAL_EXHAUSTION_DELIVERY_ENABLED=false` during the change;
+   exhaustion events continue accumulating durably.
+2. Add `allowance-exhaustion:write` to the consumer registration for the existing
+   `PORTAL_SERVICE_KEY`, and raise `consumer_policy_revision` above the **installed**
+   revision for that consumer/tenant/region (for example, installed 2 → configured 3).
+   Permissions participate in `BackendConsumer.policy_digest`. Changing them at
+   the same revision causes `install_policy` to reject the conflicting digest;
+   Portal's startup calls `initialize_backend_consumers` and fails rather than
+   accepting that configuration. A lower revision is also rejected.
+3. Perform a coordinated Portal cutover: stop/drain API replicas and workers using
+   the old registration, apply the same complete consumer configuration and new
+   revision to every Portal API and worker process, then start them. Verify that
+   policy installation and API/worker startup succeed before proceeding. Do not
+   leave old-policy processes running alongside the new policy; their current-policy
+   checks reject the mismatch. Sign in again for delegated sessions at the new
+   policy revision as described above.
+4. Only after Portal is healthy with the new policy, set PromptTune's
+   `PORTAL_EXHAUSTION_DELIVERY_ENABLED=true` and restart its API processes.
+
+The existing validated `PORTAL_API_URL` and configured
+consumer/tenant/region select its destination and rows. Events accumulate durably
+even while delivery is disabled. Each API process runs one sequential dispatcher;
+its TLS configuration and HTTP pool initialize before API startup succeeds.
+An invalid CA file fails startup instead of leaving delivery silently stopped.
+Shutdown cancels and awaits the worker before closing its HTTP pool.
+PostgreSQL `SKIP LOCKED` and 30-second claim leases coordinate multiple instances.
+No database connection or transaction is held during the POST to
+`/internal/v1/allowance-exhaustions`. HTTP has a two-second transport timeout and
+a three-second total attempt bound; it neither follows redirects nor reads
+response bodies. Proxy credentials are disabled; explicit TLS trust follows the
+snapshot client. Only 204 acknowledges a live claim. A crash or lost acknowledgment
+redelivers the original payload, including `occurred_at`, after lease expiry.
+
+Transport failures, 429 and 5xx retry after 5, 10, 20, 40, 80, 160, then 300 seconds.
+Other statuses park the row for configuration/contract repair. Inspect `id`,
+`state`, `attempt_count`, `next_attempt_at`, `lease_until`, `last_error` and
+`delivered_at`; diagnostics contain only safe classifications, never response
+bodies or keys. After repair, an operator can retry a selected parked event
+without changing its payload:
+
+```sql
+UPDATE allowance_exhaustion_outbox
+SET state = 'pending', next_attempt_at = clock_timestamp(),
+    claim_token = NULL, lease_until = NULL, last_error = NULL
+WHERE id = '<reviewed-event-id>' AND consumer_id = 'prompt-optimizer'
+  AND tenant_id = 'anytoolai' AND region = 'ru' AND state = 'parked';
+```
+
+Compatibility tests run the actual Portal `PlatformKernelClient.fetch_usage`
+and `AllowanceExhaustion` DTO from revision
+`bfabca05e8078932237f4fb22373d072bfc4f05f` in a separate interpreter. Set
+`PORTAL_CONTRACT_REPO` to that checkout and optionally `PORTAL_CONTRACT_PYTHON`
+to its Python executable. They feed producer responses/events through the
+independent consumer parser using a synthetic HTTP transport and isolated test
+configuration. This verifies payload compatibility, not a deployed Portal
+registration or a live exhaustion reconciliation transaction.
+
+Local verification on 2026-12-08: the complete backend suite passed **631 tests**
+with disposable PostgreSQL/Redis and both actual Portal consumer checks enabled.
+Ruff check/format passed. Online upgrade through `012`, execution of the generated
+offline `012 → 011 → 012` SQL and the retained-event downgrade guard passed.
+
+### Earlier manifest compatibility evidence (2026-12-03)
 
 The actual Portal V1 manifest client from revision
 `bfabca05e8078932237f4fb22373d072bfc4f05f` read this producer over TCP and passed
@@ -512,7 +621,16 @@ The browser exchange deadline is 28 seconds. Backend response waiting is indepen
 
 Chrome can keep the interactive native window open beyond PKCE validity. Sign-in remains pending until that native flow and cleanup settle; close an abandoned/expired window before retrying. The next click creates fresh state/verifier. Browser restart clears the extension session and requires login again.
 
-Run Uvicorn with `--no-access-log`; the application logger records paths without queries. Preserve Caddy callback redaction in global runtime and site access logs. Do not log request bodies, authorization headers, callback values or response Location.
+Run Uvicorn with `--no-access-log`; the application logger records paths without queries
+and replaces usage owner paths with `/internal/v1/usage/{user_id}` on success and
+error paths. Caddy's global runtime and site access encoders omit `request.uri`
+entirely: paths can carry account UUIDs and queries can associate allowance UUIDs
+with them. Method, status and timing remain logged; response `Location` is omitted.
+Keep these filters in the actual serving proxy, including a shared external Caddy
+when this repository's Caddy is disabled. Do not log request bodies, authorization
+headers or callback values. `CADDY_TEST_IMAGE=caddy:2-alpine pytest tests/test_caddy_logging.py`
+exercises the production encoders in disposable containers; both backend CI workflows
+enable it.
 
 ## Account custody and storage
 

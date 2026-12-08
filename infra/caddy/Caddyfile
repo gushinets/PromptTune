@@ -4,10 +4,8 @@
 		format filter {
 			wrap console
 			fields {
-				request>uri query {
-					replace code REDACTED
-					replace state REDACTED
-				}
+				# URI can contain account IDs, allowance IDs and callback credentials.
+				request>uri delete
 				resp_headers>Location delete
 			}
 		}
@@ -29,10 +27,8 @@ api.anytoolai.store {
 		format filter {
 			wrap console
 			fields {
-				request>uri query {
-					replace code REDACTED
-					replace state REDACTED
-				}
+				# Keep method/status/timing, but never persist identifying URIs.
+				request>uri delete
 				resp_headers>Location delete
 			}
 		}

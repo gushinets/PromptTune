@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,11 +7,12 @@ from starlette.types import ASGIApp
 
 from app.api.router import api_router
 from app.config import settings
-from app.db.session import engine
+from app.db.session import async_session_factory, engine
 from app.logging_config import setup_logging
 from app.middleware.logging import LoggingMiddleware
 from app.middleware.portal_boundary import PortalBoundaryMiddleware
 from app.middleware.request_id import RequestIdMiddleware
+from app.services.allowance_exhaustions import exhaustion_dispatcher_lifespan
 from app.services.errors import (
     PaidOperationTerminalError,
     UpstreamAuthError,
@@ -28,10 +29,16 @@ async def lifespan(app: FastAPI):
     # Startup
     setup_logging()
     setup_file_logging()
-    yield
-    # Shutdown
-    await close_litellm_http_clients()
-    await engine.dispose()
+    try:
+        async with AsyncExitStack() as resources:
+            if settings.portal_exhaustion_delivery_enabled:
+                await resources.enter_async_context(
+                    exhaustion_dispatcher_lifespan(async_session_factory)
+                )
+            yield
+    finally:
+        await close_litellm_http_clients()
+        await engine.dispose()
 
 
 class PromptTuneApp(FastAPI):

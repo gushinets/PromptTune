@@ -17,6 +17,7 @@ from app.services.portal_access import (
 )
 from app.services.portal_capabilities import capability_manifest
 from app.services.portal_contracts import decode_contract_json
+from app.services.portal_usage import UsageQuery, read_usage
 
 router = APIRouter(prefix="/internal/v1", tags=["portal-internal"])
 
@@ -49,6 +50,23 @@ def require_portal_service(request: Request, permission: str) -> None:
 def require_scope(tenant_id: str, region: str) -> None:
     if tenant_id != settings.portal_tenant_id or region != settings.portal_region:
         raise HTTPException(403, "Service scope denied")
+
+
+@router.get("/usage/{user_id}")
+async def usage(user_id: str, request: Request, db: AsyncSession = Depends(get_db)):
+    require_portal_service(request, "usage:read")
+    if any(len(request.query_params.getlist(key)) != 1 for key in ("tenant_id", "region")):
+        raise HTTPException(422, "Exactly one tenant_id and region are required")
+    try:
+        query = UsageQuery.model_validate(
+            {"user_id": user_id, "allowance_ids": request.query_params.getlist("allowance_id")}
+        )
+    except ValidationError:
+        raise HTTPException(
+            422, "Expected 1–100 distinct canonical allowance UUIDs and user UUID"
+        ) from None
+    require_scope(request.query_params["tenant_id"], request.query_params["region"])
+    return await read_usage(db, query.user_id, query.allowance_ids)
 
 
 @router.get("/capability-manifest")

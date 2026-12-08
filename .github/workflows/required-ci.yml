@@ -107,6 +107,7 @@ jobs:
       REDIS_URL: redis://localhost:6379/0
       QUOTA_TEST_DATABASE_URL: postgresql+asyncpg://prompttune:prompttune@localhost:5432/prompttune_test
       ABUSE_TEST_REDIS_URL: redis://localhost:6379/1
+      CADDY_TEST_IMAGE: caddy:2-alpine
 
     steps:
       - uses: actions/checkout@v4
@@ -119,6 +120,7 @@ jobs:
 
       - run: pip install -e ".[dev]"
       - run: alembic upgrade head
+      - run: docker pull "$CADDY_TEST_IMAGE"
       - run: pytest -q
 
   extension-lint-build-test:
