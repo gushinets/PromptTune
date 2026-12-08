@@ -67,6 +67,9 @@ it.each([
   );
   expect(limits).toHaveBeenCalledWith(expect.any(String), {
     allowPaid: context.window !== undefined && !context.installationOnly,
+    ...(context.window !== undefined && !context.installationOnly
+      ? { beforeInstallation: expect.any(Function) }
+      : {}),
   });
   expect(response).toMatchObject({
     type: "LIMITS_RESULT",

@@ -845,7 +845,7 @@ export default defineBackground(() => {
           }
           controller.signal.throwIfAborted();
 
-          await registerInstallation();
+          if (!allowPaid) await registerInstallation();
           const installationId = await getInstallationId();
           const trimmed = msg.payload.text.trim();
 
@@ -906,7 +906,7 @@ export default defineBackground(() => {
               },
               controller.signal,
               typeof authEpoch === "string" ? authEpoch : "",
-              { allowPaid },
+              { allowPaid, ...(allowPaid ? { beforeInstallation: registerInstallation } : {}) },
             );
 
             controller.signal.throwIfAborted();
@@ -1006,11 +1006,14 @@ export default defineBackground(() => {
       case "GET_LIMITS": {
         try {
           await preparePortalView();
-          await registerInstallation();
-          const installationId = await getInstallationId();
           const allowPaid =
             msg.installation_only !== true && (await allowsPaidWork(sender, msg.source_window_id));
-          const rate_limit = await apiClient.limits(installationId, { allowPaid });
+          if (!allowPaid) await registerInstallation();
+          const installationId = await getInstallationId();
+          const rate_limit = await apiClient.limits(installationId, {
+            allowPaid,
+            ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
+          });
           return {
             type: "LIMITS_RESULT",
             payload: {

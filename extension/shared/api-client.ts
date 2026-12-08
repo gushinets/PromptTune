@@ -179,7 +179,7 @@ export const apiClient = {
     req: ImproveRequest,
     signal?: AbortSignal,
     expectedEpoch?: string,
-    options: { allowPaid?: boolean } = {},
+    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
   ): Promise<ImproveResponse> {
     signal?.throwIfAborted();
     if (BACKEND_MODE === "n8n") {
@@ -206,6 +206,8 @@ export const apiClient = {
             );
       if (paid) return paid;
       apiClient.validateImproveInput(req.text);
+      await options.beforeInstallation?.();
+      signal?.throwIfAborted();
       return await post<ImproveRequest, ImproveResponse>(
         "/v1/improve",
         request,
@@ -249,7 +251,7 @@ export const apiClient = {
 
   async limits(
     installation_id: string,
-    options: { allowPaid?: boolean } = {},
+    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
   ): Promise<RateLimitInfo> {
     if (BACKEND_MODE !== "fastapi") {
       return Promise.resolve({
@@ -261,7 +263,9 @@ export const apiClient = {
     }
 
     const paid = options.allowPaid === false ? null : await paidImprovements.limits();
-    return paid ?? get("/v1/limits", { installation_id });
+    if (paid) return paid;
+    await options.beforeInstallation?.();
+    return get("/v1/limits", { installation_id });
   },
 
   requestEmailBonus(installation_id: string, email: string): Promise<{ sent: boolean }> {
