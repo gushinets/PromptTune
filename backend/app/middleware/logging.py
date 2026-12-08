@@ -11,6 +11,9 @@ logger = logging.getLogger("prompttune.access")
 class LoggingMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         start = time.monotonic()
+        path = request.url.path
+        if path.startswith("/internal/v1/usage/"):
+            path = "/internal/v1/usage/{user_id}"
         request_id = getattr(request.state, "request_id", "-")
         status_code = 500
         try:
@@ -21,7 +24,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
             logger.exception(
                 "%s %s %s req_id=%s",
                 request.method,
-                request.url.path,
+                path,
                 "unhandled_error",
                 request_id,
             )
@@ -31,7 +34,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
             logger.info(
                 "%s %s %s %dms req_id=%s",
                 request.method,
-                request.url.path,
+                path,
                 status_code,
                 latency_ms,
                 request_id,

@@ -602,7 +602,16 @@ The browser exchange deadline is 28 seconds. Backend response waiting is indepen
 
 Chrome can keep the interactive native window open beyond PKCE validity. Sign-in remains pending until that native flow and cleanup settle; close an abandoned/expired window before retrying. The next click creates fresh state/verifier. Browser restart clears the extension session and requires login again.
 
-Run Uvicorn with `--no-access-log`; the application logger records paths without queries. Preserve Caddy callback redaction in global runtime and site access logs. Do not log request bodies, authorization headers, callback values or response Location.
+Run Uvicorn with `--no-access-log`; the application logger records paths without queries
+and replaces usage owner paths with `/internal/v1/usage/{user_id}` on success and
+error paths. Caddy's global runtime and site access encoders omit `request.uri`
+entirely: paths can carry account UUIDs and queries can associate allowance UUIDs
+with them. Method, status and timing remain logged; response `Location` is omitted.
+Keep these filters in the actual serving proxy, including a shared external Caddy
+when this repository's Caddy is disabled. Do not log request bodies, authorization
+headers or callback values. `CADDY_TEST_IMAGE=caddy:2-alpine pytest tests/test_caddy_logging.py`
+exercises the production encoders in disposable containers; both backend CI workflows
+enable it.
 
 ## Account custody and storage
 
