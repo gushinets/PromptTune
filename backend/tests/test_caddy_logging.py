@@ -20,11 +20,32 @@ def docker(*args):
     return result.stdout.strip()
 
 
-@pytest.mark.parametrize("upstream_error", [False, True])
-def test_caddy_omits_identifying_uri_from_access_and_error_logs(tmp_path, upstream_error):
+@pytest.mark.parametrize(
+    "upstream_error,initial_reset", [(False, False), (True, False), (True, True)]
+)
+def test_caddy_omits_identifying_uri_from_access_and_error_logs(
+    tmp_path,
+    monkeypatch,
+    upstream_error,
+    initial_reset,
+):
     image = os.getenv("CADDY_TEST_IMAGE")
     if not image:
         pytest.skip("CADDY_TEST_IMAGE required for actual Caddy log encoding tests")
+    if initial_reset:
+        # Docker can accept a connection before Caddy has bound its listener.
+        # Reproduce the CI reset once, then use real HTTP for all subsequent I/O.
+        get = httpx.Client.get
+        reset_pending = True
+
+        def reset_once(client, *args, **kwargs):
+            nonlocal reset_pending
+            if reset_pending:
+                reset_pending = False
+                raise httpx.ReadError("Connection reset by peer during container startup")
+            return get(client, *args, **kwargs)
+
+        monkeypatch.setattr(httpx.Client, "get", reset_once)
     caddy_dir = Path(__file__).resolve().parents[2] / "infra/caddy"
     config = json.loads(
         docker(
@@ -100,7 +121,9 @@ def test_caddy_omits_identifying_uri_from_access_and_error_logs(tmp_path, upstre
                         headers={"Host": "api.anytoolai.store"},
                     )
                     break
-                except httpx.ConnectError:
+                except httpx.TransportError:
+                    # The published port can briefly refuse, reset or time out
+                    # before Caddy is ready. Retry only inside this startup bound.
                     assert time.monotonic() < deadline, docker("logs", container)
                     time.sleep(0.05)
         assert response.status_code == (502 if upstream_error else 200)
