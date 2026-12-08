@@ -21,6 +21,7 @@ from app.api.validation import validate_improve_text_length
 from app.config import settings
 from app.db.models import PaidAllowance, PaidImprovement
 from app.goals import normalize_goal_selection
+from app.services import allowance_exhaustions
 from app.services.errors import PaidOperationTerminalError, UpstreamBadResponseError
 from app.services.llm import improve_text
 from app.services.portal_access import PortalAccessService, check_authority_deadlines
@@ -304,7 +305,10 @@ class PaidImprovementService:
             if operation.status == "pending":
                 bucket.reserved -= 1
                 if status == "succeeded":
+                    consumed_before = bucket.consumed
                     bucket.consumed += 1
+                    if consumed_before < bucket.quantity <= bucket.consumed:
+                        await allowance_exhaustions.enqueue_exhaustion(self.db, bucket, now)
                     result["rate_limit"] = self._limits(
                         bucket.quantity, bucket.consumed, bucket.reserved
                     ).model_dump(mode="json")

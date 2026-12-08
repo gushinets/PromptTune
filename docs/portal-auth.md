@@ -452,7 +452,92 @@ a typed paid-quota error through the background to the content shortcut, which
 opens quota UI without changing the composer input. History keeps the older-page
 action available and defers the empty-state message until pagination is exhausted.
 
-### Local compatibility evidence (2026-12-03)
+### Usage readback and exhaustion delivery (DEV-958)
+
+Apply migration `012` before running this backend version. It creates
+`allowance_exhaustion_outbox` without rewriting purchased usage or results.
+Downgrade refuses any retained event, including delivered history. Existing
+historical counters remain readable; migration does not fabricate exhaustion
+events for improvements completed before its installation.
+
+Add `usage:read` to `PORTAL_BACKEND_PERMISSIONS`. Portal calls
+`GET /internal/v1/usage/{user_id}?tenant_id=anytoolai&region=ru&allowance_id=<uuid>`
+with its reverse service Bearer. Repeat `allowance_id` for 1–100 distinct,
+canonical UUIDs. Tenant and region must each appear exactly once. The existing
+reverse-key rotation, scope checks, browser refusal and no-store policy apply.
+No current user session, grant or snapshot refresh is required to read history.
+
+V1 returns `schema_version`, `tenant_id`, `region`, `user_id` and ordered `items`.
+Each observed item contains `allowance_id`, `status=observed`, `product_id`,
+`metric_key`, `unit`, purchased `quantity`, `successful_used`, `reserved`,
+`remaining`, `available` and UTC `read_at`. All rows and read time come from one
+PostgreSQL statement. `remaining=max(quantity-successful_used,0)` and
+`available=max(quantity-successful_used-reserved,0)`: 10 purchased, 3 successful
+and 2 reserved gives 7 remaining and 5 available. A reserved last unit gives
+remaining 1, available 0, rather than final exhaustion. Releasing it restores
+availability without changing successes. These are retained ledger counters;
+existing paid-operation recovery releases expired reservations. Usage GET itself
+never creates buckets, recovers leases, refreshes authority or writes counters.
+
+Unknown and foreign packages return exactly `{allowance_id, status: "unobserved"}`.
+Storage failure returns `503` with `detail.code=usage_unavailable`. This is also
+the fail-closed response for incoherent retained counters, including a quantity
+reduction below successes plus reservations: Portal's V1 consumer rejects such
+an observed row. The backend does not invent a larger purchased quantity or
+hide committed usage; repair authority/issue a new allowance at the Portal.
+An observed zero has the complete tuple/counters/read time and is distinct from
+both refusal states. Each historical allowance remains separate from a new one.
+
+The final successful debit writes the immutable V1 event in the same transaction
+as the result and counters. Uniqueness is scoped consumer/tenant/region/user/
+allowance/event type. Reservations, cancellation, provider failure, lease expiry
+and new allowance admission do not create events. Replaying a completed operation
+cannot create another debit or notification. A quantity reduction that already
+puts usage at/above quantity is not a successful debit crossing and emits no hint.
+
+Enable delivery with `PORTAL_EXHAUSTION_DELIVERY_ENABLED=true` after adding
+`allowance-exhaustion:write` to the backend's existing `PORTAL_SERVICE_KEY`
+registration at Portal. The existing validated `PORTAL_API_URL` and configured
+consumer/tenant/region select its destination and rows. Events accumulate durably
+even while delivery is disabled. Each API process runs one sequential dispatcher;
+PostgreSQL `SKIP LOCKED` and 30-second claim leases coordinate multiple instances.
+No database connection or transaction is held during the POST to
+`/internal/v1/allowance-exhaustions`. HTTP has a two-second transport timeout and
+a three-second total attempt bound; it neither follows redirects nor reads
+response bodies. Proxy credentials are disabled; explicit TLS trust follows the
+snapshot client. Only 204 acknowledges a live claim. A crash or lost acknowledgment
+redelivers the original payload, including `occurred_at`, after lease expiry.
+
+Transport failures, 429 and 5xx retry after 5, 10, 20, 40, 80, 160, then 300 seconds.
+Other statuses park the row for configuration/contract repair. Inspect `id`,
+`state`, `attempt_count`, `next_attempt_at`, `lease_until`, `last_error` and
+`delivered_at`; diagnostics contain only safe classifications, never response
+bodies or keys. After repair, an operator can retry a selected parked event
+without changing its payload:
+
+```sql
+UPDATE allowance_exhaustion_outbox
+SET state = 'pending', next_attempt_at = clock_timestamp(),
+    claim_token = NULL, lease_until = NULL, last_error = NULL
+WHERE id = '<reviewed-event-id>' AND consumer_id = 'prompt-optimizer'
+  AND tenant_id = 'anytoolai' AND region = 'ru' AND state = 'parked';
+```
+
+Compatibility tests run the actual Portal `PlatformKernelClient.fetch_usage`
+and `AllowanceExhaustion` DTO from revision
+`bfabca05e8078932237f4fb22373d072bfc4f05f` in a separate interpreter. Set
+`PORTAL_CONTRACT_REPO` to that checkout and optionally `PORTAL_CONTRACT_PYTHON`
+to its Python executable. They feed producer responses/events through the
+independent consumer parser using a synthetic HTTP transport and isolated test
+configuration. This verifies payload compatibility, not a deployed Portal
+registration or a live exhaustion reconciliation transaction.
+
+Local verification on 2026-12-08: the complete backend suite passed **631 tests**
+with disposable PostgreSQL/Redis and both actual Portal consumer checks enabled.
+Ruff check/format passed. Online upgrade through `012`, execution of the generated
+offline `012 → 011 → 012` SQL and the retained-event downgrade guard passed.
+
+### Earlier manifest compatibility evidence (2026-12-03)
 
 The actual Portal V1 manifest client from revision
 `bfabca05e8078932237f4fb22373d072bfc4f05f` read this producer over TCP and passed

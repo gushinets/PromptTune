@@ -120,6 +120,7 @@ class BotConfig:
     portal_backend_previous_service_key: str | None = None
     portal_backend_permissions: str = ""
     portal_paid_access_enabled: bool = False
+    portal_exhaustion_delivery_enabled: bool = False
     paid_compact_fence_limit: int = 1024
     llm_reasoning_effort: str | None = None
     free_req_per_ip_min: int = 50
@@ -152,6 +153,9 @@ class BotConfig:
             portal_backend_previous_service_key=_get_env("PORTAL_BACKEND_PREVIOUS_SERVICE_KEY"),
             portal_backend_permissions=_get_env("PORTAL_BACKEND_PERMISSIONS", "") or "",
             portal_paid_access_enabled=_get_bool_env("PORTAL_PAID_ACCESS_ENABLED", False),
+            portal_exhaustion_delivery_enabled=_get_bool_env(
+                "PORTAL_EXHAUSTION_DELIVERY_ENABLED", False
+            ),
             paid_compact_fence_limit=_get_int_env("PAID_COMPACT_FENCE_LIMIT", 1024),
             database_url=_get_env(
                 "DATABASE_URL",
@@ -211,8 +215,10 @@ class BotConfig:
             self.portal_region,
             self.portal_callback_url,
         )
+        if self.portal_exhaustion_delivery_enabled and not all(portal_values):
+            raise ValueError("Exhaustion delivery requires configured Portal identity")
         permissions = set(self.portal_backend_permissions.split(",")) - {""}
-        if permissions - {"manifest:read", "access:invalidate"}:
+        if permissions - {"manifest:read", "access:invalidate", "usage:read"}:
             raise ValueError("Unknown PORTAL_BACKEND_PERMISSIONS")
         if (
             self.portal_backend_service_key

@@ -186,6 +186,52 @@ class PaidAllowance(Base):
     reserved: Mapped[int] = mapped_column(BigInteger, default=0)
 
 
+class AllowanceExhaustionOutbox(Base):
+    """Immutable event plus independently mutable delivery state."""
+
+    __tablename__ = "allowance_exhaustion_outbox"
+    __table_args__ = (
+        UniqueConstraint(
+            "consumer_id",
+            "tenant_id",
+            "region",
+            "user_id",
+            "allowance_id",
+            "event_type",
+            name="uq_allowance_exhaustion_event",
+        ),
+        CheckConstraint("event_type = 'allowance_exhausted'", name="ck_exhaustion_type"),
+        CheckConstraint("state IN ('pending', 'delivered', 'parked')", name="ck_exhaustion_state"),
+        CheckConstraint("attempt_count >= 0", name="ck_exhaustion_attempts"),
+        Index(
+            "ix_exhaustion_dispatch",
+            "consumer_id",
+            "tenant_id",
+            "region",
+            "state",
+            "next_attempt_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    consumer_id: Mapped[str] = mapped_column(String(128))
+    tenant_id: Mapped[str] = mapped_column(String(128))
+    region: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(36))
+    allowance_id: Mapped[str] = mapped_column(String(36))
+    event_type: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[dict] = mapped_column(JSONB)
+    state: Mapped[str] = mapped_column(String(16), default="pending")
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    claim_token: Mapped[str | None] = mapped_column(String(36))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(64))
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class PaidImprovement(Base):
     __tablename__ = "paid_improvements"
     __table_args__ = (
