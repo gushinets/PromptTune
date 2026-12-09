@@ -329,6 +329,11 @@ function OptimizerApp({
   }));
   const [limitsLoaded, setLimitsLoaded] = useState(Boolean(initialQuotaSnapshot));
   const [limitsUnavailable, setLimitsUnavailable] = useState(false);
+  const [packageLookupUnavailable, setPackageLookupUnavailable] = useState(false);
+  const markLimitsUnavailable = useCallback(() => {
+    setLimitsUnavailable(true);
+    setPackageLookupUnavailable(true);
+  }, []);
   const [libraryCount, setLibraryCount] = useState(0);
   const [showTooltip, setShowTooltip] = useState(false);
   const quotaMutationVersion = useRef(0);
@@ -399,7 +404,8 @@ function OptimizerApp({
         setShowEmailBonus(false);
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
       setQuotaInfo(info);
-      if (!installationOnly) setLimitsUnavailable(false);
+      setLimitsUnavailable(false);
+      if (!installationOnly) setPackageLookupUnavailable(false);
       setLimitsLoaded(true);
       if (
         BACKEND_MODE === "fastapi" &&
@@ -421,13 +427,13 @@ function OptimizerApp({
           const info = extractRateLimitResponse(response);
           if (info) {
             applyQuota(info, true, "lookup");
-          } else setLimitsUnavailable(true);
+          } else markLimitsUnavailable();
         })
         .catch(() => {
-          if (isCurrent()) setLimitsUnavailable(true);
+          if (isCurrent()) markLimitsUnavailable();
         });
     },
-    [applyQuota, startQuotaLookup],
+    [applyQuota, startQuotaLookup, markLimitsUnavailable],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
@@ -848,10 +854,10 @@ function OptimizerApp({
               "lookup",
             );
             initial = false;
-          } else setLimitsUnavailable(true);
+          } else markLimitsUnavailable();
         })
         .catch(() => {
-          if (active && isCurrent()) setLimitsUnavailable(true);
+          if (active && isCurrent()) markLimitsUnavailable();
         });
     };
     refresh();
@@ -863,7 +869,7 @@ function OptimizerApp({
       clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [applyQuota, startQuotaLookup, initialQuotaSnapshot]);
+  }, [applyQuota, startQuotaLookup, initialQuotaSnapshot, markLimitsUnavailable]);
 
   useEffect(() => {
     const className = viewMode === "sidepanel" ? "sidepanel-body" : "popup-body";
@@ -1002,6 +1008,7 @@ function OptimizerApp({
     isOriginalOverLimit,
     isExhausted,
   ]);
+  const showQuotaWarnings = !limitsUnavailable && !packageLookupUnavailable;
   const isPaidQuota = quotaInfo?.quota_source === "paid";
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
   const isWarning =
@@ -1560,7 +1567,7 @@ function OptimizerApp({
           >
             <button
               type="button"
-              className={`rate-limit-badge${!limitsUnavailable && isExhausted ? " exhausted" : !limitsUnavailable && isWarning ? " warning" : ""}`}
+              className={`rate-limit-badge${showQuotaWarnings && isExhausted ? " exhausted" : showQuotaWarnings && isWarning ? " warning" : ""}`}
               title={rateLimitBadgeText}
               aria-describedby={showTooltip ? RATE_LIMIT_TOOLTIP_ID : undefined}
               aria-expanded={showRateLimitTooltip ? showTooltip : undefined}
@@ -1612,7 +1619,7 @@ function OptimizerApp({
         disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
         quota={quotaInfo}
-        quotaUnavailable={limitsUnavailable}
+        quotaUnavailable={packageLookupUnavailable}
         onRetryQuota={() => recoverQuota()}
         onOpenPaidIntent={() => {
           const revision = ++draftRevision.current;
@@ -1730,7 +1737,7 @@ function OptimizerApp({
         )}
         {activeTab === "improve" ? (
           <>
-            {!limitsUnavailable && isExhausted && (
+            {showQuotaWarnings && isExhausted && (
               <div className="upgrade-banner">
                 <p>
                   {isQuotaPending

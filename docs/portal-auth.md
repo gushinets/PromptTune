@@ -700,7 +700,9 @@ Callback progress/recovery instructions and account-state changes use persistent
 ## Extension purchase and balance (DEV-959)
 
 `GET /v1/auth/config` now also returns `purchase_url` (null when login is
-unconfigured). It uses the configured Portal authorization origin and region,
+unconfigured or `PORTAL_PAID_ACCESS_ENABLED=false`). Login's `enabled` flag remains
+independent, so a login-only rollout keeps sign-in and installation execution
+without advertising a package this backend cannot currently honor. It uses the configured Portal authorization origin and region,
 with `/{region}/products/prompt_optimizer`, matching the product-card handoff
 in DEV-962 and the Portal route at revision `bfabca05e8078932237f4fb22373d072bfc4f05f`.
 The commercial product ID is `prompt_optimizer`; `prompt-optimizer` is the technical
@@ -726,7 +728,10 @@ The editor revalidates the account balance after such a fallback result while
 retaining installation provenance for its display/copy analytics. The fresh read
 can confirm either current capacity or that the package is no longer available. A failed refresh hides stale available
 capacity and zero-balance banners/styling in the account control and header, and
-Retry requests server data again. Guest
+Retry requests server data again. Installation availability and package-lookup
+availability are tracked separately: a successful email reply can restore the
+fresh installation counter while a signed-in account still sees its package
+lookup outage. An email reply cannot restore an unavailable paid snapshot. Guest
 email-bonus copy explicitly distinguishes free installation quota from purchase.
 
 Purchase opens an ordinary Portal tab. Its opening, closing, cancellation and
@@ -744,7 +749,8 @@ to paid when reopening paid history. The analytics envelope uses `user_plan=paid
 for paid results and `free` for explicit installation execution. Events without
 known execution provenance use `signed_in` for a retained account and `free` for
 a guest; a submission does not claim that a debit succeeded. First-copy events
-retain the result source. Display/copy events never debit usage: only committed
+retain the result source. API-error events also retain a known paid quota source,
+so reserved/exhausted paid refusals are classified as paid. Display/copy events never debit usage: only committed
 backend execution does that.
 
 Local verification on 2026-12-09 includes mocked server-confirmation/cancellation

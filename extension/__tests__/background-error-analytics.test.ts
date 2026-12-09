@@ -155,3 +155,54 @@ it.each([
     });
   },
 );
+
+it("retains known paid provenance in quota refusal analytics", async () => {
+  vi.stubEnv("FIREFOX", "true");
+  vi.stubGlobal("defineBackground", (main: () => void) => main);
+  Object.assign(browser, {
+    permissions: { onRemoved: { addListener: vi.fn() }, contains: vi.fn(async () => true) },
+  });
+  Object.assign(browser.runtime, {
+    onInstalled: { addListener: vi.fn() },
+    getBrowserInfo: vi.fn(async () => ({ name: "Firefox" })),
+    getPlatformInfo: vi.fn(async () => ({ os: "mac", arch: "arm" })),
+  });
+  Object.assign(browser.windows, { get: vi.fn(async () => ({ id: 21, incognito: false })) });
+  const local: Record<string, unknown> = { installation_id: "device" };
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...local }));
+  vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+    Object.assign(local, values);
+  });
+  vi.mocked(browser.storage.session.get).mockResolvedValue({});
+  vi.spyOn(apiClient, "promptInputLimit").mockResolvedValue({ max_chars: 30000, fallback: false });
+  vi.spyOn(paidImprovements, "bindRecoveryCancellation").mockResolvedValue(async () => {});
+  vi.spyOn(apiClient, "improve").mockRejectedValue(
+    new ApiError(429, "Paid quota exhausted", "paid", "paid_admission_refused"),
+  );
+  const events = vi
+    .spyOn(apiClient, "events")
+    .mockResolvedValue({ accepted: 1, deduplicated: 0, rejected: [] });
+  const { default: main } = await import("../entrypoints/background/index");
+  (main as unknown as () => void)();
+  const handle = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+  const result = await handle(
+    {
+      type: "IMPROVE_REQUEST",
+      source_window_id: 21,
+      payload: { text: "original", account_epoch: "" },
+    },
+    { url: "popup.html" },
+    vi.fn(),
+  );
+  expect(result).toMatchObject({
+    type: "IMPROVE_ERROR",
+    error: { status: 429, quota_source: "paid" },
+  });
+  await vi.waitFor(() => {
+    const sent = events.mock.calls.flatMap(([batch]) => batch);
+    expect(sent.find((event) => event.name === "api_error")).toMatchObject({
+      user_plan: "paid",
+      properties: { quota_source: "paid", status: 429 },
+    });
+  });
+});

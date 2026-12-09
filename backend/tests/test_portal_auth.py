@@ -1366,7 +1366,11 @@ async def test_valid_utc_timestamp_forms_create_and_validate_session(auth, deadl
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
 
 
-async def test_auth_config_links_only_prompt_optimizer_checkout(auth, client, monkeypatch):
+@pytest.mark.parametrize("paid_enabled", [False, True])
+async def test_auth_config_links_only_prompt_optimizer_checkout(
+    auth, client, monkeypatch, paid_enabled
+):
+    monkeypatch.setattr(settings, "portal_paid_access_enabled", paid_enabled)
     monkeypatch.setattr(settings, "portal_region", "ru")
     monkeypatch.setattr(
         settings, "portal_authorize_url", "https://portal.test/ru/backend/authorize"
@@ -1375,7 +1379,9 @@ async def test_auth_config_links_only_prompt_optimizer_checkout(auth, client, mo
     assert response.status_code == 200
     assert response.json() == {
         "enabled": True,
-        "purchase_url": "https://portal.test/ru/products/prompt_optimizer",
+        "purchase_url": "https://portal.test/ru/products/prompt_optimizer"
+        if paid_enabled
+        else None,
     }
     assert response.headers["cache-control"] == "no-store"
 

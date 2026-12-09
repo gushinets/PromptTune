@@ -941,6 +941,7 @@ export default defineBackground(() => {
                   "api_error",
                   {
                     endpoint: "/v1/improve",
+                    quota_source: error.quota_source,
                     status: error.status,
                     error_code: error.detail,
                     error_type:

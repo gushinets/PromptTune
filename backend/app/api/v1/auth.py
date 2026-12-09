@@ -82,7 +82,7 @@ async def auth_config(response: Response):
     response.headers["Cache-Control"] = "no-store"
     enabled = configured()
     purchase_url = None
-    if enabled:
+    if enabled and settings.portal_paid_access_enabled:
         portal = urlsplit(settings.portal_authorize_url)
         purchase_url = urlunsplit(
             (
