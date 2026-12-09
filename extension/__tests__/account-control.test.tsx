@@ -60,6 +60,7 @@ let requests: ReturnType<typeof deferred<unknown>>[];
 let logout: ReturnType<typeof deferred<{ ok: boolean }>>;
 beforeEach(() => {
   vi.stubEnv("FIREFOX", "");
+  vi.mocked(browser.tabs.create).mockClear();
   vi.useFakeTimers();
   requests = [];
   logout = deferred();
@@ -409,6 +410,8 @@ it("opens product checkout without changing the displayed entitlement", async ()
       .find((b) => b.textContent === "Buy Prompt Optimizer package")!
       .click(),
   );
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
   expect(browser.tabs.create).toHaveBeenCalledWith({
     url: "https://portal.test/ru/products/prompt_optimizer",
   });
@@ -433,6 +436,7 @@ it("reports failed purchase navigation without changing authority", async () => 
       .find((b) => b.textContent === "Buy Prompt Optimizer package")!
       .click(),
   );
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
   expect(host.textContent).toContain("Could not open purchase");
   expect(host.textContent).toContain("Available 7; purchased 10");
 });
@@ -447,4 +451,101 @@ it("does not claim absence when the paid lookup is disabled", async () => {
   expect(host.textContent).toContain("Paid package cannot be checked right now");
   expect(host.textContent).not.toContain("No purchased package");
   expect(host.textContent).not.toContain("Available 7");
+});
+
+const readyToBuy: Status = {
+  ...signedIn,
+  purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+};
+function buyButton() {
+  return [...host.querySelectorAll("button")].find(
+    (button) => button.textContent === "Buy Prompt Optimizer package",
+  );
+}
+
+it.each(["disabled", "quota-outage", "account-outage"] as const)(
+  "blocks a cached purchase URL after %s",
+  async (signal) => {
+    await mountPackage(paidQuota);
+    vi.mocked(browser.tabs.create).mockClear();
+    if (signal === "account-outage") {
+      await focus();
+      await act(async () => requests.at(-1)!.reject(new Error("offline")));
+    } else {
+      await act(async () =>
+        root.render(
+          <AccountControl
+            quota={
+              signal === "disabled"
+                ? { ...paidQuota, quota_source: "installation", paid_access_status: "disabled" }
+                : paidQuota
+            }
+            quotaUnavailable={signal === "quota-outage"}
+          />,
+        ),
+      );
+    }
+    const button = buyButton();
+    expect(!button || button.disabled).toBe(true);
+    if (button) await act(async () => button.click());
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
+it.each([{ ...signedIn }, { ...readyToBuy, sessionUnavailable: true }])(
+  "requires fresh purchase readiness before navigating: %j",
+  async (freshStatus) => {
+    await mountPackage(paidQuota);
+    vi.mocked(browser.tabs.create).mockClear();
+    await act(async () => buyButton()!.click());
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    await act(async () => requests.at(-1)!.resolve(freshStatus));
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
+it("does not navigate when purchase readiness refresh fails", async () => {
+  await mountPackage(paidQuota);
+  vi.mocked(browser.tabs.create).mockClear();
+  await act(async () => buyButton()!.click());
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  await act(async () => requests.at(-1)!.reject(new Error("offline")));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  expect(host.textContent).toContain("Could not open purchase");
+});
+
+it("rechecks a disabled quota signal received during purchase validation", async () => {
+  await mountPackage(paidQuota);
+  vi.mocked(browser.tabs.create).mockClear();
+  await act(async () => buyButton()!.click());
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  await act(async () =>
+    root.render(
+      <AccountControl
+        quota={{ ...paidQuota, quota_source: "installation", paid_access_status: "disabled" }}
+      />,
+    ),
+  );
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+});
+
+it("retains guest checkout after a fresh readiness response", async () => {
+  await act(async () => root.render(<AccountControl />));
+  const guestOffer = { ...guest, purchaseUrl: readyToBuy.purchaseUrl };
+  await act(async () => requests[0]!.resolve(guestOffer));
+  await act(async () => buyButton()!.click());
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  await act(async () => requests.at(-1)!.resolve(guestOffer));
+  expect(browser.tabs.create).toHaveBeenCalledWith({ url: guestOffer.purchaseUrl });
+});
+
+it("ignores purchase validation superseded by a failed account refresh", async () => {
+  await mountPackage(paidQuota);
+  await act(async () => buyButton()!.click());
+  const validation = requests.at(-1)!;
+  await focus();
+  await act(async () => requests.at(-1)!.reject(new Error("offline")));
+  await act(async () => validation.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
 });

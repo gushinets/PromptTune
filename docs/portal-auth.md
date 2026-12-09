@@ -710,7 +710,11 @@ consumer/source ID. The retired `/ru/auth-checkout` route returns 404. No creden
 are put in this URL. Existing clients can ignore the additive field. Chrome
 validates the public URL; local HTTP uses the same explicit loopback-only opt-in
 as login. An older backend without this field keeps login and guest execution,
-but does not expose a purchase button.
+but does not expose a purchase button. Mounted editors disable the cached offer
+when paid lookup is disabled or account/package status becomes unavailable.
+Each click refreshes account/purchase readiness before opening the Portal, using
+the fresh URL only. A newer disabled/outage signal during that validation blocks
+navigation, and a failed account refresh clears the cached URL.
 
 The shared account control used by popup, sidepanel and standalone editors shows
 the verified account ID (delegated identity contains no email/display name),

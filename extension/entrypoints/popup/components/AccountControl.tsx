@@ -39,6 +39,7 @@ export function AccountControl({
   const [failed, setFailed] = useState<"AUTH_LOGIN" | "AUTH_LOGOUT" | null>(null);
   const statusRequest = useRef(0);
   const mounted = useRef(false);
+  const purchaseAllowed = useRef(false);
   const invalidateStatus = useCallback(() => {
     ++statusRequest.current;
   }, []);
@@ -62,12 +63,15 @@ export function AccountControl({
       }
       if (mounted.current && request === statusRequest.current) {
         setStatus(value as Status);
+        return value as Status;
       }
+      return null;
     } catch (error) {
       if (mounted.current && request === statusRequest.current)
         setStatus((current) => ({
           ...(current ?? { signedIn: false, pending: false }),
           enabled: null,
+          purchaseUrl: undefined,
         }));
       throw error;
     }
@@ -136,12 +140,34 @@ export function AccountControl({
     onRetryQuota?.();
     void refresh().catch(() => undefined);
   };
+  const canPurchase =
+    status?.enabled === true &&
+    !disabled &&
+    !busy &&
+    !status.pending &&
+    !unavailable &&
+    !quotaUnavailable &&
+    quota?.paid_access_status !== "disabled" &&
+    (!status.userId || status.signedIn);
+  purchaseAllowed.current = canPurchase;
   const purchase = async () => {
-    if (!status?.purchaseUrl) return;
+    if (!purchaseAllowed.current) return;
     setOpeningPurchase(true);
     setPurchaseFailed(false);
     try {
-      await browser.tabs.create({ url: status.purchaseUrl });
+      const fresh = await refresh();
+      // A newer quota/account signal can revoke checkout while validation awaits.
+      if (
+        !mounted.current ||
+        !purchaseAllowed.current ||
+        !fresh?.enabled ||
+        fresh.pending ||
+        fresh.sessionUnavailable ||
+        (fresh.userId && !fresh.signedIn) ||
+        !fresh.purchaseUrl
+      )
+        return;
+      await browser.tabs.create({ url: fresh.purchaseUrl });
     } catch {
       if (mounted.current) setPurchaseFailed(true);
     } finally {
@@ -235,7 +261,7 @@ export function AccountControl({
       {visible && status?.purchaseUrl && (
         <button
           type="button"
-          disabled={disabled || busy || openingPurchase || status.pending}
+          disabled={!canPurchase || openingPurchase}
           onClick={() => void purchase()}
         >
           {t.packageBuy}
