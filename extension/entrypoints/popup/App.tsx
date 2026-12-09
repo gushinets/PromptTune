@@ -417,6 +417,29 @@ function OptimizerApp({
     },
     [t],
   );
+  // Request publication belongs to the editor, so dismissing the modal cannot
+  // discard a successful challenge. Only the latest request in this editor owns it.
+  const emailRequestOwner = useRef({ mounted: true, generation: 0 });
+  useEffect(() => {
+    const owner = emailRequestOwner.current;
+    owner.mounted = true;
+    return () => {
+      owner.mounted = false;
+      owner.generation++;
+    };
+  }, []);
+  const requestEmailBonus = useCallback(
+    async (email: string) => {
+      const owner = emailRequestOwner.current;
+      const generation = ++owner.generation;
+      const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
+      if (!owner.mounted || generation !== owner.generation || quotaSnapshot.current?.bonus_claimed)
+        return;
+      const pending = extractRateLimitResponse(response);
+      if (pending) applyQuota(pending, false, "email");
+    },
+    [applyQuota],
+  );
   const recoverQuota = useCallback(
     (paidRefusal = false, refusalError?: ErrorInfo) => {
       if (paidRefusal && refusalError) pendingPaidRefusal.current = refusalError;
@@ -1514,7 +1537,7 @@ function OptimizerApp({
       {showEmailBonus && (
         <EmailBonusModal
           initialQuota={quotaInfo}
-          onPending={(info) => applyQuota(info, false, "email")}
+          requestEmail={requestEmailBonus}
           onClose={() => setShowEmailBonus(false)}
           onConfirmed={(info) => {
             applyQuota(info, false, "email");

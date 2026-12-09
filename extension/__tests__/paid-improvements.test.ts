@@ -1974,3 +1974,73 @@ it("does not claim package absence when paid lookup is bypassed", async () => {
   expect(result.rate_limit).toEqual(quota);
   expect(result.rate_limit).not.toHaveProperty("paid_capability_absent");
 });
+
+it.each([502, 429])(
+  "attributes a proven terminal paid failure to paid analytics without marking a quota refusal (%s)",
+  async (status) => {
+    vi.stubEnv("FIREFOX", "true");
+    network(async (key) =>
+      reply(
+        {
+          detail: {
+            code: "paid_operation_terminal",
+            idempotency_key: key,
+            operation_id: "op-one",
+            status: "failed",
+            message: "Provider failed",
+          },
+        },
+        status,
+      ),
+    );
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, {
+      permissions: { onRemoved: { addListener: vi.fn() }, contains: vi.fn(async () => true) },
+    });
+    Object.assign(browser.runtime, {
+      onInstalled: { addListener: vi.fn() },
+      getBrowserInfo: vi.fn(async () => ({ name: "Firefox" })),
+      getPlatformInfo: vi.fn(async () => ({ os: "mac", arch: "arm" })),
+    });
+    Object.assign(browser.windows, { get: vi.fn(async () => ({ id: 21, incognito: false })) });
+    const liveApiClient = (await import("@shared/api-client")).apiClient;
+    const events = vi
+      .spyOn(liveApiClient, "events")
+      .mockResolvedValue({ accepted: 1, deduplicated: 0, rejected: [] });
+    try {
+      const { default: main } = await import("../entrypoints/background/index");
+      (main as unknown as () => void)();
+      const handle = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+      const result = await handle(
+        {
+          type: "IMPROVE_REQUEST",
+          source_window_id: 21,
+          payload: {
+            text: req.text,
+            audience_mode: "ai",
+            goal: "general",
+            account_epoch: "epoch-a",
+          },
+        },
+        { url: "popup.html" },
+        vi.fn(),
+      );
+      expect(result).toMatchObject({
+        type: "IMPROVE_ERROR",
+        error: { status, code: "paid_operation_terminal" },
+      });
+      expect((result as { error: { quota_source?: string } }).error.quota_source).toBeUndefined();
+      await vi.waitFor(() => {
+        const sent = events.mock.calls.flatMap(([batch]) => batch);
+        expect(sent.find((event) => event.name === "api_error")).toMatchObject({
+          user_plan: "paid",
+          properties: { quota_source: "paid", status },
+        });
+      });
+      expect(paths).not.toContain("/v1/improve");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  },
+);

@@ -1052,12 +1052,20 @@ it.each([false, true])(
   },
 );
 
-it.each(["none", "focus", "poll"] as const)(
-  "lets a guest resume email verification with a later %s refresh failure",
-  async (trigger) => {
+it.each([
+  ["none", false],
+  ["focus", false],
+  ["poll", false],
+  ["none", true],
+  ["focus", true],
+  ["poll", true],
+] as const)(
+  "lets a guest resume email verification with a later %s refresh failure (dismiss before reply=%s)",
+  async (trigger, dismissBeforeReply) => {
     await act(async () => root.unmount());
     if (trigger === "poll") vi.useFakeTimers();
     let unavailable = false;
+    let finishEmail!: () => void;
     const quota = {
       quota_source: "installation",
       remaining: 0,
@@ -1076,14 +1084,16 @@ it.each(["none", "focus", "poll"] as const)(
         if (unavailable) throw new Error("offline");
         return { rate_limit: quota };
       }
-      if (type === "REQUEST_EMAIL_BONUS")
-        return {
-          rate_limit: {
-            ...quota,
-            email: "guest@example.com",
-            verification_pending: true,
-          },
+      if (type === "REQUEST_EMAIL_BONUS") {
+        const pending = {
+          rate_limit: { ...quota, email: "guest@example.com", verification_pending: true },
         };
+        if (dismissBeforeReply)
+          return new Promise((resolve) => {
+            finishEmail = () => resolve(pending);
+          });
+        return pending;
+      }
       if (type === "CONFIRM_EMAIL_BONUS")
         return {
           rate_limit: {
@@ -1122,9 +1132,15 @@ it.each(["none", "focus", "poll"] as const)(
     };
     await input("Email", "guest@example.com");
     await submit();
-    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    if (dismissBeforeReply) {
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+      await act(async () => finishEmail());
+    } else {
+      expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    }
     expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".upgrade-banner")).not.toBeNull();
     expect(host.querySelector(".upgrade-banner")?.textContent).toContain(
       "Get 50 more improvements?",
     );
@@ -1155,3 +1171,59 @@ it.each(["none", "focus", "poll"] as const)(
     ).toBeUndefined();
   },
 );
+
+it("does not replace a newer email challenge with a dismissed request's older reply", async () => {
+  await act(async () => root.unmount());
+  const quota = {
+    quota_source: "installation",
+    remaining: 0,
+    total: 50,
+    exhausted: true,
+    per_day_remaining: 0,
+    per_day_total: 50,
+    per_minute_remaining: 0,
+    per_minute_total: 50,
+  };
+  const replies: Array<() => void> = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type, email } = raw as { type: string; email?: string };
+    if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+    if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+    if (type === "GET_LIMITS") return { rate_limit: quota };
+    if (type === "REQUEST_EMAIL_BONUS")
+      return new Promise((resolve) => {
+        replies.push(() =>
+          resolve({ rate_limit: { ...quota, email, verification_pending: true } }),
+        );
+      });
+    return { ok: true };
+  });
+  root = createRoot(host);
+  await act(async () => root.render(<App viewMode="sidepanel" />));
+  const request = async (email: string) => {
+    await click("Get 50 more improvements?");
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>('input[aria-label="Email"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, email);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    );
+  };
+  const close = async () => {
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+  };
+  await request("older@example.com");
+  await close();
+  await request("newer@example.com");
+  await act(async () => replies[1]!());
+  await close();
+  await act(async () => replies[0]!());
+  await click("Get 50 more improvements?");
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain("newer@example.com");
+  expect(host.querySelector('[role="dialog"]')?.textContent).not.toContain("older@example.com");
+});

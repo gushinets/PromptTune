@@ -736,7 +736,12 @@ Guest quota warnings and the email-verification entry point depend on installati
 availability, so a successful code request keeps verification reachable even if
 the separate package lookup is unavailable. A pending email challenge also has a
 separate resume action outside quota-status banners. Later focus or periodic
-lookup failures hide stale quota, but cannot remove the code-entry action. Guest
+lookup failures hide stale quota, but cannot remove the code-entry action.
+The editor owns code-request publication independently of the modal lifecycle.
+A successful reply after dismissal still publishes its challenge; replies from
+an unmounted editor or an older overlapping request cannot replace current state.
+Once the installation bonus is confirmed, a delayed pending-challenge reply
+cannot replace that confirmation or its credited quota. Guest
 email-bonus copy explicitly distinguishes free installation quota from purchase.
 
 Purchase opens an ordinary Portal tab. Its opening, closing, cancellation and
@@ -755,7 +760,10 @@ for paid results and `free` for explicit installation execution. Events without
 known execution provenance use `signed_in` for a retained account and `free` for
 a guest; a submission does not claim that a debit succeeded. First-copy events
 retain the result source. API-error events also retain a known paid quota source,
-so reserved/exhausted paid refusals are classified as paid. Display/copy events never debit usage: only committed
+so reserved/exhausted paid refusals are classified as paid. Matching-key,
+server-confirmed terminal paid-operation failures also retain paid analytics
+attribution. Their UI quota-refusal field stays unchanged, so provider 429 errors
+are not relabeled as reservation/exhaustion refusals. Display/copy events never debit usage: only committed
 backend execution does that.
 
 Local verification on 2026-12-09 includes mocked server-confirmation/cancellation

@@ -10,12 +10,14 @@ export function EmailBonusModal({
   onConfirmed,
   initialQuota,
   onPending,
+  requestEmail,
   closeLabel,
 }: {
   onClose: () => void;
   onConfirmed: (info: RateLimitInfo) => void;
   initialQuota?: RateLimitInfo | null;
   onPending?: (info: RateLimitInfo) => void;
+  requestEmail?: (email: string) => Promise<void>;
   closeLabel?: string;
 }) {
   const t = useT();
@@ -87,10 +89,15 @@ export function EmailBonusModal({
     return () => clearInterval(timer);
   }, [stage]);
   const send = async () => {
-    const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
+    if (requestEmail) {
+      await requestEmail(email);
+    } else {
+      const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
+      if (!active.current) return;
+      const pending = extractRateLimitResponse(response);
+      if (pending) onPending?.(pending);
+    }
     if (!active.current) return;
-    const pending = extractRateLimitResponse(response);
-    if (pending) onPending?.(pending);
     setStage("code");
     setCode("");
     setResendAt(Date.now() + 60_000);
