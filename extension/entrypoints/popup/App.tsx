@@ -475,10 +475,22 @@ function OptimizerApp({
       if (pending) {
         owner.acceptedRequest = request;
         const current = quotaSnapshot.current;
+        const currentReset = Date.parse(current?.next_reset_at ?? "");
+        const pendingReset = Date.parse(pending.next_reset_at ?? "");
+        const pendingHasNewerPeriod =
+          Number.isFinite(currentReset) &&
+          Number.isFinite(pendingReset) &&
+          pendingReset > currentReset;
         const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
-        if (current && current !== submittedQuota && current.quota_source !== "paid") {
-          // A challenge response does not supersede counters observed while it
-          // was in flight. Publish only its verification details in that case.
+        if (
+          current &&
+          current !== submittedQuota &&
+          current.quota_source !== "paid" &&
+          !pendingHasNewerPeriod
+        ) {
+          // Keep overlapping observations unless the email reply proves that
+          // its allowance belongs to a newer period. Otherwise publish only
+          // its verification details.
           const updated = {
             ...current,
             email: pending.email,

@@ -791,8 +791,10 @@ verification. If publishing its installation counters invalidates a package look
 already in flight (for example after returning from checkout), the editor starts a
 replacement lookup so the new paid balance becomes available without another
 focus or poll. If a newer installation snapshot was accepted while the email
-request was pending, only its verification details are published: the newer
-counters, reset date and availability state remain intact. Publishing those
+request was pending, only its verification details are published unless the
+email response carries a strictly later, valid reset date. That later period's
+allowance is applied; otherwise the observed counters, reset date and availability
+state remain intact. Publishing those
 verification details also fences older in-flight reads and replaces them, so a
 pre-challenge response cannot erase the accepted code.
 
