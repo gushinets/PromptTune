@@ -1693,15 +1693,17 @@ it.each([
 );
 
 it.each([
-  ["popup", "focus", false],
-  ["sidepanel", "focus", false],
-  ["popup", "poll", false],
-  ["sidepanel", "poll", false],
-  ["sidepanel", "focus", true],
-  ["sidepanel", "poll", true],
+  ["popup", "focus", false, false],
+  ["sidepanel", "focus", false, false],
+  ["popup", "poll", false, false],
+  ["sidepanel", "poll", false, false],
+  ["sidepanel", "focus", true, false],
+  ["sidepanel", "poll", true, false],
+  ["popup", "focus", false, true],
+  ["sidepanel", "poll", false, true],
 ] as const)(
-  "keeps renewed installation quota when a dismissed email reply arrives after %s %s (later outage=%s)",
-  async (viewMode, trigger, laterOutage) => {
+  "keeps renewed installation quota when a dismissed email reply arrives after %s %s (later outage=%s, outstanding read=%s)",
+  async (viewMode, trigger, laterOutage, outstandingRead) => {
     await act(async () => root.unmount());
     if (trigger === "poll") vi.useFakeTimers();
     const expired = {
@@ -1724,12 +1726,15 @@ it.each([
     };
     let current = expired;
     let offline = false;
+    let deferLookups = false;
+    const lookups: ((value: unknown) => void)[] = [];
     let finishEmail!: (value: unknown) => void;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
       const { type } = raw as { type: string };
       if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
       if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
       if (type === "GET_LIMITS") {
+        if (deferLookups) return new Promise((resolve) => lookups.push(resolve));
         if (offline) throw new Error("offline");
         return { rate_limit: current };
       }
@@ -1766,6 +1771,11 @@ it.each([
       await act(async () => window.dispatchEvent(new Event("focus")));
       expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("—");
     }
+    if (outstandingRead) {
+      deferLookups = true;
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(lookups).toHaveLength(1);
+    }
     const improveDisabled = button("Improve").disabled;
     if (!laterOutage) expect(improveDisabled).toBe(false);
     const lookupCount = vi
@@ -1781,18 +1791,46 @@ it.each([
         },
       }),
     );
+    if (outstandingRead) {
+      await act(async () =>
+        lookups[0]!({
+          rate_limit: {
+            ...renewed,
+            email: null,
+            verification_pending: false,
+            verification_resend_at: null,
+          },
+        }),
+      );
+    }
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain(
       laterOutage ? "—" : "50/50",
     );
     expect(button("Improve").disabled).toBe(improveDisabled);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await click("Confirm email");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
     expect(
       vi
         .mocked(browser.runtime.sendMessage)
         .mock.calls.filter(([raw]) => (raw as { type: string }).type === "GET_LIMITS"),
-    ).toHaveLength(lookupCount);
-    await click("Confirm email");
-    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
-    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+    ).toHaveLength(lookupCount + (outstandingRead ? 1 : 0));
+    if (outstandingRead) {
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+      await act(async () =>
+        lookups[1]!({
+          rate_limit: {
+            ...renewed,
+            email: "guest@example.com",
+            verification_pending: true,
+          },
+        }),
+      );
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      await click("Confirm email");
+      expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
+    }
   },
 );

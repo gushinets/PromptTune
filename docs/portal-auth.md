@@ -792,7 +792,9 @@ already in flight (for example after returning from checkout), the editor starts
 replacement lookup so the new paid balance becomes available without another
 focus or poll. If a newer installation snapshot was accepted while the email
 request was pending, only its verification details are published: the newer
-counters, reset date and availability state remain intact.
+counters, reset date and availability state remain intact. Publishing those
+verification details also fences older in-flight reads and replaces them, so a
+pre-challenge response cannot erase the accepted code.
 
 Local verification on 2026-12-09 includes mocked server-confirmation/cancellation
 paths for popup and sidepanel, balance outage/retry, account clearing and restored

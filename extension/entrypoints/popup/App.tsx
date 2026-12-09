@@ -475,6 +475,7 @@ function OptimizerApp({
       if (pending) {
         owner.acceptedRequest = request;
         const current = quotaSnapshot.current;
+        const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
         if (current && current !== submittedQuota && current.quota_source !== "paid") {
           // A challenge response does not supersede counters observed while it
           // was in flight. Publish only its verification details in that case.
@@ -484,11 +485,14 @@ function OptimizerApp({
             verification_pending: pending.verification_pending,
             verification_resend_at: pending.verification_resend_at,
           };
+          quotaMutationVersion.current++;
+          quotaStateRevision.current++;
           quotaSnapshot.current = updated;
           setQuotaInfo(updated);
+          // Reads started before challenge publication can still contain no code.
+          if (hadPendingLookup) recoverQuota(false, undefined, false);
           return;
         }
-        const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
         const previousMutation = quotaMutationVersion.current;
         applyQuota(pending, false, "email");
         // Publishing installation data invalidates reads already in flight.
