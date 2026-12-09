@@ -1371,3 +1371,186 @@ it.each(["focus", "poll"] as const)(
     expect(host.querySelector('[role="dialog"] input[aria-label="Email"]')).not.toBeNull();
   },
 );
+
+it.each([
+  ["focus", "balance"],
+  ["focus", "disabled"],
+  ["focus", "outage"],
+  ["poll", "balance"],
+  ["initial", "balance"],
+] as const)(
+  "keeps a newer package observation when a paid result arrives (%s, %s)",
+  async (trigger, observed) => {
+    await act(async () => root.unmount());
+    if (trigger === "poll") vi.useFakeTimers();
+    const initial = {
+      quota_source: "paid" as const,
+      remaining: 7,
+      total: 10,
+      exhausted: false,
+      bonus_claimed: true,
+      per_day_remaining: 7,
+      per_day_total: 10,
+      per_minute_remaining: 7,
+      per_minute_total: 10,
+    };
+    const newer =
+      observed === "disabled"
+        ? {
+            ...initial,
+            quota_source: "installation",
+            paid_access_status: "disabled",
+            paid_capability_absent: false,
+            remaining: 20,
+            total: 50,
+            per_day_remaining: 20,
+            per_day_total: 50,
+          }
+        : { ...initial, remaining: 5, per_day_remaining: 5 };
+    let phase = "initial";
+    let finishInitial!: (value: unknown) => void;
+    let finishImprove!: (value: unknown) => void;
+    let finishQuota!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return { enabled: true, signedIn: true, pending: false, userId: "owner" };
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          finishImprove = resolve;
+        });
+      if (type === "GET_LIMITS") {
+        if (phase === "hold")
+          return new Promise((resolve) => {
+            finishQuota = resolve;
+          });
+        if (phase === "initial")
+          return trigger === "initial"
+            ? new Promise((resolve) => {
+                finishInitial = resolve;
+              })
+            : { rate_limit: initial };
+        if (observed === "outage") throw new Error("offline");
+        return { rate_limit: newer };
+      }
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode="sidepanel" initialQuota={initial} />));
+    await typeOriginal("Original");
+    await click("Improve");
+    expect(finishImprove).toBeTypeOf("function");
+    phase = "newer";
+    if (trigger === "initial") await act(async () => finishInitial({ rate_limit: newer }));
+    else if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
+    else await act(async () => vi.advanceTimersByTime(60_000));
+    const expectNewer = () => {
+      if (observed === "balance")
+        expect(host.textContent).toContain("Available: 5 · Purchased: 10");
+      else if (observed === "disabled")
+        expect(host.textContent).toContain("The paid package cannot be checked right now");
+      else {
+        expect(host.textContent).toContain("Package data unavailable");
+        expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("—");
+      }
+    };
+    expectNewer();
+    phase = "hold";
+    await act(async () =>
+      finishImprove({
+        type: "IMPROVE_RESULT",
+        payload: {
+          request_id: "paid-result",
+          improved_text: "Paid result",
+          paid_receipt: {
+            journal_key: "journal",
+            idempotency_key: "key",
+            operation_id: "paid-result",
+          },
+          rate_limit: { ...initial, remaining: 6, per_day_remaining: 6 },
+        },
+      }),
+    );
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Paid result",
+    );
+    expectNewer();
+    expect(host.textContent).not.toContain("Available: 6 · Purchased: 10");
+    expect(finishQuota).toBeTypeOf("function");
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "TRACK_EVENT",
+        payload: expect.objectContaining({
+          name: "result_displayed",
+          properties: expect.objectContaining({ quota_source: "paid" }),
+        }),
+      }),
+    );
+    await act(async () =>
+      finishQuota({ rate_limit: { ...initial, remaining: 4, per_day_remaining: 4 } }),
+    );
+    expect(host.textContent).toContain("Available: 4 · Purchased: 10");
+  },
+);
+
+it("revalidates paid quota when an initial lookup is still outstanding at submission", async () => {
+  await act(async () => root.unmount());
+  const quota = {
+    quota_source: "paid" as const,
+    remaining: 7,
+    total: 10,
+    exhausted: false,
+    bonus_claimed: true,
+    per_day_remaining: 7,
+    per_day_total: 10,
+    per_minute_remaining: 7,
+    per_minute_total: 10,
+  };
+  const lookups: Array<(value: unknown) => void> = [];
+  let finishImprove!: (value: unknown) => void;
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type } = raw as { type: string };
+    if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+    if (type === "AUTH_STATUS")
+      return { enabled: true, signedIn: true, pending: false, userId: "owner" };
+    if (type === "GET_LIMITS")
+      return new Promise((resolve) => {
+        lookups.push(resolve);
+      });
+    if (type === "IMPROVE_REQUEST")
+      return new Promise((resolve) => {
+        finishImprove = resolve;
+      });
+    return { ok: true };
+  });
+  root = createRoot(host);
+  await act(async () => root.render(<App viewMode="sidepanel" initialQuota={quota} />));
+  await typeOriginal("Original");
+  await click("Improve");
+  await act(async () =>
+    finishImprove({
+      type: "IMPROVE_RESULT",
+      payload: {
+        request_id: "paid-result",
+        improved_text: "Paid result",
+        paid_receipt: {
+          journal_key: "journal",
+          idempotency_key: "key",
+          operation_id: "paid-result",
+        },
+        rate_limit: { ...quota, remaining: 6, per_day_remaining: 6 },
+      },
+    }),
+  );
+  expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe("Paid result");
+  expect(lookups).toHaveLength(2);
+  await act(async () =>
+    lookups[0]!({ rate_limit: { ...quota, remaining: 5, per_day_remaining: 5 } }),
+  );
+  expect(host.textContent).not.toContain("Available: 5 · Purchased: 10");
+  await act(async () =>
+    lookups[1]!({ rate_limit: { ...quota, remaining: 4, per_day_remaining: 4 } }),
+  );
+  expect(host.textContent).toContain("Available: 4 · Purchased: 10");
+});

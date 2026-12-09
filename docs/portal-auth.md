@@ -730,7 +730,12 @@ snapshot or clear a paid lookup outage. A successful installation result likewis
 cannot replace an already observed paid package with its earlier access lookup.
 The editor revalidates the account balance after such a fallback result while
 retaining installation provenance for its display/copy analytics. The fresh read
-can confirm either current capacity or that the package is no longer available. A failed refresh hides stale available
+can confirm either current capacity or that the package is no longer available.
+Paid-result quota is likewise separate from result delivery: if a quota read or
+accepted state/outage observation overlaps the improvement, the editor preserves
+that observation and revalidates after delivering the result. This includes a
+lookup already outstanding at submission, so bundled quota cannot overwrite a
+newer balance, disabled lookup or unavailable state. A failed refresh hides stale available
 capacity and zero-balance banners/styling in the account control and header, and
 Retry requests server data again. Installation availability and package-lookup
 availability are tracked separately: a successful email reply can restore the

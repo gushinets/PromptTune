@@ -330,14 +330,18 @@ function OptimizerApp({
   const [limitsLoaded, setLimitsLoaded] = useState(Boolean(initialQuotaSnapshot));
   const [limitsUnavailable, setLimitsUnavailable] = useState(false);
   const [packageLookupUnavailable, setPackageLookupUnavailable] = useState(false);
+  const quotaStateRevision = useRef(0);
+  const quotaRefreshRequest = useRef(0);
+  const quotaObservedRequest = useRef(0);
   const markLimitsUnavailable = useCallback(() => {
+    quotaStateRevision.current++;
+    quotaObservedRequest.current = quotaRefreshRequest.current;
     setLimitsUnavailable(true);
     setPackageLookupUnavailable(true);
   }, []);
   const [libraryCount, setLibraryCount] = useState(0);
   const [showTooltip, setShowTooltip] = useState(false);
   const quotaMutationVersion = useRef(0);
-  const quotaRefreshRequest = useRef(0);
   const startQuotaLookup = useCallback(() => {
     const request = ++quotaRefreshRequest.current;
     const version = quotaMutationVersion.current;
@@ -376,6 +380,8 @@ function OptimizerApp({
         };
       }
       if (source !== "lookup") quotaMutationVersion.current += 1;
+      quotaStateRevision.current++;
+      if (source === "lookup") quotaObservedRequest.current = quotaRefreshRequest.current;
       quotaSnapshot.current = info;
       const remaining = info.remaining ?? info.per_day_remaining;
       const refusal = pendingPaidRefusal.current;
@@ -1224,6 +1230,9 @@ function OptimizerApp({
       setSaveOnEditOnly(false);
       setEditingOriginal(false);
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
+      const submittedQuotaRevision = quotaStateRevision.current;
+      const submittedQuotaLookup = quotaRefreshRequest.current;
+      const hadUnobservedQuotaLookup = quotaObservedRequest.current !== submittedQuotaLookup;
       const response = await sendViewMessage(
         {
           type: "IMPROVE_REQUEST",
@@ -1290,6 +1299,15 @@ function OptimizerApp({
         );
         if (result.rate_limit) {
           if (
+            (result.paid_receipt || result.rate_limit.quota_source === "paid") &&
+            (quotaStateRevision.current !== submittedQuotaRevision ||
+              quotaRefreshRequest.current !== submittedQuotaLookup ||
+              hadUnobservedQuotaLookup)
+          ) {
+            // Bundled quota can predate an overlapping read or outage. Keep the
+            // current observation until a new post-delivery lookup settles.
+            recoverQuota();
+          } else if (
             result.rate_limit.quota_source === "installation" &&
             (result.rate_limit.paid_access_status || quotaSnapshot.current?.quota_source === "paid")
           ) {
