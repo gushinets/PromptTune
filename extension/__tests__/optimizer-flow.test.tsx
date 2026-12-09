@@ -524,3 +524,126 @@ it("refuses a restored source tab when its browser session has ended, even if th
   );
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("Copy");
 });
+
+it("retains the paid result source for displayed and copied events after reopening", async () => {
+  await act(async () => root.unmount());
+  const draft: PopupSessionDraft = {
+    audienceMode: "ai",
+    activeTab: "improve",
+    original: "Original",
+    improved: "Paid result",
+    changes: [],
+    goal: "general",
+    lastRequestId: "paid-result",
+    lastRequestContextKey: null,
+    lastModel: null,
+    lastLatencyMs: null,
+    attemptN: 1,
+    resultQuotaSource: "paid",
+  };
+  const clipboard = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal(
+    "navigator",
+    Object.assign(Object.create(navigator), { clipboard: { writeText: clipboard } }),
+  );
+  root = createRoot(host);
+  await act(async () => root.render(<App initialDraft={draft} />));
+  await click("Copy");
+  expect(clipboard).toHaveBeenCalledWith("Paid result");
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "TRACK_EVENT",
+      payload: expect.objectContaining({
+        name: "result_copied",
+        properties: expect.objectContaining({ quota_source: "paid" }),
+      }),
+    }),
+  );
+  vi.unstubAllGlobals();
+});
+
+it.each(["popup", "sidepanel"] as const)(
+  "refreshes a confirmed purchase from the server on return to %s",
+  async (viewMode) => {
+    await act(async () => root.unmount());
+    let paid = false;
+    const quota = () => ({
+      quota_source: paid ? "paid" : "installation",
+      paid_capability_absent: !paid,
+      remaining: paid ? 12 : 4,
+      total: paid ? 15 : 50,
+      pending_improvements: paid ? 1 : 0,
+      exhausted: false,
+      per_day_remaining: paid ? 12 : 4,
+      per_day_total: paid ? 15 : 50,
+      per_minute_remaining: 3,
+      per_minute_total: 3,
+    });
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as { type: string };
+      if (msg.type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (msg.type === "AUTH_STATUS")
+        return {
+          enabled: true,
+          signedIn: true,
+          pending: false,
+          userId: "purchase-owner",
+          purchaseUrl: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+        };
+      if (msg.type === "GET_LIMITS")
+        return { type: "LIMITS_RESULT", payload: { rate_limit: quota() } };
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    expect(host.textContent).toContain("No purchased package");
+    await click("Buy Prompt Optimizer package");
+    // Closing/canceling checkout and returning without server confirmation grants nothing.
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.textContent).toContain("No purchased package");
+    expect(host.textContent).not.toContain("Purchased: 15");
+    paid = true;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+    expect(host.textContent).toContain("Temporarily reserved: 1");
+  },
+);
+
+it.each(["focus", "retry"])(
+  "hides stale paid availability after a failed %s lookup",
+  async (trigger) => {
+    await act(async () => root.unmount());
+    let unavailable = false;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as { type: string };
+      if (msg.type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (msg.type === "AUTH_STATUS")
+        return { enabled: true, signedIn: true, pending: false, userId: "owner" };
+      if (msg.type === "GET_LIMITS")
+        return unavailable
+          ? { invalid: true }
+          : {
+              rate_limit: {
+                quota_source: "paid",
+                remaining: 12,
+                total: 15,
+                exhausted: false,
+                per_day_remaining: 12,
+                per_day_total: 15,
+                per_minute_remaining: 12,
+                per_minute_total: 15,
+              },
+            };
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App />));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
+    unavailable = true;
+    if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
+    else await click("Retry");
+    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.querySelector(".rate-limit-badge")?.textContent).not.toContain("12/15");
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("—");
+  },
+);

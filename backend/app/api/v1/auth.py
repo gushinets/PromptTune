@@ -5,7 +5,7 @@ import json
 import re
 import secrets
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -80,7 +80,20 @@ def attempt_key(state: str) -> str:
 @router.get("/config")
 async def auth_config(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return {"enabled": configured()}
+    enabled = configured()
+    purchase_url = None
+    if enabled:
+        portal = urlsplit(settings.portal_authorize_url)
+        purchase_url = urlunsplit(
+            (
+                portal.scheme,
+                portal.netloc,
+                f"/{quote(settings.portal_region, safe='')}/auth-checkout",
+                urlencode({"product": "prompt-optimizer"}),
+                "",
+            )
+        )
+    return {"enabled": enabled, "purchase_url": purchase_url}
 
 
 @router.post("/start")

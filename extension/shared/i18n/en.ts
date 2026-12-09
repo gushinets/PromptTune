@@ -11,6 +11,16 @@ export const en = {
   accountSignIn: "Sign in",
   accountSignOut: "Sign out",
   accountGuest: "Guest",
+  accountIdentity: (id: string) => `Account: ${id}`,
+  packageBuy: "Buy Prompt Optimizer package",
+  packagePurchaseError: "Could not open the portal. Try again.",
+  packageNoPackage: "No purchased package. Guest quota is available separately.",
+  packageUnavailable: "Package data unavailable. Check again.",
+  packageBalance: (remaining: number, total: number) =>
+    `Available: ${remaining} · Purchased: ${total} improvements`,
+  packageReserved: (n: number) => `Temporarily reserved: ${n}`,
+  packageGuestBonus:
+    "The free email bonus increases guest quota. A paid package is purchased separately in the portal.",
   accountSignedIn: "Portal account",
   accountPending: "Signing in…",
   accountSignInAgain: "Sign in again",

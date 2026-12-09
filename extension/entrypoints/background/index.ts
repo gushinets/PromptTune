@@ -11,7 +11,12 @@ import {
   preparePortalView,
   preparePortalSelection,
 } from "@shared/portal-auth";
-import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
+import {
+  AUTH_EPOCH_KEY,
+  getPortalSession,
+  assertAccountEpoch,
+  withPortalAccountLock,
+} from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
@@ -476,7 +481,14 @@ export default defineBackground(() => {
       extension_version: clientVersion,
       os: mapPlatformOs(platform.os),
       chrome_version: detectChromeMajor(),
-      user_plan: "free",
+      user_plan:
+        properties.quota_source === "paid"
+          ? "paid"
+          : properties.quota_source === "installation"
+            ? "free"
+            : (await getPortalSession())
+              ? "signed_in"
+              : "free",
       source,
       properties: eventProperties,
     };
@@ -494,9 +506,12 @@ export default defineBackground(() => {
       if (first.isFirst) {
         const firstEvent = await buildEvent(
           "first_result_copied",
-          first.timeSinceInstallMin !== undefined
-            ? { time_since_install_min: first.timeSinceInstallMin }
-            : {},
+          {
+            ...(first.timeSinceInstallMin !== undefined
+              ? { time_since_install_min: first.timeSinceInstallMin }
+              : {}),
+            quota_source: payload.properties?.quota_source,
+          },
           source,
         );
         await enqueueEvent(firstEvent);

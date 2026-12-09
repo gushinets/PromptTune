@@ -14,6 +14,7 @@ interface ActionBarProps {
   saveDisabled?: boolean;
   onSave: () => Promise<boolean>;
   requestId: string | null;
+  quotaSource?: "paid" | "installation";
   source: AnalyticsSource;
   model?: string | null;
   latencyMs?: number | null;
@@ -96,6 +97,7 @@ export function ActionBar({
   saveDisabled = false,
   onSave,
   requestId,
+  quotaSource,
   source,
   model,
   latencyMs,
@@ -126,6 +128,7 @@ export function ActionBar({
           "result_copied",
           {
             request_id: requestId,
+            quota_source: quotaSource,
             copy_method: "copy_button",
             model,
             latency_ms: latencyMs,
@@ -172,6 +175,7 @@ export function ActionBar({
           "result_copied",
           {
             request_id: requestId,
+            quota_source: quotaSource,
             copy_method: "insert_button",
             model,
             latency_ms: latencyMs,

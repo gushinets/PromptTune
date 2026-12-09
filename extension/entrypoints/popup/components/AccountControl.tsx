@@ -2,7 +2,7 @@ import browser from "webextension-polyfill";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "@shared/i18n";
 import { BACKEND_MODE } from "@shared/constants";
-import type { PaidOperation } from "@shared/types";
+import type { PaidOperation, RateLimitInfo } from "@shared/types";
 import { PaidHistory } from "./PaidHistory";
 
 interface Status {
@@ -11,6 +11,7 @@ interface Status {
   sessionUnavailable?: boolean;
   pending: boolean;
   userId?: string;
+  purchaseUrl?: string;
 }
 
 export function AccountControl({
@@ -18,7 +19,13 @@ export function AccountControl({
   epoch,
   onOpenPaid,
   onOpenPaidIntent,
+  quota,
+  quotaUnavailable = false,
+  onRetryQuota,
 }: {
+  quota?: RateLimitInfo | null;
+  quotaUnavailable?: boolean;
+  onRetryQuota?: () => void;
   disabled?: boolean;
   epoch?: string;
   onOpenPaid?: (operation: PaidOperation) => void;
@@ -26,6 +33,8 @@ export function AccountControl({
 }) {
   const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
+  const [purchaseFailed, setPurchaseFailed] = useState(false);
+  const [openingPurchase, setOpeningPurchase] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<"AUTH_LOGIN" | "AUTH_LOGOUT" | null>(null);
   const statusRequest = useRef(0);
@@ -46,6 +55,7 @@ export function AccountControl({
         typeof value.signedIn !== "boolean" ||
         typeof value.pending !== "boolean" ||
         (value.userId !== undefined && typeof value.userId !== "string") ||
+        (value.purchaseUrl !== undefined && typeof value.purchaseUrl !== "string") ||
         (value.sessionUnavailable !== undefined && typeof value.sessionUnavailable !== "boolean")
       ) {
         throw new Error("Account status unavailable");
@@ -75,7 +85,7 @@ export function AccountControl({
       invalidateStatus();
       window.removeEventListener("focus", refreshQuietly);
     };
-  }, [refresh, invalidateStatus]);
+  }, [refresh, invalidateStatus, epoch]);
   useEffect(() => {
     if (!status?.pending) return;
     let canceled = false;
@@ -122,6 +132,27 @@ export function AccountControl({
       if (mounted.current) setBusy(false);
     }
   };
+  const retry = () => {
+    onRetryQuota?.();
+    void refresh().catch(() => undefined);
+  };
+  const purchase = async () => {
+    if (!status?.purchaseUrl) return;
+    setOpeningPurchase(true);
+    setPurchaseFailed(false);
+    try {
+      await browser.tabs.create({ url: status.purchaseUrl });
+    } catch {
+      if (mounted.current) setPurchaseFailed(true);
+    } finally {
+      if (mounted.current) setOpeningPurchase(false);
+    }
+  };
+  const showPackage = status?.signedIn && !unavailable && !busy;
+  const packageUnavailable =
+    quotaUnavailable ||
+    !quota ||
+    (quota.quota_source !== "paid" && quota.paid_capability_absent !== true);
   return (
     <div className={visible ? "account-control" : undefined}>
       <div className={visible ? "account-control-row" : undefined}>
@@ -139,11 +170,7 @@ export function AccountControl({
         {status && visible && (
           <div>
             {unavailable && (
-              <button
-                type="button"
-                disabled={disabled || busy}
-                onClick={() => void refresh().catch(() => undefined)}
-              >
+              <button type="button" disabled={disabled || busy} onClick={retry}>
                 {t.accountRetry}
               </button>
             )}
@@ -170,6 +197,48 @@ export function AccountControl({
           </div>
         )}
       </div>
+      {visible && status?.userId && (
+        <p className="account-identity">{t.accountIdentity(status.userId)}</p>
+      )}
+      <div role="status" aria-live="polite" aria-atomic="true" className="package-status">
+        {showPackage &&
+          (packageUnavailable ? (
+            t.packageUnavailable
+          ) : quota?.quota_source !== "paid" ? (
+            t.packageNoPackage
+          ) : (
+            <>
+              <p>
+                {t.packageBalance(
+                  quota.remaining ?? quota.per_day_remaining,
+                  quota.total ?? quota.per_day_total,
+                )}
+              </p>
+              {!!quota.pending_improvements && (
+                <p>{t.packageReserved(quota.pending_improvements)}</p>
+              )}
+              {(quota.remaining ?? quota.per_day_remaining) === 0 && (
+                <p>{quota.exhausted === true ? t.paidQuotaExhausted : t.quotaPending}</p>
+              )}
+            </>
+          ))}
+      </div>
+      {showPackage && onRetryQuota && (
+        <button type="button" disabled={disabled || busy} onClick={retry}>
+          {t.accountRetry}
+        </button>
+      )}
+      {visible && status?.purchaseUrl && (
+        <button
+          type="button"
+          disabled={disabled || busy || openingPurchase || status.pending}
+          onClick={() => void purchase()}
+        >
+          {t.packageBuy}
+        </button>
+      )}
+      {visible && !status?.userId && status?.purchaseUrl && <p>{t.packageGuestBonus}</p>}
+      {purchaseFailed && <p role="status">{t.packagePurchaseError}</p>}
       {status && visible && failed && (
         <p role="status">
           {failed === "AUTH_LOGOUT" ? t.accountLogoutError : t.accountError}

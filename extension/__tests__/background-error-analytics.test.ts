@@ -103,3 +103,55 @@ it.each([false, true])(
     }
   },
 );
+
+it.each([
+  ["paid", true, "paid"],
+  ["installation", true, "free"],
+  [undefined, true, "signed_in"],
+  [undefined, false, "free"],
+] as const)(
+  "labels analytics source %s (account=%s) as %s",
+  async (quota_source, account, plan) => {
+    vi.stubEnv("FIREFOX", "true");
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, {
+      permissions: { onRemoved: { addListener: vi.fn() }, contains: vi.fn(async () => true) },
+    });
+    Object.assign(browser.runtime, {
+      onInstalled: { addListener: vi.fn() },
+      getBrowserInfo: vi.fn(async () => ({ name: "Firefox" })),
+      getPlatformInfo: vi.fn(async () => ({ os: "mac", arch: "arm" })),
+    });
+    const local: Record<string, unknown> = { installation_id: "device" };
+    vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...local }));
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      Object.assign(local, values);
+    });
+    vi.mocked(browser.storage.session.get).mockResolvedValue(
+      account ? { portal_auth_session: { identity: { user_id: "account" } } } : {},
+    );
+    const events = vi
+      .spyOn(apiClient, "events")
+      .mockResolvedValue({ accepted: 1, deduplicated: 0, rejected: [] });
+    const { default: main } = await import("../entrypoints/background/index");
+    (main as unknown as () => void)();
+    const handle = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+    await handle(
+      {
+        type: "TRACK_EVENT",
+        payload: {
+          name: "result_copied",
+          properties: { quota_source },
+          context: { source: "popup" },
+        },
+      },
+      { url: "popup.html" },
+      vi.fn(),
+    );
+    const sent = events.mock.calls.flatMap(([batch]) => batch);
+    expect(sent.find((event) => event.name === "result_copied")).toMatchObject({ user_plan: plan });
+    expect(sent.find((event) => event.name === "first_result_copied")).toMatchObject({
+      user_plan: plan,
+    });
+  },
+);

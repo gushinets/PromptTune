@@ -13,6 +13,16 @@ export const ru: TranslationKeys = {
   accountSignIn: "Войти",
   accountSignOut: "Выйти",
   accountGuest: "Гость",
+  accountIdentity: (id: string) => `Аккаунт: ${id}`,
+  packageBuy: "Купить пакет Prompt Optimizer",
+  packagePurchaseError: "Не удалось открыть портал. Попробуйте ещё раз.",
+  packageNoPackage: "Купленного пакета нет. Гостевой лимит доступен отдельно.",
+  packageUnavailable: "Данные пакета недоступны. Проверьте ещё раз.",
+  packageBalance: (remaining: number, total: number) =>
+    `Доступно: ${remaining} · Куплено: ${total} улучшений`,
+  packageReserved: (n: number) => `Временно зарезервировано: ${n}`,
+  packageGuestBonus:
+    "Бесплатный бонус за email увеличивает гостевой лимит. Платный пакет покупается отдельно в портале.",
   accountSignedIn: "Аккаунт портала",
   accountPending: "Выполняется вход…",
   accountSignInAgain: "Войти повторно",

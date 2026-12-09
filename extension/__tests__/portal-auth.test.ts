@@ -1739,3 +1739,29 @@ it("clears local access when the initial logout credential read fails", async ()
   ).rejects.toThrow("Invalid or canceled");
   expect(request).not.toHaveBeenCalled();
 });
+
+it("exposes the product checkout URL without changing guest authority", async () => {
+  request.mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        enabled: true,
+        purchase_url: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+      }),
+    ),
+  );
+  expect(await portalStatus()).toMatchObject({
+    signedIn: false,
+    purchaseUrl: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+  });
+  expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
+});
+
+it.each([
+  "javascript:alert(1)",
+  "https://portal.test/ru/auth-checkout?product=other",
+  "https://portal.test/ru/auth-checkout?product=prompt-optimizer&token=secret",
+  "https://portal.test/ru/auth-checkout?product=prompt-optimizer#paid",
+])("does not expose invalid checkout %s", async (purchase_url) => {
+  request.mockResolvedValue(new Response(JSON.stringify({ enabled: true, purchase_url })));
+  expect((await portalStatus()) as unknown).not.toHaveProperty("purchaseUrl");
+});

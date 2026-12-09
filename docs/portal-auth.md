@@ -696,3 +696,49 @@ Canceled/failed native sign-in attempts become terminal independently of deletio
 Library deletion and local save resolve the active key inside the mutation lock. Remote saves bind their reservation there and refuse to commit after the active account changes.
 
 Callback progress/recovery instructions and account-state changes use persistent polite, atomic status regions. The account region exists empty before the first status response, so asynchronous guest/sign-in/reauthentication/outage transitions update an existing accessible node.
+
+## Extension purchase and balance (DEV-959)
+
+`GET /v1/auth/config` now also returns `purchase_url` (null when login is
+unconfigured). It uses the configured Portal authorization origin and region,
+with `/{region}/auth-checkout?product=prompt-optimizer`, matching the Portal
+catalog checkout. No credentials, account identifiers, price or assumed quantity
+are put in this URL. Existing clients can ignore the additive field. Chrome
+validates the public URL; local HTTP uses the same explicit loopback-only opt-in
+as login. An older backend without this field keeps login and guest execution,
+but does not expose a purchase button.
+
+The shared account control used by popup, sidepanel and standalone editors shows
+the verified account ID (delegated identity contains no email/display name),
+server-reported purchased/available units and temporary reservations. Verified
+paid absence, confirmed exhaustion, temporary reservations and lookup failure
+have separate messages. A failed refresh hides stale available capacity in both
+the account control and header, and Retry requests server data again. Guest
+email-bonus copy explicitly distinguishes free installation quota from purchase.
+
+Purchase opens an ordinary Portal tab. Its opening, closing, cancellation and
+return never create local authority or change balance. On focus, reopening, the
+existing periodic refresh, or manual Retry, the editor reads current limits from
+the backend. The existing session/owner guards and account boundary retain
+cross-device server authority and clear old account data on account changes or
+logout. An expired/revoked retained session requires reauthentication; it cannot
+silently become a guest improvement.
+
+`result_displayed`, regeneration and copy/insert events carry `quota_source`
+from the server result (`paid_receipt` also establishes paid provenance). That
+source persists with result drafts, survives delivery acknowledgment and is set
+to paid when reopening paid history. The analytics envelope uses `user_plan=paid`
+for paid results and `free` for explicit installation execution. Events without
+known execution provenance use `signed_in` for a retained account and `free` for
+a guest; a submission does not claim that a debit succeeded. First-copy events
+retain the result source. Display/copy events never debit usage: only committed
+backend execution does that.
+
+Local verification on 2026-12-09 includes mocked server-confirmation/cancellation
+paths for popup and sidepanel, balance outage/retry, account clearing and restored
+paid-copy analytics. Full backend tests ran with separate disposable PostgreSQL,
+Redis, actual Caddy log encoding and the actual Portal consumer at revision
+`bfabca05e8078932237f4fb22373d072bfc4f05f`. Live Portal offer publication, payment
+provider confirmation and the second-device Chrome acceptance still require the
+configured test offer/environment owned by DEV-962/DEV-960. These automated tests
+do not establish that a real purchase was completed.

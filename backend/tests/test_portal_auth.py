@@ -1364,3 +1364,23 @@ async def test_valid_utc_timestamp_forms_create_and_validate_session(auth, deadl
     assert response.status_code == 200
     headers = {"Authorization": f"Bearer {response.json()['session_token']}"}
     assert (await client.get("/v1/auth/session", headers=headers)).status_code == 200
+
+
+async def test_auth_config_links_only_prompt_optimizer_checkout(auth, client, monkeypatch):
+    monkeypatch.setattr(settings, "portal_region", "ru")
+    monkeypatch.setattr(
+        settings, "portal_authorize_url", "https://portal.test/ru/backend/authorize"
+    )
+    response = await client.get("/v1/auth/config")
+    assert response.status_code == 200
+    assert response.json() == {
+        "enabled": True,
+        "purchase_url": "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+    }
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_disabled_auth_config_has_no_checkout(client, monkeypatch):
+    monkeypatch.setattr(settings, "portal_service_key", None)
+    response = await client.get("/v1/auth/config")
+    assert response.json() == {"enabled": False, "purchase_url": None}

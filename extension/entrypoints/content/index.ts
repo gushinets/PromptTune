@@ -227,6 +227,7 @@ export default defineContentScript({
                 "result_displayed",
                 {
                   request_id: result.request_id,
+                  quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
                   model: result.model,
                   latency_ms: result.latency_ms,
                 },
@@ -236,6 +237,7 @@ export default defineContentScript({
                 "result_copied",
                 {
                   request_id: result.request_id,
+                  quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
                   copy_method: "hotkey_auto_insert",
                   model: result.model,
                   latency_ms: result.latency_ms,

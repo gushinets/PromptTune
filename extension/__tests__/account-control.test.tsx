@@ -2,6 +2,7 @@ import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
+import type { RateLimitInfo } from "@shared/types";
 import { AccountControl } from "../entrypoints/popup/components/AccountControl";
 
 vi.mock("@shared/constants", () => ({ BACKEND_MODE: "fastapi" }));
@@ -19,6 +20,17 @@ vi.mock("@shared/i18n", () => ({
     accountReauthRequired: "Sign in required",
     accountUnavailable: "Account unavailable",
     accountRetry: "Retry",
+    accountIdentity: (id: string) => `Account: ${id}`,
+    packageBuy: "Buy Prompt Optimizer package",
+    packagePurchaseError: "Could not open purchase",
+    packageNoPackage: "No purchased package",
+    packageUnavailable: "Package unavailable",
+    packageBalance: (remaining: number, total: number) =>
+      `Available ${remaining}; purchased ${total}`,
+    packageReserved: (n: number) => `Reserved ${n}`,
+    paidQuotaExhausted: "Package exhausted",
+    quotaPending: "Units temporarily reserved",
+    packageGuestBonus: "Email bonus is free guest quota, not a purchase",
   }),
 }));
 
@@ -28,6 +40,7 @@ interface Status {
   pending: boolean;
   sessionUnavailable?: boolean;
   userId?: string;
+  purchaseUrl?: string;
 }
 const signedIn: Status = { enabled: true, signedIn: true, pending: false, userId: "user-a" };
 const guest: Status = { enabled: true, signedIn: false, pending: false };
@@ -334,4 +347,91 @@ it("updates the existing polite live region across asynchronous account states",
     expect(host.querySelector('[role="status"]')).toBe(region);
     expect(region!.textContent).toBe(text);
   }
+});
+
+const paidQuota: RateLimitInfo = {
+  quota_source: "paid",
+  remaining: 7,
+  total: 10,
+  pending_improvements: 2,
+  exhausted: false,
+  per_day_remaining: 7,
+  per_day_total: 10,
+  per_minute_remaining: 7,
+  per_minute_total: 10,
+};
+async function mountPackage(quota: RateLimitInfo | null, unavailable = false, onRetry = vi.fn()) {
+  await act(async () =>
+    root.render(
+      <AccountControl quota={quota} quotaUnavailable={unavailable} onRetryQuota={onRetry} />,
+    ),
+  );
+  await act(async () =>
+    requests[0]!.resolve({
+      ...signedIn,
+      purchaseUrl: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+    }),
+  );
+}
+it("shows verified account and server purchased, available and reserved quantities", async () => {
+  await mountPackage(paidQuota);
+  expect(host.textContent).toContain("Account: user-a");
+  expect(host.textContent).toContain("Available 7; purchased 10");
+  expect(host.textContent).toContain("Reserved 2");
+});
+it.each([
+  [{ ...paidQuota, remaining: 0 }, "Units temporarily reserved"],
+  [{ ...paidQuota, remaining: 0, exhausted: true }, "Package exhausted"],
+])("distinguishes reservation and exhaustion %j", async (quota, message) => {
+  await mountPackage(quota);
+  expect(host.textContent).toContain(message);
+});
+it("hides stale balance on an outage and retries server status", async () => {
+  const retry = vi.fn();
+  await mountPackage(paidQuota, true, retry);
+  expect(host.textContent).toContain("Package unavailable");
+  expect(host.textContent).not.toContain("Available 7");
+  await act(async () =>
+    [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click(),
+  );
+  expect(retry).toHaveBeenCalledOnce();
+});
+it("shows verified absence separately from failed balance lookup", async () => {
+  await mountPackage({ ...paidQuota, quota_source: "installation", paid_capability_absent: true });
+  expect(host.textContent).toContain("No purchased package");
+  expect(host.textContent).not.toContain("Available 7");
+});
+it("opens product checkout without changing the displayed entitlement", async () => {
+  await mountPackage({ ...paidQuota, quota_source: "installation", paid_capability_absent: true });
+  await act(async () =>
+    [...host.querySelectorAll("button")]
+      .find((b) => b.textContent === "Buy Prompt Optimizer package")!
+      .click(),
+  );
+  expect(browser.tabs.create).toHaveBeenCalledWith({
+    url: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+  });
+  expect(host.textContent).toContain("No purchased package");
+  expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
+    expect.objectContaining({ type: "IMPROVE_REQUEST" }),
+  );
+});
+it("clears package and identity when fresh status becomes guest", async () => {
+  await mountPackage(paidQuota);
+  await focus();
+  await act(async () => requests.at(-1)!.resolve(guest));
+  expect(host.textContent).not.toContain("Available 7");
+  expect(host.textContent).not.toContain("Account: user-a");
+});
+
+it("reports failed purchase navigation without changing authority", async () => {
+  vi.mocked(browser.tabs.create).mockRejectedValueOnce(new Error("Tab unavailable"));
+  await mountPackage(paidQuota);
+  await act(async () =>
+    [...host.querySelectorAll("button")]
+      .find((b) => b.textContent === "Buy Prompt Optimizer package")!
+      .click(),
+  );
+  expect(host.textContent).toContain("Could not open purchase");
+  expect(host.textContent).toContain("Available 7; purchased 10");
 });

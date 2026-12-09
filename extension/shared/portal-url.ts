@@ -25,3 +25,23 @@ export function isPortalAuthorizeUrlAllowed(
     return false;
   }
 }
+
+/** Public product checkout; never carries credentials or grants local authority. */
+export function isPortalPurchaseUrlAllowed(
+  raw: unknown,
+  apiBaseUrl: string,
+  allowLoopbackHttp: boolean,
+): raw is string {
+  if (typeof raw !== "string") return false;
+  try {
+    const url = new URL(raw);
+    return (
+      isPortalAuthorizeUrlAllowed(raw, apiBaseUrl, allowLoopbackHttp) &&
+      /^\/[^/]+\/auth-checkout$/.test(url.pathname) &&
+      url.search === "?product=prompt-optimizer" &&
+      !raw.includes("#")
+    );
+  } catch {
+    return false;
+  }
+}

@@ -1,6 +1,6 @@
 import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
-import { isPortalAuthorizeUrlAllowed } from "./portal-url";
+import { isPortalAuthorizeUrlAllowed, isPortalPurchaseUrlAllowed } from "./portal-url";
 import {
   getInstallationId,
   POPUP_DRAFT_PREFIX,
@@ -439,10 +439,14 @@ export async function portalStatus(): Promise<{
   sessionUnavailable: boolean;
   pending: boolean;
   userId?: string;
+  purchaseUrl?: string;
 }> {
-  const config = await authRequest<{ enabled: boolean }>("config").catch(() => ({
-    enabled: null,
-  }));
+  const config = await authRequest<{ enabled: boolean; purchase_url?: unknown }>("config").catch(
+    () => ({
+      enabled: null,
+      purchase_url: undefined,
+    }),
+  );
   // Config and validation can outlive a login/logout, including same-owner refresh.
   // Retry changed samples; under continuous publication report a pending state.
   for (let sample = 0; ; sample++) {
@@ -467,6 +471,14 @@ export async function portalStatus(): Promise<{
     const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
     return {
       enabled: config.enabled,
+      ...(config.enabled &&
+      isPortalPurchaseUrlAllowed(
+        config.purchase_url,
+        API_BASE_URL,
+        import.meta.env.VITE_PORTAL_ALLOW_LOOPBACK_HTTP === "true",
+      )
+        ? { purchaseUrl: config.purchase_url }
+        : {}),
       signedIn: !changed && signedIn && !!session && session.expires_at * 1000 > Date.now(),
       sessionUnavailable: !changed && sessionUnavailable,
       pending:

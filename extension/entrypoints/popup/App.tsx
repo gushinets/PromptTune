@@ -398,7 +398,7 @@ function OptimizerApp({
           const info = extractRateLimitResponse(response);
           if (info) {
             applyQuota(info, true, "lookup");
-          }
+          } else setLimitsUnavailable(true);
         })
         .catch(() => {
           if (isCurrent()) setLimitsUnavailable(true);
@@ -414,6 +414,7 @@ function OptimizerApp({
   }>({ goal: "general", resolved: false, revision: 0 });
   const { hostname: siteHostname, goal: detectedAiGoal, resolved: siteResolved } = siteContext;
   const [layoutTargetLoading, setLayoutTargetLoading] = useState(true);
+  const [resultQuotaSource, setResultQuotaSource] = useState<"paid" | "installation" | undefined>();
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
   const [lastRequestContextKey, setLastRequestContextKey] = useState<string | null>(null);
   const [lastModel, setLastModel] = useState<string | null>(null);
@@ -596,6 +597,10 @@ function OptimizerApp({
         setEditingOriginal(draft.optimizer_screen === "input");
         setChanges(draft.changes);
         setLastRequestId(draft.lastRequestId);
+        setResultQuotaSource(
+          draft.resultQuotaSource ??
+            (draft.paidReceipt || draft.paidHistoryDelivery ? "paid" : undefined),
+        );
         setLastRequestContextKey(draft.lastRequestContextKey);
         setLastModel(draft.lastModel);
         setLastLatencyMs(draft.lastLatencyMs);
@@ -670,7 +675,6 @@ function OptimizerApp({
       {
         site_hostname: siteHostname,
         hour: new Date().getHours(),
-        user_plan: "free",
         view_mode: viewMode,
       },
       viewMode,
@@ -723,6 +727,7 @@ function OptimizerApp({
             paidHistoryDelivery: pendingPaidDelivery.current.compactHistory,
           }
         : {}),
+      resultQuotaSource,
       lastRequestId,
       lastRequestContextKey,
       lastModel,
@@ -747,6 +752,7 @@ function OptimizerApp({
       changes,
       goal,
       goalIsUserSelected,
+      resultQuotaSource,
       lastRequestId,
       lastRequestContextKey,
       lastModel,
@@ -984,13 +990,13 @@ function OptimizerApp({
   const rateLimitBadgeText =
     BACKEND_MODE !== "fastapi"
       ? t.rateLimitUnlimited
-      : !limitsLoaded
-        ? limitsUnavailable
-          ? t.rateLimitUnavailable
-          : t.rateLimitLoading
-        : isPaidQuota
-          ? t.quotaAvailable(rateLimit.remaining)
-          : t.rateLimitToday(rateLimit.remaining, rateLimit.total);
+      : limitsUnavailable
+        ? t.rateLimitUnavailable
+        : !limitsLoaded
+          ? t.rateLimitLoading
+          : isPaidQuota
+            ? t.quotaAvailable(rateLimit.remaining)
+            : t.rateLimitToday(rateLimit.remaining, rateLimit.total);
 
   const handleTooltipBlur = useCallback((event: FocusEvent<HTMLDivElement>) => {
     const nextTarget = event.relatedTarget as Node | null;
@@ -1183,6 +1189,7 @@ function OptimizerApp({
         setResultContext({ mode: audienceMode, goal });
         setChanges(result.changes ?? []);
         setLastRequestId(result.request_id);
+        setResultQuotaSource(result.paid_receipt ? "paid" : result.rate_limit?.quota_source);
         setLastRequestContextKey(currentRequestContextKey);
         setLastModel(result.model ?? null);
         setLastLatencyMs(typeof result.latency_ms === "number" ? result.latency_ms : null);
@@ -1191,7 +1198,11 @@ function OptimizerApp({
         if (isRegeneration) {
           void trackEvent(
             "result_regenerated",
-            { attempt_n: nextAttempt, request_id: result.request_id },
+            {
+              attempt_n: nextAttempt,
+              request_id: result.request_id,
+              quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
+            },
             viewMode,
           );
         }
@@ -1199,6 +1210,7 @@ function OptimizerApp({
           "result_displayed",
           {
             request_id: result.request_id,
+            quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
             model: result.model,
             latency_ms: result.latency_ms,
           },
@@ -1353,6 +1365,7 @@ function OptimizerApp({
     setError(null);
     setEditingOriginal(false);
     setLastRequestId(null);
+    setResultQuotaSource(undefined);
     setLastRequestContextKey(null);
     setLastModel(null);
     setLastLatencyMs(null);
@@ -1526,23 +1539,25 @@ function OptimizerApp({
               {showRateLimitTooltip && <span className="status-dot" />}
               <span className="sr-only">{rateLimitBadgeText}</span>
               <span aria-hidden="true">
-                {BACKEND_MODE === "fastapi" && limitsLoaded
-                  ? rateLimit.total > 0
-                    ? `${rateLimit.remaining}/${rateLimit.total}`
-                    : String(rateLimit.remaining)
-                  : BACKEND_MODE !== "fastapi"
-                    ? "∞"
-                    : limitsUnavailable
-                      ? "—"
-                      : "…"}
+                {BACKEND_MODE === "fastapi" && limitsUnavailable
+                  ? "—"
+                  : BACKEND_MODE === "fastapi" && limitsLoaded
+                    ? rateLimit.total > 0
+                      ? `${rateLimit.remaining}/${rateLimit.total}`
+                      : String(rateLimit.remaining)
+                    : BACKEND_MODE !== "fastapi"
+                      ? "∞"
+                      : limitsUnavailable
+                        ? "—"
+                        : "…"}
               </span>
             </button>
             {showRateLimitTooltip && showTooltip && (
               <div className="rate-limit-tooltip" id={RATE_LIMIT_TOOLTIP_ID} role="tooltip">
-                {!limitsLoaded && !limitsUnavailable ? (
-                  <p>{t.tooltipLoading}</p>
-                ) : !limitsLoaded ? (
+                {limitsUnavailable ? (
                   <p>{t.tooltipUnavailable}</p>
+                ) : !limitsLoaded ? (
+                  <p>{t.tooltipLoading}</p>
                 ) : isPaidQuota ? (
                   <p>
                     <strong>{t.quotaAvailable(rateLimit.remaining)}</strong>
@@ -1567,6 +1582,9 @@ function OptimizerApp({
       <AccountControl
         disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
+        quota={quotaInfo}
+        quotaUnavailable={limitsUnavailable}
+        onRetryQuota={() => recoverQuota()}
         onOpenPaidIntent={() => {
           const revision = ++draftRevision.current;
           return () => revision === draftRevision.current;
@@ -1626,6 +1644,7 @@ function OptimizerApp({
           setResultContext({ mode: operation.audience_mode, goal: operation.goal });
           setChanges(result.changes ?? []);
           setLastRequestId(result.request_id);
+          setResultQuotaSource("paid");
           setLastRequestContextKey(
             `${operation.audience_mode}|${operation.goal}|${operation.original_text.trim()}`,
           );
@@ -1776,6 +1795,7 @@ function OptimizerApp({
                           saveDisabled={isOriginalOverLimit || layoutTransition}
                           onSave={handleSave}
                           requestId={lastRequestId}
+                          quotaSource={resultQuotaSource}
                           source={viewMode}
                           model={lastModel}
                           latencyMs={lastLatencyMs}

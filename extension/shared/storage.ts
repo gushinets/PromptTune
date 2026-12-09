@@ -62,6 +62,7 @@ export interface PopupSessionDraft {
   changes: string[];
   goal: ImproveGoal | null;
   goalIsUserSelected?: boolean;
+  resultQuotaSource?: "paid" | "installation";
   lastRequestId: string | null;
   lastRequestContextKey: string | null;
   lastModel: string | null;
@@ -174,6 +175,9 @@ export function isPopupSessionDraft(value: unknown): value is PopupSessionDraft 
 
   const draft = value as Record<string, unknown>;
   return (
+    (draft.resultQuotaSource === undefined ||
+      draft.resultQuotaSource === "paid" ||
+      draft.resultQuotaSource === "installation") &&
     (draft.paidHistoryDelivery === undefined || hasPopupPaidHistoryDelivery(draft)) &&
     (draft.saveOnEditOnly === undefined || typeof draft.saveOnEditOnly === "boolean") &&
     (draft.goalIsUserSelected === undefined || typeof draft.goalIsUserSelected === "boolean") &&

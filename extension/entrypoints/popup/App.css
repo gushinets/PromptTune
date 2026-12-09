@@ -1271,3 +1271,10 @@ textarea.improved-textarea {
   white-space: nowrap;
   text-align: left;
 }
+
+.account-identity {
+  overflow-wrap: anywhere;
+}
+.package-status p {
+  margin: 4px 0;
+}
