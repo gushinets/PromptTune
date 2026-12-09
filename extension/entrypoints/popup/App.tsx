@@ -423,6 +423,24 @@ function OptimizerApp({
     },
     [t],
   );
+  const recoverQuota = useCallback(
+    (paidRefusal = false, refusalError?: ErrorInfo, offer = true) => {
+      if (paidRefusal && refusalError) pendingPaidRefusal.current = refusalError;
+      const isCurrent = startQuotaLookup();
+      void sendViewMessage({ type: "GET_LIMITS" })
+        .then((response) => {
+          if (!isCurrent()) return;
+          const info = extractRateLimitResponse(response);
+          if (info) {
+            applyQuota(info, offer, "lookup");
+          } else markLimitsUnavailable();
+        })
+        .catch(() => {
+          if (isCurrent()) markLimitsUnavailable();
+        });
+    },
+    [applyQuota, startQuotaLookup, markLimitsUnavailable],
+  );
   // Request publication belongs to the editor, so dismissing the modal cannot
   // discard a successful challenge. A rejected retry must not supersede it.
   const emailRequestOwner = useRef({
@@ -455,28 +473,16 @@ function OptimizerApp({
       const pending = extractRateLimitResponse(response);
       if (pending) {
         owner.acceptedRequest = request;
+        const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
+        const previousMutation = quotaMutationVersion.current;
         applyQuota(pending, false, "email");
+        // Publishing installation data invalidates reads already in flight.
+        // Replace that read so returning purchases still reach the editor.
+        if (hadPendingLookup && quotaMutationVersion.current !== previousMutation)
+          recoverQuota(false, undefined, false);
       }
     },
-    [applyQuota],
-  );
-  const recoverQuota = useCallback(
-    (paidRefusal = false, refusalError?: ErrorInfo) => {
-      if (paidRefusal && refusalError) pendingPaidRefusal.current = refusalError;
-      const isCurrent = startQuotaLookup();
-      void sendViewMessage({ type: "GET_LIMITS" })
-        .then((response) => {
-          if (!isCurrent()) return;
-          const info = extractRateLimitResponse(response);
-          if (info) {
-            applyQuota(info, true, "lookup");
-          } else markLimitsUnavailable();
-        })
-        .catch(() => {
-          if (isCurrent()) markLimitsUnavailable();
-        });
-    },
-    [applyQuota, startQuotaLookup, markLimitsUnavailable],
+    [applyQuota, recoverQuota],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;

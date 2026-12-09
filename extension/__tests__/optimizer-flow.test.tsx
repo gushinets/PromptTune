@@ -1554,3 +1554,119 @@ it("revalidates paid quota when an initial lookup is still outstanding at submis
   );
   expect(host.textContent).toContain("Available: 4 · Purchased: 10");
 });
+
+it.each([
+  ["focus", "paid"],
+  ["poll", "paid"],
+  ["focus", "absent"],
+  ["poll", "absent"],
+] as const)(
+  "revalidates package state after a dismissed email reply supersedes a pending %s lookup (%s)",
+  async (trigger, outcome) => {
+    await act(async () => root.unmount());
+    if (trigger === "poll") vi.useFakeTimers();
+    const installation = {
+      quota_source: "installation" as const,
+      paid_access_status: "absent" as const,
+      paid_capability_absent: true,
+      remaining: 0,
+      total: 50,
+      exhausted: true,
+      per_day_remaining: 0,
+      per_day_total: 50,
+      per_minute_remaining: 10,
+      per_minute_total: 10,
+    };
+    const paid = {
+      ...installation,
+      quota_source: "paid" as const,
+      paid_access_status: undefined,
+      paid_capability_absent: undefined,
+      remaining: 12,
+      total: 15,
+      per_day_remaining: 12,
+      per_day_total: 15,
+      exhausted: false,
+    };
+    let finishEmail!: (value: unknown) => void;
+    const lookups: ((value: unknown) => void)[] = [];
+    let initial = true;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return {
+          enabled: true,
+          signedIn: true,
+          pending: false,
+          user: { email: "buyer@example.com" },
+        };
+      if (type === "GET_LIMITS") {
+        if (initial) {
+          initial = false;
+          return { rate_limit: installation };
+        }
+        return new Promise((resolve) => lookups.push(resolve));
+      }
+      if (type === "REQUEST_EMAIL_BONUS")
+        return new Promise((resolve) => {
+          finishEmail = resolve;
+        });
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode="sidepanel" />));
+    await typeOriginal("Improve after purchasing capacity");
+    await click("Get 50 more improvements?");
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>('input[aria-label="Email"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field,
+        "buyer@example.com",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    );
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
+    else await act(async () => vi.advanceTimersByTime(60_000));
+    expect(lookups).toHaveLength(1);
+    await act(async () =>
+      finishEmail({
+        rate_limit: {
+          ...installation,
+          email: "buyer@example.com",
+          verification_pending: true,
+        },
+      }),
+    );
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(lookups).toHaveLength(2);
+    await click("Get 50 more improvements?");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("buyer@example.com");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () =>
+      lookups[0]!({ rate_limit: { ...paid, remaining: 13, per_day_remaining: 13 } }),
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("0/50");
+    await act(async () =>
+      lookups[1]!({
+        rate_limit:
+          outcome === "paid"
+            ? paid
+            : { ...installation, email: "buyer@example.com", verification_pending: true },
+      }),
+    );
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain(
+      outcome === "paid" ? "12/15" : "0/50",
+    );
+    if (outcome === "paid") expect(host.textContent).not.toContain("No purchased package");
+    expect(button("Improve").disabled).toBe(outcome !== "paid");
+  },
+);

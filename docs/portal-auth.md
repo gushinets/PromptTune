@@ -781,6 +781,12 @@ after a lost response. Their UI quota-refusal field stays unchanged, so provider
 are not relabeled as reservation/exhaustion refusals. Display/copy events never debit usage: only committed
 backend execution does that.
 
+A successful email-code reply after closing its dialog preserves the pending
+verification. If publishing its installation counters invalidates a package lookup
+already in flight (for example after returning from checkout), the editor starts a
+replacement lookup so the new paid balance becomes available without another
+focus or poll.
+
 Local verification on 2026-12-09 includes mocked server-confirmation/cancellation
 paths for popup and sidepanel, balance outage/retry, account clearing and restored
 paid-copy analytics. Full backend tests ran with separate disposable PostgreSQL,
