@@ -208,12 +208,18 @@ export const apiClient = {
       apiClient.validateImproveInput(req.text);
       await options.beforeInstallation?.();
       signal?.throwIfAborted();
-      return await post<ImproveRequest, ImproveResponse>(
+      const result = await post<ImproveRequest, ImproveResponse>(
         "/v1/improve",
         request,
         signal,
         expectedEpoch,
       );
+      // A checked paid path returning null permits installation fallback. Preserve
+      // that observation when the editor replaces its previous quota snapshot.
+      if (options.allowPaid !== false && result.rate_limit?.quota_source === "installation") {
+        result.rate_limit = { ...result.rate_limit, paid_capability_absent: true };
+      }
+      return result;
     } catch (error) {
       rememberInputLengthError(error);
       throw error;

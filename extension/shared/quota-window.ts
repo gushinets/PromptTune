@@ -89,6 +89,7 @@ export async function openQuotaWindow(
       goal,
       result_context: result ? { mode: "ai", goal } : undefined,
       paidReceipt: result?.paid_receipt,
+      resultQuotaSource: result?.paid_receipt ? "paid" : result?.rate_limit?.quota_source,
       lastRequestId: result?.request_id ?? null,
       lastRequestContextKey: result ? `ai|${goal}|${original.trim()}` : null,
       lastModel: result?.model ?? null,

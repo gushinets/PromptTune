@@ -1887,3 +1887,72 @@ it("keeps storage available after many confirmed failures with large CJK prompts
       ?.improved_text,
   ).toBe("paid result");
 });
+
+it.each([
+  [403, "paid_access_denied"],
+  [503, "paid_access_disabled"],
+] as const)(
+  "keeps verified package absence in successful installation quota (%s)",
+  async (status, code) => {
+    const quota = {
+      quota_source: "installation",
+      remaining: 6,
+      total: 50,
+      per_minute_remaining: 6,
+      per_minute_total: 50,
+      per_day_remaining: 6,
+      per_day_total: 50,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        switch (new URL(url).pathname) {
+          case "/v1/config":
+            return reply({ prompt_input_max_chars: 10000 });
+          case "/v1/paid-access":
+            return reply({ detail: { code } }, status);
+          case "/v1/improve":
+            return reply({
+              request_id: "installation-result",
+              improved_text: "Result",
+              rate_limit: quota,
+            });
+          default:
+            throw new Error("Unexpected route");
+        }
+      }),
+    );
+    const result = await apiClient.improve(req, undefined, "epoch-a");
+    expect(result.rate_limit).toEqual({ ...quota, paid_capability_absent: true });
+    expect(keys).toHaveLength(0);
+  },
+);
+
+it("does not claim package absence when paid lookup is bypassed", async () => {
+  const quota = {
+    quota_source: "installation",
+    remaining: 6,
+    total: 50,
+    per_minute_remaining: 6,
+    per_minute_total: 50,
+    per_day_remaining: 6,
+    per_day_total: 50,
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+      if (path === "/v1/improve")
+        return reply({
+          request_id: "installation-result",
+          improved_text: "Result",
+          rate_limit: quota,
+        });
+      throw new Error(`Unexpected route ${path}`);
+    }),
+  );
+  const result = await apiClient.improve(req, undefined, "epoch-a", { allowPaid: false });
+  expect(result.rate_limit).toEqual(quota);
+  expect(result.rate_limit).not.toHaveProperty("paid_capability_absent");
+});

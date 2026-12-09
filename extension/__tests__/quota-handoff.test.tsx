@@ -56,6 +56,7 @@ afterEach(async () => {
   window.history.replaceState({}, "", "/");
   host.remove();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 it.each(["slow", "failed"])(
   "shows the hotkey's offer immediately from the successful response while quota refresh is %s",
@@ -526,3 +527,59 @@ it("retains the paid receipt without acknowledging when quota-window creation fa
     expect.objectContaining({ type: "ACK_PAID_RESULT" }),
   );
 });
+
+it.each(["installation", "paid"] as const)(
+  "retains %s result provenance through the hotkey quota window",
+  async (quota_source) => {
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      if ((raw as { type: string }).type === "GET_LIMITS") return { rate_limit: quota };
+      return { ok: true };
+    });
+    await openQuotaWindow(
+      "Original",
+      {
+        request_id: "hotkey-result",
+        improved_text: "Hotkey result",
+        rate_limit: { ...quota, quota_source },
+        ...(quota_source === "paid"
+          ? {
+              paid_receipt: {
+                journal_key: "journal",
+                idempotency_key: "key",
+                operation_id: "hotkey-result",
+              },
+            }
+          : {}),
+      },
+      { id: 42 } as never,
+    );
+    const options = vi.mocked(browser.windows.create).mock.calls.at(-1)![0]!;
+    const session = await loadSelectionSession(
+      new URL(String(options.url), "https://extension.test").search,
+    );
+    expect(session.initialDraft?.resultQuotaSource).toBe(quota_source);
+    await act(async () => root.render(<App {...session} />));
+    const close = host.querySelector<HTMLButtonElement>("[data-close]");
+    if (close) await act(async () => close.click());
+    const clipboard = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "navigator",
+      Object.assign(Object.create(navigator), { clipboard: { writeText: clipboard } }),
+    );
+    const copy = [...host.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Copy"),
+    );
+    expect(copy).toBeDefined();
+    await act(async () => copy!.click());
+    expect(clipboard).toHaveBeenCalledWith("Hotkey result");
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "TRACK_EVENT",
+        payload: expect.objectContaining({
+          name: "result_copied",
+          properties: expect.objectContaining({ quota_source }),
+        }),
+      }),
+    );
+  },
+);
