@@ -731,7 +731,10 @@ capacity and zero-balance banners/styling in the account control and header, and
 Retry requests server data again. Installation availability and package-lookup
 availability are tracked separately: a successful email reply can restore the
 fresh installation counter while a signed-in account still sees its package
-lookup outage. An email reply cannot restore an unavailable paid snapshot. Guest
+lookup outage. An email reply cannot restore an unavailable paid snapshot.
+Guest quota warnings and the email-verification entry point depend on installation
+availability, so a successful code request keeps verification reachable even if
+the separate package lookup is unavailable. Guest
 email-bonus copy explicitly distinguishes free installation quota from purchase.
 
 Purchase opens an ordinary Portal tab. Its opening, closing, cancellation and

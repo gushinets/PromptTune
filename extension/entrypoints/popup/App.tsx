@@ -1008,8 +1008,8 @@ function OptimizerApp({
     isOriginalOverLimit,
     isExhausted,
   ]);
-  const showQuotaWarnings = !limitsUnavailable && !packageLookupUnavailable;
   const isPaidQuota = quotaInfo?.quota_source === "paid";
+  const showQuotaWarnings = !limitsUnavailable && (!isPaidQuota || !packageLookupUnavailable);
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
   const isWarning =
     BACKEND_MODE === "fastapi" && limitsLoaded

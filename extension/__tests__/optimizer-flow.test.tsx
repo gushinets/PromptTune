@@ -843,7 +843,8 @@ it.each(["paid", "outage"] as const)(
       expect(host.textContent).not.toContain("No purchased package");
     } else {
       expect(host.textContent).toContain("Package data unavailable");
-      expect(host.querySelector(".upgrade-banner")).toBeNull();
+      // The late email reply supplies fresh installation quota independently.
+      expect(host.querySelector(".upgrade-banner")?.textContent).toContain("free improvements");
     }
   },
 );
@@ -1049,3 +1050,82 @@ it.each([false, true])(
     if (account) expect(host.textContent).toContain("Package data unavailable");
   },
 );
+
+it("lets a guest resume email verification after quota refresh fails but code request succeeds", async () => {
+  await act(async () => root.unmount());
+  let unavailable = false;
+  const quota = {
+    quota_source: "installation",
+    remaining: 0,
+    total: 50,
+    exhausted: true,
+    per_day_remaining: 0,
+    per_day_total: 50,
+    per_minute_remaining: 0,
+    per_minute_total: 50,
+  };
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type } = raw as { type: string };
+    if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+    if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+    if (type === "GET_LIMITS") {
+      if (unavailable) throw new Error("offline");
+      return { rate_limit: quota };
+    }
+    if (type === "REQUEST_EMAIL_BONUS")
+      return {
+        rate_limit: {
+          ...quota,
+          email: "guest@example.com",
+          verification_pending: true,
+        },
+      };
+    if (type === "CONFIRM_EMAIL_BONUS")
+      return {
+        rate_limit: {
+          ...quota,
+          remaining: 50,
+          per_day_remaining: 50,
+          exhausted: false,
+          email_verified: true,
+          bonus_claimed: true,
+        },
+      };
+    return { ok: true };
+  });
+  root = createRoot(host);
+  await act(async () => root.render(<App />));
+  await click("Get 50 more improvements?");
+  unavailable = true;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(host.querySelector(".upgrade-banner")).toBeNull();
+  const input = async (label: string, value: string) => {
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  const submit = async () => {
+    await act(async () =>
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    );
+  };
+  await input("Email", "guest@example.com");
+  await submit();
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(host.querySelector(".upgrade-banner")?.textContent).toContain("Get 50 more improvements?");
+  expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("0/50");
+  await click("Get 50 more improvements?");
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
+  await input("Verification code", "123456");
+  await submit();
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
+  expect(host.querySelector(".upgrade-banner")).toBeNull();
+});
