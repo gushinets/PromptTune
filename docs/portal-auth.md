@@ -734,7 +734,9 @@ fresh installation counter while a signed-in account still sees its package
 lookup outage. An email reply cannot restore an unavailable paid snapshot.
 Guest quota warnings and the email-verification entry point depend on installation
 availability, so a successful code request keeps verification reachable even if
-the separate package lookup is unavailable. Guest
+the separate package lookup is unavailable. A pending email challenge also has a
+separate resume action outside quota-status banners. Later focus or periodic
+lookup failures hide stale quota, but cannot remove the code-entry action. Guest
 email-bonus copy explicitly distinguishes free installation quota from purchase.
 
 Purchase opens an ordinary Portal tab. Its opening, closing, cancellation and

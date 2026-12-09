@@ -1011,6 +1011,11 @@ function OptimizerApp({
   const isPaidQuota = quotaInfo?.quota_source === "paid";
   const showQuotaWarnings = !limitsUnavailable && (!isPaidQuota || !packageLookupUnavailable);
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
+  const canResumeEmailVerification =
+    BACKEND_MODE === "fastapi" &&
+    !isPaidQuota &&
+    quotaInfo?.verification_pending === true &&
+    !quotaInfo.bonus_claimed;
   const isWarning =
     BACKEND_MODE === "fastapi" && limitsLoaded
       ? rateLimit.remaining > 0 && rateLimit.remaining <= 10
@@ -1735,6 +1740,13 @@ function OptimizerApp({
             }
           />
         )}
+        {canResumeEmailVerification &&
+          !showEmailBonus &&
+          !(activeTab === "improve" && showQuotaWarnings && isExhausted && !isQuotaPending) && (
+            <button type="button" className="btn-secondary" onClick={() => setShowEmailBonus(true)}>
+              {t.emailBonusConfirm}
+            </button>
+          )}
         {activeTab === "improve" ? (
           <>
             {showQuotaWarnings && isExhausted && (
