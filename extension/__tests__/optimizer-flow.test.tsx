@@ -847,3 +847,122 @@ it.each(["paid", "outage"] as const)(
     }
   },
 );
+
+it.each([
+  ["popup", "paid"],
+  ["sidepanel", "paid"],
+  ["sidepanel", "revoked"],
+] as const)(
+  "keeps newer package state while a late installation result is revalidated (%s, %s)",
+  async (viewMode, after) => {
+    await act(async () => root.unmount());
+    const installation = {
+      quota_source: "installation",
+      paid_access_status: "absent",
+      paid_capability_absent: true,
+      remaining: 4,
+      total: 50,
+      exhausted: false,
+      per_day_remaining: 4,
+      per_day_total: 50,
+      per_minute_remaining: 4,
+      per_minute_total: 50,
+    };
+    const paid = {
+      ...installation,
+      quota_source: "paid",
+      paid_access_status: undefined,
+      paid_capability_absent: false,
+      remaining: 12,
+      total: 15,
+      per_day_remaining: 12,
+      per_day_total: 15,
+    };
+    let phase = "initial";
+    let finishImprove!: (value: unknown) => void;
+    let finishQuota!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return { enabled: true, signedIn: true, pending: false, userId: "owner" };
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          finishImprove = resolve;
+        });
+      if (type === "GET_LIMITS") {
+        if (phase === "revalidate")
+          return new Promise((resolve) => {
+            finishQuota = resolve;
+          });
+        return { rate_limit: phase === "paid" ? paid : installation };
+      }
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await typeOriginal("Original");
+    await click("Improve");
+    expect(finishImprove).toBeTypeOf("function");
+    phase = "paid";
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+    phase = "revalidate";
+    await act(async () =>
+      finishImprove({
+        type: "IMPROVE_RESULT",
+        payload: {
+          request_id: "installation-result",
+          improved_text: "Installation result",
+          rate_limit: { ...installation, remaining: 3, per_day_remaining: 3 },
+        },
+      }),
+    );
+    expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Installation result",
+    );
+    expect(finishQuota).toBeTypeOf("function");
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "TRACK_EVENT",
+        payload: expect.objectContaining({
+          name: "result_displayed",
+          properties: expect.objectContaining({ quota_source: "installation" }),
+        }),
+      }),
+    );
+    await act(async () =>
+      finishQuota({
+        rate_limit:
+          after === "paid" ? { ...paid, remaining: 9, per_day_remaining: 9 } : installation,
+      }),
+    );
+    if (after === "paid") expect(host.textContent).toContain("Available: 9 · Purchased: 15");
+    else {
+      expect(host.textContent).toContain("No purchased package");
+      expect(host.textContent).not.toContain("Purchased: 15");
+    }
+    const clipboard = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "navigator",
+      Object.assign(Object.create(navigator), { clipboard: { writeText: clipboard } }),
+    );
+    try {
+      await click("Copy");
+      expect(clipboard).toHaveBeenCalledWith("Installation result");
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "TRACK_EVENT",
+          payload: expect.objectContaining({
+            name: "result_copied",
+            properties: expect.objectContaining({ quota_source: "installation" }),
+          }),
+        }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);

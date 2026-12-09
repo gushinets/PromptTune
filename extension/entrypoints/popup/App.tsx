@@ -353,16 +353,21 @@ function OptimizerApp({
   const [emailBonusNotice, setEmailBonusNotice] = useState(false);
   const pendingPaidRefusal = useRef<ErrorInfo | null>(null);
   const applyQuota = useCallback(
-    (info: RateLimitInfo, offer = false, source: "mutation" | "lookup" | "email" = "mutation") => {
-      if (source === "email") {
-        // Email endpoints update only installation quota. They do not observe
-        // package authority and must not overwrite a newer paid snapshot.
+    (
+      info: RateLimitInfo,
+      offer = false,
+      source: "mutation" | "lookup" | "email" | "installation-result" = "mutation",
+    ) => {
+      const installationOnly = source === "email" || source === "installation-result";
+      if (installationOnly) {
+        // Installation counters do not observe current package authority. Keep
+        // the latest package snapshot while a result's earlier lookup is revalidated.
         const previous = quotaSnapshot.current;
         if (previous?.quota_source === "paid") return;
         info = {
           ...info,
-          paid_access_status: previous?.paid_access_status,
-          paid_capability_absent: previous?.paid_capability_absent,
+          paid_access_status: previous?.paid_access_status ?? info.paid_access_status,
+          paid_capability_absent: previous?.paid_capability_absent ?? info.paid_capability_absent,
         };
       }
       if (source !== "lookup") quotaMutationVersion.current += 1;
@@ -394,7 +399,7 @@ function OptimizerApp({
         setShowEmailBonus(false);
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
       setQuotaInfo(info);
-      if (source !== "email") setLimitsUnavailable(false);
+      if (!installationOnly) setLimitsUnavailable(false);
       setLimitsLoaded(true);
       if (
         BACKEND_MODE === "fastapi" &&
@@ -1235,9 +1240,15 @@ function OptimizerApp({
           viewMode,
         );
         if (result.rate_limit) {
-          applyQuota(result.rate_limit, true);
-          setLimitsUnavailable(false);
-          setLimitsLoaded(true);
+          if (
+            result.rate_limit.quota_source === "installation" &&
+            (result.rate_limit.paid_access_status || quotaSnapshot.current?.quota_source === "paid")
+          ) {
+            applyQuota(result.rate_limit, true, "installation-result");
+            recoverQuota();
+          } else {
+            applyQuota(result.rate_limit, true);
+          }
         } else if (result.paid_receipt) {
           recoverQuota();
         }

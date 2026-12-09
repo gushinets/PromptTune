@@ -720,7 +720,11 @@ both permit the existing installation execution fallback, but only `absent` sets
 `paid_capability_absent=true`. Disabled lookup never claims that no package was
 purchased. Email request/confirmation updates installation counters while preserving
 the latest package observation; a late email reply cannot replace a newer paid
-snapshot or clear a paid lookup outage. A failed refresh hides stale available
+snapshot or clear a paid lookup outage. A successful installation result likewise
+cannot replace an already observed paid package with its earlier access lookup.
+The editor revalidates the account balance after such a fallback result while
+retaining installation provenance for its display/copy analytics. The fresh read
+can confirm either current capacity or that the package is no longer available. A failed refresh hides stale available
 capacity and zero-balance banners/styling in the account control and header, and
 Retry requests server data again. Guest
 email-bonus copy explicitly distinguishes free installation quota from purchase.
