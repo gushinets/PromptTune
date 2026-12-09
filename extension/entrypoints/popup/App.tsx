@@ -1801,7 +1801,7 @@ function OptimizerApp({
             }
           />
         )}
-        {BACKEND_MODE === "fastapi" && limitsUnavailable && (
+        {BACKEND_MODE === "fastapi" && (limitsUnavailable || packageLookupUnavailable) && (
           <button type="button" className="btn-secondary" onClick={() => recoverQuota()}>
             {t.rateLimitRetry}
           </button>

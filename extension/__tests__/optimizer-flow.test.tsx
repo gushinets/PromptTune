@@ -969,11 +969,17 @@ it.each([
   },
 );
 
-it.each([false, true])(
-  "restores installation quota after email confirmation without clearing paid lookup failure (account=%s)",
-  async (account) => {
+it.each([
+  [false, "popup"],
+  [false, "sidepanel"],
+  [true, "popup"],
+  [true, "sidepanel"],
+] as const)(
+  "keeps checkout recovery after email confirmation restores installation quota (account=%s, %s)",
+  async (account, viewMode) => {
     await act(async () => root.unmount());
     let unavailable = false;
+    let confirmed = false;
     const quota = {
       quota_source: "installation",
       remaining: 0,
@@ -984,6 +990,14 @@ it.each([false, true])(
       per_minute_remaining: 0,
       per_minute_total: 50,
     };
+    const confirmedQuota = {
+      ...quota,
+      remaining: 50,
+      per_day_remaining: 50,
+      bonus_claimed: true,
+      email_verified: true,
+      exhausted: false,
+    };
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
       const { type } = raw as { type: string };
       if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
@@ -992,34 +1006,28 @@ it.each([false, true])(
           enabled: true,
           signedIn: account,
           pending: false,
+          purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
           ...(account ? { userId: "owner" } : {}),
         };
       if (type === "GET_LIMITS") {
         if (unavailable) throw new Error("offline");
         return {
           rate_limit: {
-            ...quota,
+            ...(confirmed ? confirmedQuota : quota),
             ...(account ? { paid_access_status: "absent", paid_capability_absent: true } : {}),
           },
         };
       }
       if (type === "REQUEST_EMAIL_BONUS")
         return { rate_limit: { ...quota, verification_pending: true } };
-      if (type === "CONFIRM_EMAIL_BONUS")
-        return {
-          rate_limit: {
-            ...quota,
-            remaining: 50,
-            per_day_remaining: 50,
-            bonus_claimed: true,
-            email_verified: true,
-            exhausted: false,
-          },
-        };
+      if (type === "CONFIRM_EMAIL_BONUS") {
+        confirmed = true;
+        return { rate_limit: confirmedQuota };
+      }
       return { ok: true };
     });
     root = createRoot(host);
-    await act(async () => root.render(<App />));
+    await act(async () => root.render(<App viewMode={viewMode} />));
     await click("Get 50 more improvements?");
     const input = async (label: string, value: string) => {
       await act(async () => {
@@ -1049,6 +1057,19 @@ it.each([false, true])(
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
     expect(host.querySelector(".rate-limit-badge")?.textContent).not.toContain("unavailable");
     if (account) expect(host.textContent).toContain("Package data unavailable");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    if (!account) expect(button("Sign in").disabled).toBe(false);
+    await typeOriginal("Use the confirmed guest quota");
+    expect(button("Improve").disabled).toBe(false);
+    expect(button("Retry limits").disabled).toBe(false);
+    unavailable = false;
+    await click("Retry limits");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(
+      [...host.querySelectorAll("button")].some((item) => item.textContent === "Retry limits"),
+    ).toBe(false);
   },
 );
 

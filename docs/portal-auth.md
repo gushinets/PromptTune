@@ -781,6 +781,11 @@ after a lost response. Their UI quota-refusal field stays unchanged, so provider
 are not relabeled as reservation/exhaustion refusals. Display/copy events never debit usage: only committed
 backend execution does that.
 
+The manual limits retry stays available while either execution limits or package
+availability remain unavailable. Confirming an email bonus can restore guest
+execution without clearing the failed package lookup; retrying that lookup also
+restores eligible checkout after it succeeds.
+
 A successful email-code reply after closing its dialog preserves the pending
 verification. If publishing its installation counters invalidates a package lookup
 already in flight (for example after returning from checkout), the editor starts a
