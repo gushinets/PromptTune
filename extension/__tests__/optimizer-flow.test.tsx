@@ -1691,3 +1691,108 @@ it.each([
     expect(button("Improve").disabled).toBe(outcome !== "paid");
   },
 );
+
+it.each([
+  ["popup", "focus", false],
+  ["sidepanel", "focus", false],
+  ["popup", "poll", false],
+  ["sidepanel", "poll", false],
+  ["sidepanel", "focus", true],
+  ["sidepanel", "poll", true],
+] as const)(
+  "keeps renewed installation quota when a dismissed email reply arrives after %s %s (later outage=%s)",
+  async (viewMode, trigger, laterOutage) => {
+    await act(async () => root.unmount());
+    if (trigger === "poll") vi.useFakeTimers();
+    const expired = {
+      quota_source: "installation" as const,
+      remaining: 0,
+      total: 50,
+      exhausted: true,
+      next_reset_at: "2027-01-15T21:00:00Z",
+      per_day_remaining: 0,
+      per_day_total: 50,
+      per_minute_remaining: 10,
+      per_minute_total: 10,
+    };
+    const renewed = {
+      ...expired,
+      remaining: 50,
+      per_day_remaining: 50,
+      exhausted: false,
+      next_reset_at: "2027-02-15T21:00:00Z",
+    };
+    let current = expired;
+    let offline = false;
+    let finishEmail!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+      if (type === "GET_LIMITS") {
+        if (offline) throw new Error("offline");
+        return { rate_limit: current };
+      }
+      if (type === "REQUEST_EMAIL_BONUS")
+        return new Promise((resolve) => {
+          finishEmail = resolve;
+        });
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await typeOriginal("Use the renewed monthly allowance");
+    await click("Get 50 more improvements?");
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>('input[aria-label="Email"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field,
+        "guest@example.com",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    );
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    current = renewed;
+    if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
+    else await act(async () => vi.advanceTimersByTime(60_000));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
+    if (laterOutage) {
+      offline = true;
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("—");
+    }
+    const improveDisabled = button("Improve").disabled;
+    if (!laterOutage) expect(improveDisabled).toBe(false);
+    const lookupCount = vi
+      .mocked(browser.runtime.sendMessage)
+      .mock.calls.filter(([raw]) => (raw as { type: string }).type === "GET_LIMITS").length;
+    await act(async () =>
+      finishEmail({
+        rate_limit: {
+          ...expired,
+          email: "guest@example.com",
+          verification_pending: true,
+          verification_resend_at: "2027-01-15T21:01:00Z",
+        },
+      }),
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain(
+      laterOutage ? "—" : "50/50",
+    );
+    expect(button("Improve").disabled).toBe(improveDisabled);
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(
+      vi
+        .mocked(browser.runtime.sendMessage)
+        .mock.calls.filter(([raw]) => (raw as { type: string }).type === "GET_LIMITS"),
+    ).toHaveLength(lookupCount);
+    await click("Confirm email");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+  },
+);

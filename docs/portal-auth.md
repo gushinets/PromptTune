@@ -790,7 +790,9 @@ A successful email-code reply after closing its dialog preserves the pending
 verification. If publishing its installation counters invalidates a package lookup
 already in flight (for example after returning from checkout), the editor starts a
 replacement lookup so the new paid balance becomes available without another
-focus or poll.
+focus or poll. If a newer installation snapshot was accepted while the email
+request was pending, only its verification details are published: the newer
+counters, reset date and availability state remain intact.
 
 Local verification on 2026-12-09 includes mocked server-confirmation/cancellation
 paths for popup and sidepanel, balance outage/retry, account clearing and restored

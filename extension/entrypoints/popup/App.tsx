@@ -462,6 +462,7 @@ function OptimizerApp({
       const owner = emailRequestOwner.current;
       const lifetime = owner.lifetime;
       const request = ++owner.nextRequest;
+      const submittedQuota = quotaSnapshot.current;
       const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
       if (
         !owner.mounted ||
@@ -473,6 +474,20 @@ function OptimizerApp({
       const pending = extractRateLimitResponse(response);
       if (pending) {
         owner.acceptedRequest = request;
+        const current = quotaSnapshot.current;
+        if (current && current !== submittedQuota && current.quota_source !== "paid") {
+          // A challenge response does not supersede counters observed while it
+          // was in flight. Publish only its verification details in that case.
+          const updated = {
+            ...current,
+            email: pending.email,
+            verification_pending: pending.verification_pending,
+            verification_resend_at: pending.verification_resend_at,
+          };
+          quotaSnapshot.current = updated;
+          setQuotaInfo(updated);
+          return;
+        }
         const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
         const previousMutation = quotaMutationVersion.current;
         applyQuota(pending, false, "email");
