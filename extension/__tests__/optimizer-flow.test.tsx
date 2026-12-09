@@ -1227,3 +1227,100 @@ it("does not replace a newer email challenge with a dismissed request's older re
   expect(host.querySelector('[role="dialog"]')?.textContent).toContain("newer@example.com");
   expect(host.querySelector('[role="dialog"]')?.textContent).not.toContain("older@example.com");
 });
+
+it.each([false, true])(
+  "keeps an accepted email challenge when a retry is rate-limited (first reply before rejection=%s)",
+  async (firstReplyBeforeRejection) => {
+    await act(async () => root.unmount());
+    let unavailable = false;
+    const quota = {
+      quota_source: "installation",
+      remaining: 0,
+      total: 50,
+      exhausted: true,
+      per_day_remaining: 0,
+      per_day_total: 50,
+      per_minute_remaining: 0,
+      per_minute_total: 50,
+    };
+    let requestCount = 0;
+    let finishFirst!: () => void;
+    let rejectRetry!: () => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+      if (type === "GET_LIMITS") {
+        if (unavailable) throw new Error("offline");
+        return { rate_limit: quota };
+      }
+      if (type === "REQUEST_EMAIL_BONUS") {
+        if (++requestCount === 1)
+          return new Promise((resolve) => {
+            finishFirst = () =>
+              resolve({
+                rate_limit: { ...quota, email: "guest@example.com", verification_pending: true },
+              });
+          });
+        return new Promise((_resolve, reject) => {
+          rejectRetry = () => reject(new Error("API 429: Please wait 60 seconds"));
+        });
+      }
+      if (type === "CONFIRM_EMAIL_BONUS")
+        return {
+          rate_limit: {
+            ...quota,
+            remaining: 50,
+            per_day_remaining: 50,
+            exhausted: false,
+            bonus_claimed: true,
+            email_verified: true,
+          },
+        };
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode="sidepanel" />));
+    const input = async (label: string, value: string) => {
+      await act(async () => {
+        const field = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          field,
+          value,
+        );
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const submit = async () => {
+      await act(async () =>
+        host
+          .querySelector("form")!
+          .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+      );
+    };
+    await click("Get 50 more improvements?");
+    await input("Email", "guest@example.com");
+    await submit();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await click("Get 50 more improvements?");
+    await input("Email", "guest@example.com");
+    await submit();
+    if (firstReplyBeforeRejection) await act(async () => finishFirst());
+    await act(async () => rejectRetry());
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Please wait 60 seconds");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    if (!firstReplyBeforeRejection) await act(async () => finishFirst());
+    unavailable = true;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(
+      [...host.querySelectorAll("button")].find((button) => button.textContent === "Confirm email"),
+    ).toBeDefined();
+    await click("Confirm email");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
+    await input("Verification code", "123456");
+    await submit();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
+  },
+);

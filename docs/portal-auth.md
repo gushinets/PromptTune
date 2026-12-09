@@ -739,7 +739,10 @@ separate resume action outside quota-status banners. Later focus or periodic
 lookup failures hide stale quota, but cannot remove the code-entry action.
 The editor owns code-request publication independently of the modal lifecycle.
 A successful reply after dismissal still publishes its challenge; replies from
-an unmounted editor or an older overlapping request cannot replace current state.
+an unmounted editor cannot publish. Accepted replies are ordered by request order:
+a reply older than the latest successful request cannot replace that challenge,
+but a later rejected send (including cooldown 429) does not discard an earlier
+successful challenge.
 Once the installation bonus is confirmed, a delayed pending-challenge reply
 cannot replace that confirmation or its credited quota. Guest
 email-bonus copy explicitly distinguishes free installation quota from purchase.

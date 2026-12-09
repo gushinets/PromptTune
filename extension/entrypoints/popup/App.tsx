@@ -418,25 +418,39 @@ function OptimizerApp({
     [t],
   );
   // Request publication belongs to the editor, so dismissing the modal cannot
-  // discard a successful challenge. Only the latest request in this editor owns it.
-  const emailRequestOwner = useRef({ mounted: true, generation: 0 });
+  // discard a successful challenge. A rejected retry must not supersede it.
+  const emailRequestOwner = useRef({
+    mounted: true,
+    lifetime: 0,
+    nextRequest: 0,
+    acceptedRequest: 0,
+  });
   useEffect(() => {
     const owner = emailRequestOwner.current;
     owner.mounted = true;
     return () => {
       owner.mounted = false;
-      owner.generation++;
+      owner.lifetime++;
     };
   }, []);
   const requestEmailBonus = useCallback(
     async (email: string) => {
       const owner = emailRequestOwner.current;
-      const generation = ++owner.generation;
+      const lifetime = owner.lifetime;
+      const request = ++owner.nextRequest;
       const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
-      if (!owner.mounted || generation !== owner.generation || quotaSnapshot.current?.bonus_claimed)
+      if (
+        !owner.mounted ||
+        lifetime !== owner.lifetime ||
+        request < owner.acceptedRequest ||
+        quotaSnapshot.current?.bonus_claimed
+      )
         return;
       const pending = extractRateLimitResponse(response);
-      if (pending) applyQuota(pending, false, "email");
+      if (pending) {
+        owner.acceptedRequest = request;
+        applyQuota(pending, false, "email");
+      }
     },
     [applyQuota],
   );
