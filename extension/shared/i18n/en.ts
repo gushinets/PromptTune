@@ -100,6 +100,7 @@ export const en = {
   settingsModeRequiredSubtitle: "Set your mode once in settings to tailor goal presets.",
   rateLimitUnlimited: "Unlimited",
   rateLimitLoading: "Loading limits...",
+  rateLimitRetry: "Retry limits",
   rateLimitUnavailable: "Limits unavailable",
   rateLimitToday: (remaining: number, total: number) =>
     total > 0 ? `${remaining}/${total} this month` : `${remaining} this month`,

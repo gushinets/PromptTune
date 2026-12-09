@@ -485,6 +485,8 @@ async function runPaid(
       throw new ApiError(
         409,
         `Paid improvement ${operation.status}; retry to start a new operation`,
+        undefined,
+        "paid_operation_terminal",
       );
     signal?.throwIfAborted();
     const result = { ...operation.result };

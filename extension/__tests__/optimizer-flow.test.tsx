@@ -1324,3 +1324,50 @@ it.each([false, true])(
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
   },
 );
+
+it.each(["focus", "poll"] as const)(
+  "lets an exhausted guest retry unavailable limits after a %s failure before requesting email",
+  async (trigger) => {
+    await act(async () => root.unmount());
+    if (trigger === "poll") vi.useFakeTimers();
+    let unavailable = false;
+    const quota = {
+      quota_source: "installation",
+      remaining: 0,
+      total: 50,
+      exhausted: true,
+      per_day_remaining: 0,
+      per_day_total: 50,
+      per_minute_remaining: 0,
+      per_minute_total: 50,
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+      if (type === "GET_LIMITS") {
+        if (unavailable) throw new Error("offline");
+        return { rate_limit: quota };
+      }
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode="sidepanel" />));
+    expect(host.querySelector(".upgrade-banner")).not.toBeNull();
+    unavailable = true;
+    if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
+    else await act(async () => vi.advanceTimersByTime(60_000));
+    expect(host.querySelector(".upgrade-banner")).toBeNull();
+    expect(host.querySelector<HTMLButtonElement>(".btn-improve")?.disabled).toBe(true);
+    expect(
+      [...host.querySelectorAll("button")].find((button) => button.textContent === "Retry limits"),
+    ).toBeDefined();
+    unavailable = false;
+    await click("Retry limits");
+    expect(
+      [...host.querySelectorAll("button")].find((button) => button.textContent === "Retry limits"),
+    ).toBeUndefined();
+    await click("Get 50 more improvements?");
+    expect(host.querySelector('[role="dialog"] input[aria-label="Email"]')).not.toBeNull();
+  },
+);

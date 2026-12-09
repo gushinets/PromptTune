@@ -100,6 +100,7 @@ export const ru: TranslationKeys = {
   settingsModeRequiredSubtitle: "Установите режим в настройках, чтобы получить нужные пресеты.",
   rateLimitUnlimited: "Без лимита",
   rateLimitLoading: "Загрузка...",
+  rateLimitRetry: "Повторить проверку лимитов",
   rateLimitUnavailable: "Лимиты недоступны",
   rateLimitToday: (remaining: number, total: number) =>
     total > 0 ? `${remaining}/${total} в этом месяце` : `${remaining} в этом месяце`,

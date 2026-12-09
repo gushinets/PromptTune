@@ -1777,6 +1777,11 @@ function OptimizerApp({
             }
           />
         )}
+        {BACKEND_MODE === "fastapi" && limitsUnavailable && (
+          <button type="button" className="btn-secondary" onClick={() => recoverQuota()}>
+            {t.rateLimitRetry}
+          </button>
+        )}
         {canResumeEmailVerification &&
           !showEmailBonus &&
           !(activeTab === "improve" && showQuotaWarnings && isExhausted && !isQuotaPending) && (

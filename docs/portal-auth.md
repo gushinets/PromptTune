@@ -736,7 +736,9 @@ Guest quota warnings and the email-verification entry point depend on installati
 availability, so a successful code request keeps verification reachable even if
 the separate package lookup is unavailable. A pending email challenge also has a
 separate resume action outside quota-status banners. Later focus or periodic
-lookup failures hide stale quota, but cannot remove the code-entry action.
+lookup failures hide stale quota, but cannot remove the code-entry action. An explicit limits Retry is also available
+without login or a pending challenge, including when a guest's cached zero quota
+keeps new improvement disabled.
 The editor owns code-request publication independently of the modal lifecycle.
 A successful reply after dismissal still publishes its challenge; replies from
 an unmounted editor cannot publish. Accepted replies are ordered by request order:
@@ -765,7 +767,8 @@ a guest; a submission does not claim that a debit succeeded. First-copy events
 retain the result source. API-error events also retain a known paid quota source,
 so reserved/exhausted paid refusals are classified as paid. Matching-key,
 server-confirmed terminal paid-operation failures also retain paid analytics
-attribution. Their UI quota-refusal field stays unchanged, so provider 429 errors
+attribution, including terminal operation DTOs reached through polling or replay
+after a lost response. Their UI quota-refusal field stays unchanged, so provider 429 errors
 are not relabeled as reservation/exhaustion refusals. Display/copy events never debit usage: only committed
 backend execution does that.
 
