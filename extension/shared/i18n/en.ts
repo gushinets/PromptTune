@@ -14,6 +14,8 @@ export const en = {
   accountIdentity: (id: string) => `Account: ${id}`,
   packageBuy: "Buy Prompt Optimizer package",
   packagePurchaseError: "Could not open the portal. Try again.",
+  packageNotChecked:
+    "The paid package cannot be checked right now. Guest quota is available separately.",
   packageNoPackage: "No purchased package. Guest quota is available separately.",
   packageUnavailable: "Package data unavailable. Check again.",
   packageBalance: (remaining: number, total: number) =>

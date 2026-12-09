@@ -1745,13 +1745,13 @@ it("exposes the product checkout URL without changing guest authority", async ()
     new Response(
       JSON.stringify({
         enabled: true,
-        purchase_url: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+        purchase_url: "https://portal.test/ru/products/prompt_optimizer",
       }),
     ),
   );
   expect(await portalStatus()).toMatchObject({
     signedIn: false,
-    purchaseUrl: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+    purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
   });
   expect(stored[AUTH_SESSION_KEY]).toBeUndefined();
 });
@@ -1759,8 +1759,8 @@ it("exposes the product checkout URL without changing guest authority", async ()
 it.each([
   "javascript:alert(1)",
   "https://portal.test/ru/auth-checkout?product=other",
-  "https://portal.test/ru/auth-checkout?product=prompt-optimizer&token=secret",
-  "https://portal.test/ru/auth-checkout?product=prompt-optimizer#paid",
+  "https://portal.test/ru/products/prompt_optimizer&token=secret",
+  "https://portal.test/ru/products/prompt_optimizer#paid",
 ])("does not expose invalid checkout %s", async (purchase_url) => {
   request.mockResolvedValue(new Response(JSON.stringify({ enabled: true, purchase_url })));
   expect((await portalStatus()) as unknown).not.toHaveProperty("purchaseUrl");

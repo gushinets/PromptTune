@@ -88,8 +88,8 @@ async def auth_config(response: Response):
             (
                 portal.scheme,
                 portal.netloc,
-                f"/{quote(settings.portal_region, safe='')}/auth-checkout",
-                urlencode({"product": "prompt-optimizer"}),
+                f"/{quote(settings.portal_region, safe='')}/products/prompt_optimizer",
+                "",
                 "",
             )
         )

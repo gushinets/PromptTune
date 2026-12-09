@@ -1923,7 +1923,25 @@ it.each([
       }),
     );
     const result = await apiClient.improve(req, undefined, "epoch-a");
-    expect(result.rate_limit).toEqual({ ...quota, paid_capability_absent: true });
+    expect(result.rate_limit).toEqual({
+      ...quota,
+      paid_capability_absent: status === 403,
+      paid_access_status: status === 403 ? "absent" : "disabled",
+    });
+    const improveFetch = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (new URL(url).pathname === "/v1/paid-limits") return reply({ detail: { code } }, status);
+        if (new URL(url).pathname === "/v1/limits") return reply(quota);
+        return improveFetch(url, init);
+      }),
+    );
+    expect(await apiClient.limits("device")).toEqual({
+      ...quota,
+      paid_capability_absent: status === 403,
+      paid_access_status: status === 403 ? "absent" : "disabled",
+    });
     expect(keys).toHaveLength(0);
   },
 );

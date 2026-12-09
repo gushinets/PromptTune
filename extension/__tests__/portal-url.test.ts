@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { isPortalAuthorizeUrlAllowed } from "@shared/portal-url";
+import { isPortalAuthorizeUrlAllowed, isPortalPurchaseUrlAllowed } from "@shared/portal-url";
 
 it.each([
   "http://localhost:39669/ru/backend/authorize",
@@ -29,4 +29,37 @@ it("retains ordinary HTTPS authorization", () => {
       false,
     ),
   ).toBe(true);
+});
+
+it("opens the Portal product-card route handed off by DEV-962", () => {
+  expect(
+    isPortalPurchaseUrlAllowed(
+      "https://portal.test/ru/products/prompt_optimizer",
+      "https://api.anytoolai.store",
+      false,
+    ),
+  ).toBe(true);
+  expect(
+    isPortalPurchaseUrlAllowed(
+      "http://localhost:39669/ru/products/prompt_optimizer",
+      "http://localhost:8099",
+      true,
+    ),
+  ).toBe(true);
+  expect(
+    isPortalPurchaseUrlAllowed(
+      "http://localhost:39669/ru/products/prompt_optimizer",
+      "http://localhost:8099",
+      false,
+    ),
+  ).toBe(false);
+});
+it.each([
+  "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+  "https://portal.test/ru/products/prompt-optimizer",
+  "https://portal.test/ru/products/other",
+  "https://portal.test/ru/products/prompt_optimizer?token=secret",
+  "https://portal.test/ru/products/prompt_optimizer#paid",
+])("rejects obsolete or unrelated purchase URL %s", (url) => {
+  expect(isPortalPurchaseUrlAllowed(url, "https://api.anytoolai.store", false)).toBe(false);
 });

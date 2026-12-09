@@ -202,7 +202,11 @@ export function AccountControl({
       )}
       <div role="status" aria-live="polite" aria-atomic="true" className="package-status">
         {showPackage &&
-          (packageUnavailable ? (
+          (quotaUnavailable ? (
+            t.packageUnavailable
+          ) : quota?.paid_access_status === "disabled" ? (
+            t.packageNotChecked
+          ) : packageUnavailable ? (
             t.packageUnavailable
           ) : quota?.quota_source !== "paid" ? (
             t.packageNoPackage

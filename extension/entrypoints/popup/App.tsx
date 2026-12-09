@@ -340,6 +340,7 @@ function OptimizerApp({
       request === quotaRefreshRequest.current && version === quotaMutationVersion.current;
   }, []);
   const [quotaInfo, setQuotaInfo] = useState<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
+  const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const [showEmailBonus, setShowEmailBonus] = useState(
     () =>
       BACKEND_MODE === "fastapi" &&
@@ -352,11 +353,28 @@ function OptimizerApp({
   const [emailBonusNotice, setEmailBonusNotice] = useState(false);
   const pendingPaidRefusal = useRef<ErrorInfo | null>(null);
   const applyQuota = useCallback(
-    (info: RateLimitInfo, offer = false, source: "mutation" | "lookup" = "mutation") => {
-      if (source === "mutation") quotaMutationVersion.current += 1;
+    (info: RateLimitInfo, offer = false, source: "mutation" | "lookup" | "email" = "mutation") => {
+      if (source === "email") {
+        // Email endpoints update only installation quota. They do not observe
+        // package authority and must not overwrite a newer paid snapshot.
+        const previous = quotaSnapshot.current;
+        if (previous?.quota_source === "paid") return;
+        info = {
+          ...info,
+          paid_access_status: previous?.paid_access_status,
+          paid_capability_absent: previous?.paid_capability_absent,
+        };
+      }
+      if (source !== "lookup") quotaMutationVersion.current += 1;
+      quotaSnapshot.current = info;
       const remaining = info.remaining ?? info.per_day_remaining;
       const refusal = pendingPaidRefusal.current;
-      if (refusal && (info.quota_source === "paid" || info.paid_capability_absent === true)) {
+      if (
+        refusal &&
+        (info.quota_source === "paid" ||
+          info.paid_capability_absent === true ||
+          info.paid_access_status === "disabled")
+      ) {
         const exhausted = isPeriodQuotaExhausted(info);
         const next: ErrorInfo | null =
           remaining > 0
@@ -376,7 +394,7 @@ function OptimizerApp({
         setShowEmailBonus(false);
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
       setQuotaInfo(info);
-      setLimitsUnavailable(false);
+      if (source !== "email") setLimitsUnavailable(false);
       setLimitsLoaded(true);
       if (
         BACKEND_MODE === "fastapi" &&
@@ -1473,10 +1491,10 @@ function OptimizerApp({
       {showEmailBonus && (
         <EmailBonusModal
           initialQuota={quotaInfo}
-          onPending={(info) => applyQuota(info)}
+          onPending={(info) => applyQuota(info, false, "email")}
           onClose={() => setShowEmailBonus(false)}
           onConfirmed={(info) => {
-            applyQuota(info);
+            applyQuota(info, false, "email");
             setEmailBonusNotice(info.email_bonus_outcome === "already_claimed");
             setShowEmailBonus(false);
             setError(null);
@@ -1531,7 +1549,7 @@ function OptimizerApp({
           >
             <button
               type="button"
-              className={`rate-limit-badge${isExhausted ? " exhausted" : isWarning ? " warning" : ""}`}
+              className={`rate-limit-badge${!limitsUnavailable && isExhausted ? " exhausted" : !limitsUnavailable && isWarning ? " warning" : ""}`}
               title={rateLimitBadgeText}
               aria-describedby={showTooltip ? RATE_LIMIT_TOOLTIP_ID : undefined}
               aria-expanded={showRateLimitTooltip ? showTooltip : undefined}
@@ -1701,7 +1719,7 @@ function OptimizerApp({
         )}
         {activeTab === "improve" ? (
           <>
-            {isExhausted && (
+            {!limitsUnavailable && isExhausted && (
               <div className="upgrade-banner">
                 <p>
                   {isQuotaPending

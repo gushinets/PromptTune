@@ -1375,7 +1375,7 @@ async def test_auth_config_links_only_prompt_optimizer_checkout(auth, client, mo
     assert response.status_code == 200
     assert response.json() == {
         "enabled": True,
-        "purchase_url": "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+        "purchase_url": "https://portal.test/ru/products/prompt_optimizer",
     }
     assert response.headers["cache-control"] == "no-store"
 

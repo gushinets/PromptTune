@@ -26,7 +26,7 @@ export function isPortalAuthorizeUrlAllowed(
   }
 }
 
-/** Public product checkout; never carries credentials or grants local authority. */
+/** Public product card; never carries credentials or grants local authority. */
 export function isPortalPurchaseUrlAllowed(
   raw: unknown,
   apiBaseUrl: string,
@@ -37,8 +37,8 @@ export function isPortalPurchaseUrlAllowed(
     const url = new URL(raw);
     return (
       isPortalAuthorizeUrlAllowed(raw, apiBaseUrl, allowLoopbackHttp) &&
-      /^\/[^/]+\/auth-checkout$/.test(url.pathname) &&
-      url.search === "?product=prompt-optimizer" &&
+      /^\/[^/]+\/products\/prompt_optimizer$/.test(url.pathname) &&
+      !raw.includes("?") &&
       !raw.includes("#")
     );
   } catch {

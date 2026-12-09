@@ -25,6 +25,7 @@ vi.mock("@shared/i18n", () => ({
     packagePurchaseError: "Could not open purchase",
     packageNoPackage: "No purchased package",
     packageUnavailable: "Package unavailable",
+    packageNotChecked: "Paid package cannot be checked right now",
     packageBalance: (remaining: number, total: number) =>
       `Available ${remaining}; purchased ${total}`,
     packageReserved: (n: number) => `Reserved ${n}`,
@@ -369,7 +370,7 @@ async function mountPackage(quota: RateLimitInfo | null, unavailable = false, on
   await act(async () =>
     requests[0]!.resolve({
       ...signedIn,
-      purchaseUrl: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+      purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
     }),
   );
 }
@@ -409,7 +410,7 @@ it("opens product checkout without changing the displayed entitlement", async ()
       .click(),
   );
   expect(browser.tabs.create).toHaveBeenCalledWith({
-    url: "https://portal.test/ru/auth-checkout?product=prompt-optimizer",
+    url: "https://portal.test/ru/products/prompt_optimizer",
   });
   expect(host.textContent).toContain("No purchased package");
   expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith(
@@ -434,4 +435,16 @@ it("reports failed purchase navigation without changing authority", async () => 
   );
   expect(host.textContent).toContain("Could not open purchase");
   expect(host.textContent).toContain("Available 7; purchased 10");
+});
+
+it("does not claim absence when the paid lookup is disabled", async () => {
+  await mountPackage({
+    ...paidQuota,
+    quota_source: "installation",
+    paid_access_status: "disabled",
+    paid_capability_absent: false,
+  });
+  expect(host.textContent).toContain("Paid package cannot be checked right now");
+  expect(host.textContent).not.toContain("No purchased package");
+  expect(host.textContent).not.toContain("Available 7");
 });

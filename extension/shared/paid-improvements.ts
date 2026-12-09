@@ -84,6 +84,13 @@ async function digest(value: string): Promise<string> {
 }
 
 const VERIFIED_PAID_ABSENCE = Symbol("verified paid absence");
+const PAID_LOOKUP_DISABLED = Symbol("paid lookup disabled");
+type PaidFallbackStatus = NonNullable<RateLimitInfo["paid_access_status"]>;
+type PaidAttemptOutcome =
+  | ImproveResponse
+  | typeof VERIFIED_PAID_ABSENCE
+  | typeof PAID_LOOKUP_DISABLED
+  | null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -156,13 +163,11 @@ async function call(
         throw error;
       /* A non-JSON outage is still an outage. */
     }
-    // Only the explicit verified-absence code permits legacy installation quota.
-    if (
-      ["/v1/paid-access", "/v1/paid-limits"].includes(path) &&
-      ((response.status === 403 && code === "paid_access_denied") ||
-        (response.status === 503 && code === "paid_access_disabled"))
-    )
-      return VERIFIED_PAID_ABSENCE;
+    // Both permit installation execution, but only denial verifies package absence.
+    if (["/v1/paid-access", "/v1/paid-limits"].includes(path)) {
+      if (response.status === 403 && code === "paid_access_denied") return VERIFIED_PAID_ABSENCE;
+      if (response.status === 503 && code === "paid_access_disabled") return PAID_LOOKUP_DISABLED;
+    }
     throw new ApiError(response.status, detail);
   }
   const value: unknown = await response.json();
@@ -219,7 +224,7 @@ async function journalKey(owner: string, req: LogicalInput): Promise<string> {
 interface Flight {
   controller: AbortController;
   waiters: number;
-  promise: Promise<ImproveResponse | null>;
+  promise: Promise<PaidAttemptOutcome>;
   journal?: Journal;
   cancelAttempted?: boolean;
 }
@@ -351,7 +356,7 @@ function subscribe(
   flight: Flight,
   signal: AbortSignal | undefined,
   onExplicit: () => Promise<void>,
-): Promise<ImproveResponse | null> {
+): Promise<PaidAttemptOutcome> {
   flight.waiters++;
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -397,7 +402,7 @@ async function runPaid(
   epoch: string | undefined,
   validateNew: () => void,
   flight: Flight,
-): Promise<ImproveResponse | null> {
+): Promise<PaidAttemptOutcome> {
   let journal = await withPortalAccountLock(async () => {
     await assertAccountReady();
     if (epoch !== undefined) await assertAccountEpoch(epoch);
@@ -407,7 +412,7 @@ async function runPaid(
   if (!journal) {
     validateNew();
     const authority = await call("/v1/paid-access", auth.owner, epoch, signal);
-    if (authority === VERIFIED_PAID_ABSENCE) return null;
+    if (authority === VERIFIED_PAID_ABSENCE || authority === PAID_LOOKUP_DISABLED) return authority;
     journal = await withPortalAccountLock(async () => {
       await assertAccountReady();
       if (epoch !== undefined) await assertAccountEpoch(epoch);
@@ -580,11 +585,18 @@ export const paidImprovements = {
         await browser.storage.local.remove(key);
     });
   },
-  async limits(epoch?: string): Promise<RateLimitInfo | null> {
+  async limits(
+    epoch?: string,
+    onFallback?: (status: PaidFallbackStatus) => void,
+  ): Promise<RateLimitInfo | null> {
     const auth = await credentials(epoch);
     if (!auth) return null;
     const limits = await call("/v1/paid-limits", auth.owner, epoch);
-    return limits === VERIFIED_PAID_ABSENCE ? null : (limits as RateLimitInfo);
+    if (limits === VERIFIED_PAID_ABSENCE || limits === PAID_LOOKUP_DISABLED) {
+      onFallback?.(limits === VERIFIED_PAID_ABSENCE ? "absent" : "disabled");
+      return null;
+    }
+    return limits as RateLimitInfo;
   },
   async hasRecovery(req: LogicalInput, epoch?: string): Promise<boolean> {
     const auth = await credentials(epoch);
@@ -630,6 +642,7 @@ export const paidImprovements = {
     signal?: AbortSignal,
     epoch?: string,
     validateNew: () => void = () => {},
+    onFallback?: (status: PaidFallbackStatus) => void,
   ): Promise<ImproveResponse | null> {
     signal?.throwIfAborted();
     const auth = await credentials(epoch);
@@ -674,6 +687,10 @@ export const paidImprovements = {
     );
     signal?.throwIfAborted();
     await credentials(epoch, auth.owner);
+    if (result === VERIFIED_PAID_ABSENCE || result === PAID_LOOKUP_DISABLED) {
+      onFallback?.(result === VERIFIED_PAID_ABSENCE ? "absent" : "disabled");
+      return null;
+    }
     return result ? { ...result } : null;
   },
 

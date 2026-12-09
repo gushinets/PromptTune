@@ -96,7 +96,9 @@ export interface PromptInputLimit {
 
 export interface RateLimitInfo {
   quota_source?: "installation" | "paid";
-  /** Background checked paid capability and confirmed installation fallback applies. */
+  /** Paid lookup outcome; disabled is not evidence that the account has no package. */
+  paid_access_status?: "absent" | "disabled";
+  /** Background checked paid capability and confirmed package absence. */
   paid_capability_absent?: boolean;
   pending_improvements?: number;
   exhausted?: boolean | null;

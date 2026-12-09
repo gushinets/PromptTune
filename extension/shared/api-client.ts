@@ -19,6 +19,15 @@ import type {
 } from "./types";
 import type { AnalyticsEventOut } from "./analytics-types";
 
+function withPaidFallback(
+  info: RateLimitInfo,
+  status: RateLimitInfo["paid_access_status"],
+): RateLimitInfo {
+  return status && info.quota_source === "installation"
+    ? { ...info, paid_access_status: status, paid_capability_absent: status === "absent" }
+    : info;
+}
+
 function extractErrorDetail(raw: string, fallback: string): string {
   const text = raw.trim();
   if (!text) return fallback;
@@ -198,11 +207,18 @@ export const apiClient = {
         delete request[field];
     }
     try {
+      let paidStatus: RateLimitInfo["paid_access_status"];
       const paid =
         options.allowPaid === false
           ? null
-          : await paidImprovements.improve(request, signal, expectedEpoch, () =>
-              apiClient.validateImproveInput(req.text),
+          : await paidImprovements.improve(
+              request,
+              signal,
+              expectedEpoch,
+              () => apiClient.validateImproveInput(req.text),
+              (status) => {
+                paidStatus = status;
+              },
             );
       if (paid) return paid;
       apiClient.validateImproveInput(req.text);
@@ -214,11 +230,7 @@ export const apiClient = {
         signal,
         expectedEpoch,
       );
-      // A checked paid path returning null permits installation fallback. Preserve
-      // that observation when the editor replaces its previous quota snapshot.
-      if (options.allowPaid !== false && result.rate_limit?.quota_source === "installation") {
-        result.rate_limit = { ...result.rate_limit, paid_capability_absent: true };
-      }
+      if (result.rate_limit) result.rate_limit = withPaidFallback(result.rate_limit, paidStatus);
       return result;
     } catch (error) {
       rememberInputLengthError(error);
@@ -268,10 +280,19 @@ export const apiClient = {
       });
     }
 
-    const paid = options.allowPaid === false ? null : await paidImprovements.limits();
+    let paidStatus: RateLimitInfo["paid_access_status"];
+    const paid =
+      options.allowPaid === false
+        ? null
+        : await paidImprovements.limits(undefined, (status) => {
+            paidStatus = status;
+          });
     if (paid) return paid;
     await options.beforeInstallation?.();
-    return get("/v1/limits", { installation_id });
+    return withPaidFallback(
+      await get<RateLimitInfo>("/v1/limits", { installation_id }),
+      paidStatus,
+    );
   },
 
   requestEmailBonus(installation_id: string, email: string): Promise<{ sent: boolean }> {

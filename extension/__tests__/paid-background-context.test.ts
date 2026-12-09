@@ -52,6 +52,7 @@ it.each([
 ])("marks paid capability absence only after a permitted lookup: %j", async (context) => {
   const limits = vi.spyOn(apiClient, "limits").mockResolvedValue({
     quota_source: context.paid ? "paid" : "installation",
+    ...(context.verified ? { paid_access_status: "absent" } : {}),
     per_day_remaining: 4,
     per_day_total: 5,
     per_minute_remaining: 4,
@@ -314,4 +315,20 @@ it("retains captured recovery after an unresolved-window request exits until ver
   const replacement = await owner("unresolved-recovery");
   port.disconnect();
   replacement.disconnect();
+});
+
+it("retains disabled paid lookup without claiming package absence", async () => {
+  vi.spyOn(apiClient, "limits").mockResolvedValue({
+    quota_source: "installation",
+    paid_access_status: "disabled",
+    paid_capability_absent: false,
+    per_day_remaining: 4,
+    per_day_total: 5,
+    per_minute_remaining: 4,
+    per_minute_total: 5,
+  });
+  expect(await handle({ type: "GET_LIMITS", source_window_id: 21 }, sender)).toMatchObject({
+    type: "LIMITS_RESULT",
+    payload: { rate_limit: { paid_access_status: "disabled", paid_capability_absent: false } },
+  });
 });

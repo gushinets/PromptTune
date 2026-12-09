@@ -1036,7 +1036,7 @@ export default defineBackground(() => {
             payload: {
               rate_limit: {
                 ...rate_limit,
-                paid_capability_absent: allowPaid && rate_limit.quota_source === "installation",
+                paid_capability_absent: allowPaid && rate_limit.paid_access_status === "absent",
               },
             },
           };

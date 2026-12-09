@@ -701,8 +701,10 @@ Callback progress/recovery instructions and account-state changes use persistent
 
 `GET /v1/auth/config` now also returns `purchase_url` (null when login is
 unconfigured). It uses the configured Portal authorization origin and region,
-with `/{region}/auth-checkout?product=prompt-optimizer`, matching the Portal
-catalog checkout. No credentials, account identifiers, price or assumed quantity
+with `/{region}/products/prompt_optimizer`, matching the product-card handoff
+in DEV-962 and the Portal route at revision `bfabca05e8078932237f4fb22373d072bfc4f05f`.
+The commercial product ID is `prompt_optimizer`; `prompt-optimizer` is the technical
+consumer/source ID. The retired `/ru/auth-checkout` route returns 404. No credentials, account identifiers, price or assumed quantity
 are put in this URL. Existing clients can ignore the additive field. Chrome
 validates the public URL; local HTTP uses the same explicit loopback-only opt-in
 as login. An older backend without this field keeps login and guest execution,
@@ -712,8 +714,15 @@ The shared account control used by popup, sidepanel and standalone editors shows
 the verified account ID (delegated identity contains no email/display name),
 server-reported purchased/available units and temporary reservations. Verified
 paid absence, confirmed exhaustion, temporary reservations and lookup failure
-have separate messages. A failed refresh hides stale available capacity in both
-the account control and header, and Retry requests server data again. Guest
+have separate messages. `paid_access_status=absent` records a verified empty
+entitlement, while `disabled` records that the paid lookup was not performed;
+both permit the existing installation execution fallback, but only `absent` sets
+`paid_capability_absent=true`. Disabled lookup never claims that no package was
+purchased. Email request/confirmation updates installation counters while preserving
+the latest package observation; a late email reply cannot replace a newer paid
+snapshot or clear a paid lookup outage. A failed refresh hides stale available
+capacity and zero-balance banners/styling in the account control and header, and
+Retry requests server data again. Guest
 email-bonus copy explicitly distinguishes free installation quota from purchase.
 
 Purchase opens an ordinary Portal tab. Its opening, closing, cancellation and
