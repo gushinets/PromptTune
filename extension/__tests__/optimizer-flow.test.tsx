@@ -1836,13 +1836,17 @@ it.each([
 );
 
 it.each([
-  ["popup", "focus"],
-  ["sidepanel", "focus"],
-  ["popup", "poll"],
-  ["sidepanel", "poll"],
+  ["popup", "focus", "renewal"],
+  ["sidepanel", "focus", "renewal"],
+  ["popup", "poll", "renewal"],
+  ["sidepanel", "poll", "renewal"],
+  ["popup", "focus", "confirmation"],
+  ["sidepanel", "focus", "confirmation"],
+  ["popup", "poll", "confirmation"],
+  ["sidepanel", "poll", "confirmation"],
 ] as const)(
-  "accepts a newer quota period from email after an older %s %s lookup settles",
-  async (viewMode, trigger) => {
+  "accepts fresh email quota after an older %s %s lookup settles (%s)",
+  async (viewMode, trigger, outcome) => {
     await act(async () => root.unmount());
     if (trigger === "poll") vi.useFakeTimers();
     const expired = {
@@ -1897,17 +1901,112 @@ it.each([
           remaining: 50,
           per_day_remaining: 50,
           exhausted: false,
-          next_reset_at: "2027-02-15T21:00:00Z",
+          total: outcome === "confirmation" ? 100 : 50,
+          per_day_total: outcome === "confirmation" ? 100 : 50,
+          next_reset_at:
+            outcome === "confirmation" ? expired.next_reset_at : "2027-02-15T21:00:00Z",
           email: "guest@example.com",
-          verification_pending: true,
+          verification_pending: outcome !== "confirmation",
+          bonus_claimed: outcome === "confirmation",
+          email_verified: outcome === "confirmation",
         },
       }),
     );
-    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/50");
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain(
+      outcome === "confirmation" ? "50/100" : "50/50",
+    );
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(button("Improve").disabled).toBe(false);
-    await click("Confirm email");
-    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
-    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+    if (outcome === "renewal") {
+      await click("Confirm email");
+      expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
+      expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+    } else {
+      expect(host.querySelector(".upgrade-banner")).toBeNull();
+      expect(
+        [...host.querySelectorAll("button")].some((item) => item.textContent === "Confirm email"),
+      ).toBe(false);
+    }
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "closes an older-period confirmed email reply while newer counters are revalidated in %s",
+  async (viewMode) => {
+    await act(async () => root.unmount());
+    const expired = {
+      quota_source: "installation" as const,
+      remaining: 0,
+      total: 50,
+      exhausted: true,
+      per_day_remaining: 0,
+      per_day_total: 50,
+      per_minute_remaining: 10,
+      per_minute_total: 10,
+      next_reset_at: "2027-01-15T21:00:00Z",
+    };
+    let quotaReads = 0;
+    let finishEmail!: (value: unknown) => void;
+    let finishQuota!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+      if (type === "GET_LIMITS") {
+        if (++quotaReads === 1) return expired;
+        if (quotaReads === 2) return { ...expired, next_reset_at: "2027-02-15T21:00:00Z" };
+        return new Promise((resolve) => {
+          finishQuota = resolve;
+        });
+      }
+      if (type === "REQUEST_EMAIL_BONUS")
+        return new Promise((resolve) => {
+          finishEmail = resolve;
+        });
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await click("Get 50 more improvements?");
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>('input[aria-label="Email"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field,
+        "guest@example.com",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    );
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    await act(async () =>
+      finishEmail({
+        ...expired,
+        remaining: 50,
+        total: 100,
+        per_day_remaining: 50,
+        per_day_total: 100,
+        exhausted: false,
+        bonus_claimed: true,
+        email_verified: true,
+        email: "guest@example.com",
+        verification_pending: false,
+      }),
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("0/50");
+    expect(finishQuota).toBeTypeOf("function");
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".upgrade-banner")).not.toBeNull();
+    expect(
+      [...host.querySelectorAll("button")].some((item) => item.textContent === "Confirm email"),
+    ).toBe(false);
+    await act(async () => finishQuota({ ok: false }));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".upgrade-banner")).toBeNull();
+    expect(button("Retry limits")).toBeDefined();
   },
 );

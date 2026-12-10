@@ -943,6 +943,7 @@ export default defineBackground(() => {
                     endpoint: "/v1/improve",
                     quota_source:
                       error.quota_source ??
+                      error.request_quota_source ??
                       (error.code === "paid_operation_terminal" ? "paid" : undefined),
                     status: error.status,
                     error_code: error.detail,

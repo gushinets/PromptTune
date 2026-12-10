@@ -806,3 +806,15 @@ Redis, actual Caddy log encoding and the actual Portal consumer at revision
 provider confirmation and the second-device Chrome acceptance still require the
 configured test offer/environment owned by DEV-962/DEV-960. These automated tests
 do not establish that a real purchase was completed.
+
+Checkout validation follows the latest accepted account-status refresh when focus
+supersedes the request started by a Buy click. The click remains pending until
+that refresh succeeds or fails; account changes and unmounting cancel it. A
+successful result's background balance revalidation does not repeat an email
+bonus offer already shown for that result.
+
+Email requests may return a bonus confirmed in another editor while delivery was
+pending. Confirmed current-period quota is applied with its credited allowance.
+An older-period confirmation preserves newer counters, closes the form and
+revalidates the current allowance. Installation API failures retain their known
+request quota source in analytics independently of paid admission error metadata.

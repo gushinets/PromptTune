@@ -491,3 +491,52 @@ it.each(["popup", "sidepanel"] as const)(
     expect(host.querySelector(".improved-textarea")?.textContent).toBe("Retry result");
   },
 );
+
+it.each(["popup", "sidepanel"] as const)(
+  "keeps a dismissed last-improvement offer closed after package revalidation in %s",
+  async (viewMode) => {
+    let finishQuota!: (value: unknown) => void;
+    let initial = true;
+    const installation = {
+      ...quota(0),
+      quota_source: "installation",
+      paid_access_status: "absent",
+      paid_capability_absent: true,
+      exhausted: true,
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS")
+        return { enabled: true, signedIn: true, userId: "owner", pending: false };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "GET_LIMITS") {
+        if (initial) {
+          initial = false;
+          return { ...installation, ...quota(1), exhausted: false };
+        }
+        return new Promise((resolve) => {
+          finishQuota = resolve;
+        });
+      }
+      if (type === "IMPROVE_REQUEST")
+        return {
+          request_id: "last",
+          improved_text: "Last useful result",
+          rate_limit: installation,
+        };
+      return { ok: true };
+    });
+    await generate(viewMode);
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain(
+      "Get 50 more improvements?",
+    );
+    expect(finishQuota).toBeTypeOf("function");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () => finishQuota(installation));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Last useful result",
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("0/50");
+  },
+);

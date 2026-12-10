@@ -40,8 +40,14 @@ export function AccountControl({
   const statusRequest = useRef(0);
   const mounted = useRef(false);
   const purchaseAllowed = useRef(false);
+  const purchaseValidation = useRef<{
+    resolve: (status: Status | null) => void;
+    reject: (error: unknown) => void;
+  } | null>(null);
   const invalidateStatus = useCallback(() => {
     ++statusRequest.current;
+    purchaseValidation.current?.resolve(null);
+    purchaseValidation.current = null;
   }, []);
   const refresh = useCallback(async () => {
     const request = ++statusRequest.current;
@@ -63,16 +69,21 @@ export function AccountControl({
       }
       if (mounted.current && request === statusRequest.current) {
         setStatus(value as Status);
+        purchaseValidation.current?.resolve(value as Status);
+        purchaseValidation.current = null;
         return value as Status;
       }
       return null;
     } catch (error) {
-      if (mounted.current && request === statusRequest.current)
+      if (mounted.current && request === statusRequest.current) {
         setStatus((current) => ({
           ...(current ?? { signedIn: false, pending: false }),
           enabled: null,
           purchaseUrl: undefined,
         }));
+        purchaseValidation.current?.reject(error);
+        purchaseValidation.current = null;
+      }
       throw error;
     }
   }, []);
@@ -151,11 +162,17 @@ export function AccountControl({
     (!status.userId || status.signedIn);
   purchaseAllowed.current = canPurchase;
   const purchase = async () => {
-    if (!purchaseAllowed.current) return;
+    if (!purchaseAllowed.current || purchaseValidation.current) return;
     setOpeningPurchase(true);
     setPurchaseFailed(false);
     try {
-      const fresh = await refresh();
+      // Focus/poll refreshes may supersede this request. Finish the click only
+      // when the latest request settles, even if the original is still pending.
+      const validation = new Promise<Status | null>((resolve, reject) => {
+        purchaseValidation.current = { resolve, reject };
+      });
+      void refresh().catch(() => undefined);
+      const fresh = await validation;
       // A newer quota/account signal can revoke checkout while validation awaits.
       if (
         !mounted.current ||

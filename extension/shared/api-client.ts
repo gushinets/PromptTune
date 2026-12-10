@@ -61,7 +61,13 @@ async function post<TReq, TRes>(
 
   if (!res.ok) {
     const rawDetail = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, extractErrorDetail(rawDetail, res.statusText));
+    throw new ApiError(
+      res.status,
+      extractErrorDetail(rawDetail, res.statusText),
+      undefined,
+      undefined,
+      path === "/v1/improve" ? "installation" : undefined,
+    );
   }
 
   return res.json();

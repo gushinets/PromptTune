@@ -7,6 +7,8 @@ export class ApiError extends Error {
     detail: string,
     readonly quota_source?: "paid",
     readonly code?: string,
+    // Executed request provenance for analytics; quota_source describes paid admission refusals.
+    readonly request_quota_source?: "installation",
   ) {
     const safeDetail = detail.trim() || "Request failed";
     super(`API ${status}: ${safeDetail}`);

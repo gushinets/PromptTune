@@ -206,3 +206,102 @@ it("retains known paid provenance in quota refusal analytics", async () => {
     });
   });
 });
+
+it.each([
+  ["absent", 429, "installation", "free"],
+  ["disabled", 429, "installation", "free"],
+  ["outage", 503, undefined, "signed_in"],
+] as const)(
+  "attributes signed-in API errors to the executed route (paid lookup=%s)",
+  async (lookup, status, quotaSource, plan) => {
+    vi.stubEnv("FIREFOX", "true");
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, {
+      permissions: { onRemoved: { addListener: vi.fn() }, contains: vi.fn(async () => true) },
+    });
+    Object.assign(browser.runtime, {
+      onInstalled: { addListener: vi.fn() },
+      getBrowserInfo: vi.fn(async () => ({ name: "Firefox" })),
+      getPlatformInfo: vi.fn(async () => ({ os: "mac", arch: "arm" })),
+    });
+    Object.assign(browser.windows, { get: vi.fn(async () => ({ id: 21, incognito: false })) });
+    const local: Record<string, unknown> = {
+      installation_id: "device",
+      registered_installation_id: "device",
+      portal_auth_owner: "account",
+      portal_auth_epoch: "epoch-a",
+    };
+    vi.mocked(browser.storage.local.get).mockImplementation(async () => ({ ...local }));
+    vi.mocked(browser.storage.local.set).mockImplementation(async (values) => {
+      Object.assign(local, values);
+    });
+    vi.mocked(browser.storage.session.get).mockResolvedValue({
+      portal_auth_session: {
+        session_token: "account-token",
+        identity: {
+          user_id: "account",
+          tenant_id: "anytoolai",
+          consumer_id: "prompt-optimizer",
+          region: "ru",
+        },
+        expires_at: Date.now() / 1000 + 300,
+      },
+    });
+    const paths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const path = new URL(url).pathname;
+        paths.push(path);
+        if (path === "/v1/config")
+          return new Response(JSON.stringify({ prompt_input_max_chars: 30000 }));
+        if (path === "/v1/paid-access")
+          return new Response(
+            JSON.stringify({
+              detail: {
+                code:
+                  lookup === "absent"
+                    ? "paid_access_denied"
+                    : lookup === "disabled"
+                      ? "paid_access_disabled"
+                      : "service_unavailable",
+                message: "Paid access unavailable",
+              },
+            }),
+            { status: lookup === "absent" ? 403 : 503 },
+          );
+        if (path === "/v1/improve")
+          return new Response(JSON.stringify({ detail: "Monthly installation limit reached" }), {
+            status: 429,
+          });
+        throw new Error(`Unexpected route ${path}`);
+      }),
+    );
+    const events = vi
+      .spyOn(apiClient, "events")
+      .mockResolvedValue({ accepted: 1, deduplicated: 0, rejected: [] });
+    const { default: main } = await import("../entrypoints/background/index");
+    (main as unknown as () => void)();
+    const handle = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+    const result = await handle(
+      {
+        type: "IMPROVE_REQUEST",
+        source_window_id: 21,
+        payload: { text: "original", account_epoch: "epoch-a" },
+      },
+      { url: "popup.html" },
+      vi.fn(),
+    );
+    expect(result).toMatchObject({ type: "IMPROVE_ERROR", error: { status } });
+    // Route attribution must not turn a non-admission error into paid exhaustion in the UI.
+    expect((result as { error: { quota_source?: string } }).error.quota_source).toBeUndefined();
+    expect(paths.includes("/v1/improve")).toBe(lookup !== "outage");
+    await vi.waitFor(() => {
+      const sent = events.mock.calls.flatMap(([batch]) => batch);
+      expect(sent.find((event) => event.name === "api_error")).toMatchObject({
+        user_plan: plan,
+        properties: { quota_source: quotaSource, status },
+      });
+    });
+  },
+);

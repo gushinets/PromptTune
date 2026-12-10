@@ -481,28 +481,39 @@ function OptimizerApp({
           Number.isFinite(currentReset) &&
           Number.isFinite(pendingReset) &&
           pendingReset > currentReset;
+        const pendingHasOlderPeriod =
+          Number.isFinite(currentReset) &&
+          Number.isFinite(pendingReset) &&
+          pendingReset < currentReset;
+        const pendingConfirmsBonus =
+          pending.bonus_claimed === true && pending.email_verified === true;
+        const useConfirmedQuota = pendingConfirmsBonus && !pendingHasOlderPeriod;
         const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
         if (
           current &&
           current !== submittedQuota &&
           current.quota_source !== "paid" &&
-          !pendingHasNewerPeriod
+          !pendingHasNewerPeriod &&
+          !useConfirmedQuota
         ) {
-          // Keep overlapping observations unless the email reply proves that
-          // its allowance belongs to a newer period. Otherwise publish only
-          // its verification details.
+          // Keep overlapping counters unless the reply proves a newer period
+          // or confirms a bonus in the current period. Old-period confirmations
+          // still publish verification and revalidate the credited allowance.
           const updated = {
             ...current,
             email: pending.email,
-            verification_pending: pending.verification_pending,
+            bonus_claimed: pendingConfirmsBonus || current.bonus_claimed,
+            email_verified: pendingConfirmsBonus || current.email_verified,
+            verification_pending: pendingConfirmsBonus ? false : pending.verification_pending,
             verification_resend_at: pending.verification_resend_at,
           };
           quotaMutationVersion.current++;
           quotaStateRevision.current++;
           quotaSnapshot.current = updated;
           setQuotaInfo(updated);
+          if (pendingConfirmsBonus) setShowEmailBonus(false);
           // Reads started before challenge publication can still contain no code.
-          if (hadPendingLookup) recoverQuota(false, undefined, false);
+          if (hadPendingLookup || pendingConfirmsBonus) recoverQuota(false, undefined, false);
           return;
         }
         const previousMutation = quotaMutationVersion.current;
@@ -1349,7 +1360,7 @@ function OptimizerApp({
             (result.rate_limit.paid_access_status || quotaSnapshot.current?.quota_source === "paid")
           ) {
             applyQuota(result.rate_limit, true, "installation-result");
-            recoverQuota();
+            recoverQuota(false, undefined, false);
           } else {
             applyQuota(result.rate_limit, true);
           }

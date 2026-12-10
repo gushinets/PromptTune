@@ -549,3 +549,141 @@ it("ignores purchase validation superseded by a failed account refresh", async (
   await act(async () => validation.resolve(readyToBuy));
   expect(browser.tabs.create).not.toHaveBeenCalled();
 });
+
+it.each(["validation-first", "focus-first"] as const)(
+  "finishes a purchase using the latest healthy focus status: %s",
+  async (order) => {
+    await mountPackage(paidQuota);
+    await act(async () => buyButton()!.click());
+    const validation = requests.at(-1)!;
+    await focus();
+    const latest = requests.at(-1)!;
+    if (order === "validation-first") {
+      await act(async () => validation.resolve(readyToBuy));
+      expect(browser.tabs.create).not.toHaveBeenCalled();
+    }
+    await act(async () =>
+      latest.resolve({ ...readyToBuy, purchaseUrl: "https://portal.test/latest-checkout" }),
+    );
+    expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({
+      url: "https://portal.test/latest-checkout",
+    });
+    if (order === "focus-first") await act(async () => validation.resolve(readyToBuy));
+    expect(browser.tabs.create).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain("Could not open purchase");
+  },
+);
+
+it("uses a newer healthy status when the superseded purchase refresh fails", async () => {
+  await mountPackage(paidQuota);
+  await act(async () => buyButton()!.click());
+  const validation = requests.at(-1)!;
+  await focus();
+  await act(async () => validation.reject(new Error("Old request disconnected")));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  expect(host.textContent).not.toContain("Could not open purchase");
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
+  expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({
+    url: "https://portal.test/ru/products/prompt_optimizer",
+  });
+});
+
+it.each(
+  (["validation-first", "focus-first"] as const).flatMap((order) =>
+    [
+      { ...readyToBuy, enabled: false },
+      { ...readyToBuy, signedIn: false },
+      { ...readyToBuy, pending: true },
+      { ...readyToBuy, sessionUnavailable: true },
+      { ...signedIn },
+    ].map((revoked) => ({ order, revoked })),
+  ),
+)(
+  "keeps a superseded purchase blocked after latest readiness revocation: $order $revoked",
+  async ({ order, revoked }) => {
+    await mountPackage(paidQuota);
+    await act(async () => buyButton()!.click());
+    const validation = requests.at(-1)!;
+    await focus();
+    const latest = requests.at(-1)!;
+    if (order === "validation-first") await act(async () => validation.resolve(readyToBuy));
+    await act(async () => latest.resolve(revoked));
+    if (order === "focus-first") await act(async () => validation.resolve(readyToBuy));
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    expect(!buyButton() || buyButton()!.disabled).toBe(true);
+  },
+);
+
+it.each(["validation-first", "focus-first"] as const)(
+  "reports a latest status failure while a superseded purchase awaits validation: %s",
+  async (order) => {
+    await mountPackage(paidQuota);
+    await act(async () => buyButton()!.click());
+    const validation = requests.at(-1)!;
+    await focus();
+    const latest = requests.at(-1)!;
+    if (order === "validation-first") await act(async () => validation.resolve(readyToBuy));
+    await act(async () => latest.reject(new Error("Latest request disconnected")));
+    if (order === "focus-first") await act(async () => validation.resolve(readyToBuy));
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Could not open purchase");
+    expect(host.textContent).toContain("Account unavailable");
+  },
+);
+
+it("cancels a pending purchase when the account epoch changes", async () => {
+  await mountPackage(paidQuota);
+  await act(async () => buyButton()!.click());
+  const validation = requests.at(-1)!;
+  await act(async () => root.render(<AccountControl quota={paidQuota} epoch="new-account" />));
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
+  await act(async () => validation.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+});
+
+it("cancels a pending purchase when the component unmounts", async () => {
+  await mountPackage(paidQuota);
+  await act(async () => buyButton()!.click());
+  const validation = requests.at(-1)!;
+  await act(async () => root.render(null));
+  await act(async () => validation.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+});
+
+it.each(["disabled", "quota-outage", "paid-disabled"] as const)(
+  "rechecks %s while a purchase waits for a superseding focus refresh",
+  async (signal) => {
+    await mountPackage(paidQuota);
+    await act(async () => buyButton()!.click());
+    const validation = requests.at(-1)!;
+    await focus();
+    const latest = requests.at(-1)!;
+    await act(async () => validation.resolve(readyToBuy));
+    await act(async () =>
+      root.render(
+        <AccountControl
+          disabled={signal === "disabled"}
+          quotaUnavailable={signal === "quota-outage"}
+          quota={
+            signal === "paid-disabled"
+              ? { ...paidQuota, paid_access_status: "disabled" }
+              : paidQuota
+          }
+        />,
+      ),
+    );
+    await act(async () => latest.resolve(readyToBuy));
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
+it("cancels a pending purchase when logout invalidates account status", async () => {
+  await mountPackage(paidQuota);
+  await act(async () => buyButton()!.click());
+  const validation = requests.at(-1)!;
+  await act(async () => signOut());
+  await act(async () => logout.resolve({ ok: true }));
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
+  await act(async () => validation.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+});
