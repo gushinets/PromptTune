@@ -956,3 +956,18 @@ Shared timestamp comparison explicitly distinguishes unknown timestamps; callers
 retain raw equality only where legacy challenge identity requires it. The protocol has no request ID: an
 external same-address challenge observed before any accepted local deadline
 cannot be attributed uniquely; subsequent changed deadlines remain distinguishable.
+
+
+An installation result bundles counters and email metadata sampled together on
+its earlier server execution. If a newer accepted observation has changed the
+email challenge (address, resend deadline or pending state), the editor keeps
+that observation and revalidates limits after delivering the text, even when the
+bundled balance is equal or lower. Guest results use the same refresh. This
+prevents replacing a new code or reviving an inactive one; proven terminal bonus
+credit still takes precedence. The fresh lookup observes the actual debit
+without allowing the older bundle to reconcile the email form.
+
+When publishing any installation result invalidates a still-pending limits read,
+the editor starts a replacement read. This applies to guests and legacy responses
+without a quota-source field, as well as signed-in installation fallback. Only
+the replacement may publish; an old read cannot clear its pending ownership.

@@ -1609,17 +1609,28 @@ function OptimizerApp({
             Boolean(currentQuota?.bonus_claimed) === Boolean(result.rate_limit.bonus_claimed) &&
             (result.rate_limit.remaining ?? result.rate_limit.per_day_remaining) >
               (currentQuota?.remaining ?? currentQuota?.per_day_remaining ?? Infinity);
+          const wouldReplaceObservedChallenge =
+            quotaStateRevision.current !== submittedQuotaRevision &&
+            // Confirmed credit is terminal even when sampled by Improve. A
+            // nonterminal bundle cannot supersede newer verification metadata.
+            !(result.rate_limit.bonus_claimed && result.rate_limit.email_verified) &&
+            (!sameEmailChallenge(currentQuota, result.rate_limit) ||
+              Boolean(currentQuota?.verification_pending) !==
+                Boolean(result.rate_limit.verification_pending));
           const staleInstallationQuota =
-            getResultQuotaSource(result) === "installation" &&
-            currentQuota?.quota_source === "installation" &&
+            getResultQuotaSource(result) !== "paid" &&
+            currentQuota != null &&
+            currentQuota.quota_source !== "paid" &&
             (wouldRestoreObservedSpending ||
+              wouldReplaceObservedChallenge ||
               periodOrder === -1 ||
               (currentQuota.bonus_claimed === true &&
                 currentQuota.email_verified === true &&
                 result.rate_limit.bonus_claimed !== true));
           if (staleInstallationQuota) {
-            // A delayed completion must not undo confirmed credit or a newer
-            // allowance period. Refresh after delivery to observe its real debit.
+            // Keep newer credit, period, spending and challenge observations.
+            // Revalidate the bundled debit before reconciling verification, for
+            // guests too: their result has no paid-fallback refresh below.
             recoverQuota(false, undefined, false);
           } else if (
             getResultQuotaSource(result) === "paid" &&
@@ -1630,16 +1641,14 @@ function OptimizerApp({
             // Bundled quota can predate an overlapping read or outage. Keep the
             // current observation until a new post-delivery lookup settles.
             recoverQuota();
-          } else if (
-            result.rate_limit.quota_source === "installation" &&
-            (result.rate_limit.paid_access_status || quotaSnapshot.current?.quota_source === "paid")
-          ) {
+          } else if (getResultQuotaSource(result) !== "paid") {
             const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
             const previousMutation = quotaMutationVersion.current;
             applyQuota(result.rate_limit, true, "installation-result");
             if (hadPendingLookup && quotaMutationVersion.current !== previousMutation)
               revalidatePackageQuota();
-            else recoverQuota(false, undefined, false);
+            else if (result.rate_limit.paid_access_status || currentQuota?.quota_source === "paid")
+              recoverQuota(false, undefined, false);
           } else {
             applyQuota(result.rate_limit, true);
           }
