@@ -2266,3 +2266,101 @@ it.each([
     );
   },
 );
+
+it.each([
+  ["popup", "api"],
+  ["sidepanel", "api"],
+  ["popup", "transport"],
+  ["sidepanel", "transport"],
+  ["popup", "invalid"],
+  ["sidepanel", "invalid"],
+  ["popup", "superseded"],
+  ["sidepanel", "superseded"],
+] as const)(
+  "handles a failed Improve quota check without stale checkout in %s (%s)",
+  async (viewMode, failure) => {
+    await act(async () => root.unmount());
+    const reserved = {
+      quota_source: "installation" as const,
+      paid_access_status: "absent" as const,
+      paid_capability_absent: true,
+      remaining: 0,
+      total: 50,
+      exhausted: false,
+      pending_improvements: 1,
+      per_day_remaining: 0,
+      per_day_total: 50,
+      per_minute_remaining: 10,
+      per_minute_total: 10,
+    };
+    const paid = {
+      ...reserved,
+      quota_source: "paid" as const,
+      paid_access_status: undefined,
+      paid_capability_absent: undefined,
+      remaining: 12,
+      total: 15,
+      per_day_remaining: 12,
+      per_day_total: 15,
+      pending_improvements: 0,
+    };
+    let quotaReads = 0;
+    let rejectOld!: (reason: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return {
+          enabled: true,
+          signedIn: true,
+          userId: "buyer",
+          pending: false,
+          purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+        };
+      if (type === "GET_LIMITS") {
+        if (++quotaReads === 1) return { rate_limit: reserved };
+        if (quotaReads > 2) return { rate_limit: paid };
+        if (failure === "superseded")
+          return new Promise((_resolve, reject) => {
+            rejectOld = reject;
+          });
+        if (failure === "transport") throw new Error("Failed to fetch");
+        if (failure === "invalid") return { ok: true };
+        return {
+          type: "LIMITS_ERROR",
+          error: { kind: "api", status: 503, detail: "Package service unavailable" },
+        };
+      }
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await typeOriginal("Check reserved capacity before executing");
+    expect(button("Improve").disabled).toBe(false);
+    await click("Improve");
+    if (failure === "superseded") {
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+      await act(async () => rejectOld(new Error("Failed to fetch")));
+      expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+      expect(host.textContent).not.toContain("Package data unavailable");
+      expect(host.querySelector(".error-toast")).toBeNull();
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    } else {
+      expect(host.textContent).toContain("Package data unavailable");
+      expect(host.textContent).not.toContain("No purchased package");
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("—");
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+      await click("Buy Prompt Optimizer package");
+      expect(browser.tabs.create).not.toHaveBeenCalled();
+      await click("Retry limits");
+      expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    }
+    expect(
+      vi
+        .mocked(browser.runtime.sendMessage)
+        .mock.calls.some(([raw]) => (raw as { type: string }).type === "IMPROVE_REQUEST"),
+    ).toBe(false);
+  },
+);

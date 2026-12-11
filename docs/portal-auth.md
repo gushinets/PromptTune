@@ -858,3 +858,9 @@ same package revalidation gate: retain the improvement, hide the old package
 observation and disable Buy until the replacement settles. If newer paid state
 already superseded the installation result, preserve it while refreshing. The
 balance recheck does not reopen a dismissed bonus form.
+
+The Improve preflight check for reserved installation quota uses the same lookup
+failure handling as other quota reads. An active/current HTTP, transport or
+invalid-response failure hides stale package data and disables Buy until a
+successful retry. A superseded or canceled check cannot invalidate a newer quota
+observation or publish a stale error.

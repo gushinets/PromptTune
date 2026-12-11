@@ -1245,9 +1245,16 @@ function OptimizerApp({
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
         const isCurrent = startQuotaLookup();
-        const limits = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
+        let limits: RateLimitInfo | null;
+        try {
+          limits = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
+          if (!limits) throw new Error(t.tooltipUnavailable);
+        } catch (error) {
+          if (activeRequestRef.current !== requestKey || !isCurrent()) return;
+          markLimitsUnavailable();
+          throw error;
+        }
         if (activeRequestRef.current !== requestKey || !isCurrent()) return;
-        if (!limits) throw new Error(t.tooltipUnavailable);
         applyQuota(limits, true, "lookup");
         setLimitsUnavailable(false);
         setLimitsLoaded(true);
@@ -1414,6 +1421,7 @@ function OptimizerApp({
     isExhausted,
     quotaInfo?.quota_source,
     startQuotaLookup,
+    markLimitsUnavailable,
     isOriginalOverLimit,
     canRecoverPaid,
     lastRequestId,
