@@ -1,0 +1,121 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import browser from "webextension-polyfill";
+import { App } from "../entrypoints/popup/App";
+import { ApiError } from "../shared/api-client";
+import { save, type PopupSessionDraft } from "../shared/storage";
+
+vi.mock("../shared/storage", async (original) => ({
+  ...(await original<typeof import("../shared/storage")>()),
+  save: vi.fn(),
+}));
+let root: Root;
+let host: HTMLDivElement;
+let rejectSave: (reason: unknown) => void;
+const draft: PopupSessionDraft = {
+  lastModel: null,
+  lastLatencyMs: null,
+  attemptN: 1,
+  draftSessionId: "saved-result",
+  draftCreatedAt: Date.now(),
+  audienceMode: "ai",
+  optimizer_screen: "result",
+  result_context: { mode: "ai", goal: "general" },
+  activeTab: "improve",
+  original: "Original prompt",
+  improved: "Improved prompt",
+  changes: [],
+  goal: "general",
+  lastRequestId: "result-request",
+  lastRequestContextKey: "ai|general|Original prompt",
+};
+async function click(selector: string) {
+  await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click());
+}
+async function startSave() {
+  await click('button[title="Save to library"]');
+  expect(save).toHaveBeenCalledOnce();
+}
+beforeEach(async () => {
+  vi.clearAllMocks();
+  vi.mocked(save).mockImplementation(
+    () =>
+      new Promise((_, reject) => {
+        rejectSave = reject;
+      }),
+  );
+  vi.mocked(browser.storage.session.set).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.session.remove).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.session.get).mockResolvedValue({
+    optimizer_browser_session: "session",
+  });
+  vi.mocked(browser.storage.local.set).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.local.remove).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    installation_id: "i",
+    audience_mode: "ai",
+    library: [],
+  });
+  vi.mocked(browser.tabs.query).mockResolvedValue([]);
+  vi.mocked(browser.runtime.getManifest).mockReturnValue({ version: "0.1.0" } as never);
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type } = raw as { type: string };
+    if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+    if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+    if (type === "GET_LIMITS")
+      return {
+        rate_limit: {
+          quota_source: "installation",
+          remaining: 5,
+          total: 50,
+          per_day_remaining: 5,
+          per_day_total: 50,
+          per_minute_remaining: 10,
+          per_minute_total: 10,
+        },
+      };
+    if (type === "IMPROVE_REQUEST") throw new Error("New Improve failed");
+    return { ok: true };
+  });
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => root.render(<App initialDraft={draft} />));
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.restoreAllMocks();
+});
+it("does not show an old save failure after New", async () => {
+  await startSave();
+  await click(".btn-new");
+  await act(async () => rejectSave(new Error("Old save failed")));
+  expect(host.textContent).not.toContain("Old save failed");
+});
+it("preserves a newer Improve failure when the previous result's save fails", async () => {
+  await startSave();
+  await click(".btn-edit");
+  await click(".btn-improve");
+  expect(host.textContent).toContain("New Improve failed");
+  await act(async () => rejectSave(new Error("Old save failed")));
+  expect(host.textContent).toContain("New Improve failed");
+  expect(host.textContent).not.toContain("Old save failed");
+});
+it("does not recover quota for a save from a replaced editor", async () => {
+  await startSave();
+  await act(async () => root.render(<App key="replacement" />));
+  const lookups = () =>
+    vi
+      .mocked(browser.runtime.sendMessage)
+      .mock.calls.filter(([raw]) => (raw as { type: string }).type === "GET_LIMITS").length;
+  const before = lookups();
+  await act(async () => rejectSave(new ApiError(429, "monthly improvement quota exhausted")));
+  expect(lookups()).toBe(before);
+});
+it("shows a save failure while its result still owns the editor", async () => {
+  await startSave();
+  await act(async () => rejectSave(new Error("Current save failed")));
+  expect(host.textContent).toContain("Current save failed");
+});

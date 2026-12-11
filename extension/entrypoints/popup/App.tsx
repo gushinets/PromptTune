@@ -369,6 +369,18 @@ function OptimizerApp({
   );
   const [emailBonusNotice, setEmailBonusNotice] = useState(false);
   const pendingPaidRefusal = useRef<ErrorInfo | null>(null);
+  const pendingEmailQuotaErrors = useRef(new Set<ErrorInfo>());
+  const resolveEmailQuotaError = useCallback((info: RateLimitInfo | null) => {
+    if (
+      pendingEmailQuotaErrors.current.size &&
+      info &&
+      (info.remaining ?? info.per_day_remaining) > 0
+    ) {
+      const owned = new Set(pendingEmailQuotaErrors.current);
+      pendingEmailQuotaErrors.current.clear();
+      setError((current) => (current && owned.has(current) ? null : current));
+    }
+  }, []);
   const applyQuota = useCallback(
     (
       info: RateLimitInfo,
@@ -391,6 +403,7 @@ function OptimizerApp({
       quotaStateRevision.current++;
       if (source === "lookup") quotaObservedRequest.current = quotaRefreshRequest.current;
       quotaSnapshot.current = info;
+      resolveEmailQuotaError(info);
       const remaining = info.remaining ?? info.per_day_remaining;
       const refusal = pendingPaidRefusal.current;
       if (
@@ -429,7 +442,7 @@ function OptimizerApp({
       )
         setShowEmailBonus(true);
     },
-    [t],
+    [t, resolveEmailQuotaError],
   );
   const recoverQuota = useCallback(
     (paidRefusal = false, refusalError?: ErrorInfo, offer = true) => {
@@ -545,11 +558,14 @@ function OptimizerApp({
       const lifetime = owner.lifetime;
       const request = ++owner.nextRequest;
       const submittedQuota = quotaSnapshot.current;
+      const submittedError = error;
       const response = await browser.runtime.sendMessage({ type: "CONFIRM_EMAIL_BONUS", code });
       if (!owner.mounted || lifetime !== owner.lifetime) return;
       const info = extractRateLimitResponse(response);
       if (!info || !info.email_verified || !info.bonus_claimed)
         throw new Error(t.errorGenericFallback);
+      if (submittedError?.type === "rate-limit")
+        pendingEmailQuotaErrors.current.add(submittedError);
       // Confirmed credit is terminal even when a later challenge was published.
       owner.acceptedRequest = Math.max(owner.acceptedRequest, request);
       const current = quotaSnapshot.current;
@@ -596,9 +612,9 @@ function OptimizerApp({
       }
       setEmailBonusNotice(info.email_bonus_outcome === "already_claimed");
       setShowEmailBonus(false);
-      setError(null);
+      resolveEmailQuotaError(quotaSnapshot.current);
     },
-    [applyQuota, revalidatePackageQuota, t],
+    [applyQuota, revalidatePackageQuota, resolveEmailQuotaError, error, t],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
@@ -1433,7 +1449,33 @@ function OptimizerApp({
           viewMode,
         );
         if (result.rate_limit) {
-          if (
+          const currentQuota = quotaSnapshot.current;
+          const currentReset = Date.parse(currentQuota?.next_reset_at ?? "");
+          const resultReset = Date.parse(result.rate_limit.next_reset_at ?? "");
+          const wouldRestoreObservedSpending =
+            quotaStateRevision.current !== submittedQuotaRevision &&
+            Number.isFinite(currentReset) &&
+            currentReset === resultReset &&
+            (currentQuota?.total ?? currentQuota?.per_day_total) ===
+              (result.rate_limit.total ?? result.rate_limit.per_day_total) &&
+            Boolean(currentQuota?.bonus_claimed) === Boolean(result.rate_limit.bonus_claimed) &&
+            (result.rate_limit.remaining ?? result.rate_limit.per_day_remaining) >
+              (currentQuota?.remaining ?? currentQuota?.per_day_remaining ?? Infinity);
+          const staleInstallationQuota =
+            getResultQuotaSource(result) === "installation" &&
+            currentQuota?.quota_source === "installation" &&
+            (wouldRestoreObservedSpending ||
+              (Number.isFinite(currentReset) &&
+                Number.isFinite(resultReset) &&
+                resultReset < currentReset) ||
+              (currentQuota.bonus_claimed === true &&
+                currentQuota.email_verified === true &&
+                result.rate_limit.bonus_claimed !== true));
+          if (staleInstallationQuota) {
+            // A delayed completion must not undo confirmed credit or a newer
+            // allowance period. Refresh after delivery to observe its real debit.
+            recoverQuota(false, undefined, false);
+          } else if (
             getResultQuotaSource(result) === "paid" &&
             (quotaStateRevision.current !== submittedQuotaRevision ||
               quotaRefreshRequest.current !== submittedQuotaLookup ||
@@ -1620,6 +1662,9 @@ function OptimizerApp({
     const originalTrimmed = submittedOriginal || original.trim();
     const improvedTrimmed = improved.trim();
     if (!originalTrimmed || !improvedTrimmed) return false;
+    const submittedRevision = draftRevision.current;
+    const editorOwner = emailRequestOwner.current;
+    const submittedLifetime = editorOwner.lifetime;
     saveInFlightRef.current = true;
     setSaving(true);
     try {
@@ -1646,6 +1691,14 @@ function OptimizerApp({
       refreshLibraryCount();
       return true;
     } catch (err: unknown) {
+      // Saving may finish after New, another Improve, or editor replacement.
+      // Its storage work completes independently of the current editor's errors.
+      if (
+        !editorOwner.mounted ||
+        editorOwner.lifetime !== submittedLifetime ||
+        draftRevision.current !== submittedRevision
+      )
+        return false;
       const info: ErrorInfo =
         err instanceof LibraryStorageError
           ? { type: "generic", message: t.errorLibraryStorageMessage }

@@ -878,3 +878,21 @@ does not discard a confirmed bonus; replacing/unmounting the editor does. A late
 confirmation preserves newer-period or already-confirmed spending counters and
 revalidates when required. Terminal server confirmation takes precedence over a
 newer pending challenge, without allowing an older challenge to demote a bonus.
+
+Async completion owns only its original error. Email confirmation records the
+quota refusal present at submission and may clear that exact instance only once
+accepted quota has positive capacity, including after deferred revalidation. It
+cannot clear a later Improve failure or an unrelated service error. A save that
+finishes after the draft/editor changes completes its storage work without
+publishing an old error or starting quota recovery for the new editor.
+
+Installation results retain their delivered text and provenance but cannot undo
+an already-confirmed bonus or replace a newer accepted allowance period. Their
+bundled stale quota is discarded and refreshed after delivery so the server's
+actual debit remains authoritative. Ordinary current-period result debits still
+apply normally.
+Overlapping confirmations retain each captured quota-error owner, so reverse
+completion order cannot strand a resolved error or clear a newer unrelated one.
+A bundled installation balance that would restore spending already observed in
+the same period and entitlement is also revalidated. This is not a permanent cap:
+a fresh backend lookup can publish legitimately refunded capacity.

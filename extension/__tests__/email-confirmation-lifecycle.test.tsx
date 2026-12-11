@@ -197,3 +197,164 @@ it("publishes a terminal confirmation after a newer challenge request was accept
   expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
   expect(host.querySelector(".upgrade-banner")).toBeNull();
 });
+
+it.each([
+  ["popup", "service"],
+  ["sidepanel", "service"],
+  ["popup", "quota"],
+  ["sidepanel", "quota"],
+] as const)(
+  "keeps a later Improve error when confirmation settles in %s (%s)",
+  async (viewMode, failure) => {
+    const previous = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      if ((raw as { type: string }).type === "IMPROVE_REQUEST")
+        return {
+          type: "IMPROVE_ERROR",
+          error: {
+            kind: "api",
+            status: failure === "quota" ? 429 : 503,
+            detail:
+              failure === "quota" ? "Monthly improvement quota exhausted" : "Provider unavailable",
+          },
+        };
+      return previous(raw);
+    });
+    currentQuota = { ...exhausted, exhausted: false, pending_improvements: 1 };
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        "Resolve an earlier quota error",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    currentQuota = exhausted;
+    await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+    expect(host.querySelector(".error-toast.error-rate-limit")).not.toBeNull();
+    await startConfirmation();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    currentQuota = confirmed;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        "Improve after server confirmation",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    if (failure === "quota")
+      currentQuota = { ...confirmed, remaining: 0, per_day_remaining: 0, exhausted: true };
+    await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+    const message = host.querySelector(".error-toast-message")?.textContent;
+    expect(message).toBeTruthy();
+    await act(async () => finishConfirmation(confirmed));
+    expect(host.querySelector(".error-toast-message")?.textContent).toBe(message);
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain(
+      failure === "quota" ? "0/100" : "50/100",
+    );
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "clears only a quota error resolved by its confirmation in %s",
+  async (viewMode) => {
+    currentQuota = { ...exhausted, exhausted: false, pending_improvements: 1 };
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        "Retry a reserved allowance",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    currentQuota = exhausted;
+    await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+    expect(host.querySelector(".error-toast.error-rate-limit")).not.toBeNull();
+    await startConfirmation();
+    await act(async () => finishConfirmation(confirmed));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+    expect(host.querySelector(".error-toast")).toBeNull();
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "waits for renewed capacity before clearing an owned quota error in %s",
+  async (viewMode) => {
+    currentQuota = { ...exhausted, exhausted: false, pending_improvements: 1 };
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        "Resolve the prior quota refusal",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    currentQuota = exhausted;
+    await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+    const message = host.querySelector(".error-toast-message")?.textContent;
+    expect(message).toBeTruthy();
+    await startConfirmation();
+    currentQuota = { ...exhausted, next_reset_at: "2027-02-15T21:00:00Z" };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    holdLookups = true;
+    await act(async () => finishConfirmation(confirmed));
+    expect(host.querySelector(".error-toast-message")?.textContent).toBe(message);
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("0/50");
+    await act(async () =>
+      revalidation!({
+        rate_limit: {
+          ...confirmed,
+          next_reset_at: currentQuota.next_reset_at,
+        },
+      }),
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+    expect(host.querySelector(".error-toast")).toBeNull();
+  },
+);
+
+it("retains both error owners when confirmations settle in reverse order", async () => {
+  const enterOriginal = async (value: string) => {
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        value,
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  currentQuota = { ...exhausted, exhausted: false, pending_improvements: 1 };
+  await act(async () => root.render(<App viewMode="sidepanel" />));
+  await enterOriginal("First quota error");
+  currentQuota = exhausted;
+  await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+  await startConfirmation();
+  const finishFirst = finishConfirmation;
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+  const nextReset = "2027-02-15T21:00:00Z";
+  currentQuota = {
+    ...exhausted,
+    next_reset_at: nextReset,
+    exhausted: false,
+    pending_improvements: 1,
+  };
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  await enterOriginal("Second quota error");
+  currentQuota = { ...exhausted, next_reset_at: nextReset };
+  await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+  expect(host.querySelector(".error-toast.error-rate-limit")).not.toBeNull();
+  await startConfirmation();
+  holdLookups = true;
+  await act(async () => finishConfirmation(confirmed));
+  await act(async () => finishFirst(confirmed));
+  expect(host.querySelector(".error-toast.error-rate-limit")).not.toBeNull();
+  await act(async () => revalidation!({ rate_limit: { ...confirmed, next_reset_at: nextReset } }));
+  expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+  expect(host.querySelector(".error-toast")).toBeNull();
+});
