@@ -42,16 +42,17 @@ export function AccountControl({
   const [failed, setFailed] = useState<"AUTH_LOGIN" | "AUTH_LOGOUT" | null>(null);
   const statusRequest = useRef(0);
   const mounted = useRef(false);
-  const purchaseAllowed = useRef(false);
-  const packageReady = useRef(false);
-  const purchaseValidation = useRef<{
-    resolve: (status: Status | null) => void;
-    reject: (error: unknown) => void;
+  const purchaseIntent = useRef<{ opening: boolean } | null>(null);
+  const [purchaseValidation, setPurchaseValidation] = useState<{
+    request: number;
+    intent: NonNullable<typeof purchaseIntent.current>;
+    status?: Status;
+    failed?: boolean;
   } | null>(null);
   const invalidateStatus = useCallback(() => {
     ++statusRequest.current;
-    purchaseValidation.current?.resolve(null);
-    purchaseValidation.current = null;
+    purchaseIntent.current = null;
+    setOpeningPurchase(false);
   }, []);
   const refresh = useCallback(async () => {
     const request = ++statusRequest.current;
@@ -73,8 +74,9 @@ export function AccountControl({
       }
       if (mounted.current && request === statusRequest.current) {
         setStatus(value as Status);
-        purchaseValidation.current?.resolve(value as Status);
-        purchaseValidation.current = null;
+        const intent = purchaseIntent.current;
+        if (intent && !intent.opening)
+          setPurchaseValidation({ request, intent, status: value as Status });
         return value as Status;
       }
       return null;
@@ -85,8 +87,8 @@ export function AccountControl({
           enabled: null,
           purchaseUrl: undefined,
         }));
-        purchaseValidation.current?.reject(error);
-        purchaseValidation.current = null;
+        const intent = purchaseIntent.current;
+        if (intent && !intent.opening) setPurchaseValidation({ request, intent, failed: true });
       }
       throw error;
     }
@@ -161,7 +163,6 @@ export function AccountControl({
     quotaUnavailable ||
     !quota ||
     (quota.quota_source !== "paid" && quota.paid_capability_absent !== true);
-  packageReady.current = !contextIneligible && !packageUnavailable;
   const canPurchase =
     status?.enabled === true &&
     !contextIneligible &&
@@ -173,38 +174,46 @@ export function AccountControl({
     (!status.signedIn || !packageUnavailable) &&
     quota?.paid_access_status !== "disabled" &&
     (!status.userId || status.signedIn);
-  purchaseAllowed.current = canPurchase;
-  const purchase = async () => {
-    if (!purchaseAllowed.current || purchaseValidation.current) return;
+  const purchase = () => {
+    if (!canPurchase || purchaseIntent.current) return;
+    purchaseIntent.current = { opening: false };
     setOpeningPurchase(true);
     setPurchaseFailed(false);
-    try {
-      // Focus/poll refreshes may supersede this request. Finish the click only
-      // when the latest request settles, even if the original is still pending.
-      const validation = new Promise<Status | null>((resolve, reject) => {
-        purchaseValidation.current = { resolve, reject };
-      });
-      void refresh().catch(() => undefined);
-      const fresh = await validation;
-      // A newer quota/account signal can revoke checkout while validation awaits.
-      if (
-        !mounted.current ||
-        !purchaseAllowed.current ||
-        !fresh?.enabled ||
-        fresh.pending ||
-        fresh.sessionUnavailable ||
-        (fresh.signedIn && !packageReady.current) ||
-        (fresh.userId && !fresh.signedIn) ||
-        !fresh.purchaseUrl
-      )
-        return;
-      await browser.tabs.create({ url: fresh.purchaseUrl });
-    } catch {
-      if (mounted.current) setPurchaseFailed(true);
-    } finally {
-      if (mounted.current) setOpeningPurchase(false);
-    }
+    // Focus/poll refreshes may supersede this request. Only the latest reply
+    // publishes validation, which is consumed after the editor commits quota.
+    void refresh().catch(() => undefined);
   };
+  useEffect(() => {
+    if (
+      !purchaseValidation ||
+      !mounted.current ||
+      purchaseValidation.request !== statusRequest.current ||
+      purchaseValidation.intent !== purchaseIntent.current ||
+      purchaseValidation.intent.opening
+    )
+      return;
+    const { intent, status: fresh, failed } = purchaseValidation;
+    // Authorization must use this commit's account and editor eligibility.
+    // A runtime reply can arrive before a queued parent quota update renders.
+    if (failed || !canPurchase || !fresh?.purchaseUrl) {
+      purchaseIntent.current = null;
+      setOpeningPurchase(false);
+      if (failed) setPurchaseFailed(true);
+      return;
+    }
+    intent.opening = true;
+    void browser.tabs
+      .create({ url: fresh.purchaseUrl })
+      .catch(() => {
+        if (mounted.current && purchaseIntent.current === intent) setPurchaseFailed(true);
+      })
+      .finally(() => {
+        if (mounted.current && purchaseIntent.current === intent) {
+          purchaseIntent.current = null;
+          setOpeningPurchase(false);
+        }
+      });
+  }, [purchaseValidation, canPurchase]);
   const showPackage = (status?.signedIn || (visible && contextIneligible)) && !unavailable && !busy;
   return (
     <div className={visible ? "account-control" : undefined}>
@@ -284,7 +293,9 @@ export function AccountControl({
       </div>
       {showPackage && !contextIneligible && onRetryQuota && (
         <button type="button" disabled={disabled || busy} onClick={retry}>
-          {t.accountRetry}
+          {quotaUnavailable || packageUnavailable || quota?.paid_access_status === "disabled"
+            ? t.accountRetry
+            : t.accountRefresh}
         </button>
       )}
       {visible && status?.purchaseUrl && (

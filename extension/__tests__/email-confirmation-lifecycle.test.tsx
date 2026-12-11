@@ -357,6 +357,31 @@ it.each([
   },
 );
 
+it.each(["popup", "sidepanel"] as const)(
+  "keeps an owned IDNA-normalized domain through %s refresh and delivery",
+  async (viewMode) => {
+    currentQuota = { ...exhausted, remaining: 50, per_day_remaining: 50, exhausted: false };
+    const send = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Confirm email").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("guest@FOΣ-foo.com");
+    await submitEmailForm();
+    currentQuota = {
+      ...currentQuota,
+      email: "guest@foσ-foo.com",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.readOnly).toBe(true);
+    await act(async () => send.succeed());
+    expect(host.querySelector('input[aria-label="Verification code"]')).not.toBeNull();
+    currentQuota = { ...currentQuota, email: "guest@xn--fo-foo-c1e.com" };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  },
+);
+
 it.each(["initial", "resend", "failure"] as const)(
   "retains an early observed own challenge for %s",
   async (scenario) => {

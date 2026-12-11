@@ -34,6 +34,7 @@ export const en = {
   accountReauthRequired: "Sign in required",
   accountUnavailable: "Account temporarily unavailable",
   accountRetry: "Retry",
+  accountRefresh: "Refresh",
 
   returnToResult: "Return to result",
   quotaPending: "Improvements are still processing. Your balance will refresh when they finish.",

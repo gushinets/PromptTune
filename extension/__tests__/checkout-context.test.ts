@@ -84,7 +84,7 @@ it("explains fail-closed package lookup in an unresolved toolbar context", async
   expect(
     await handle({ type: "GET_LIMITS" }, { url: browser.runtime.getURL("popup.html") }),
   ).toMatchObject({
-    payload: { rate_limit: { paid_context_ineligible: true, paid_capability_absent: false } },
+    payload: { rate_limit: { paid_context_ineligible: true } },
   });
 });
 
@@ -113,7 +113,7 @@ it.each([false, true])(
     else expect(status).toHaveProperty("purchaseUrl", purchaseUrl);
     vi.spyOn(apiClient, "limits").mockResolvedValue({
       quota_source: "installation",
-      paid_access_status: "absent",
+      ...(!incognito ? { paid_access_status: "absent", paid_capability_absent: true } : {}),
       per_day_remaining: 5,
       per_day_total: 50,
       per_minute_remaining: 5,
@@ -128,7 +128,7 @@ it.each([false, true])(
       payload: {
         rate_limit: {
           paid_context_ineligible: incognito,
-          paid_capability_absent: !incognito,
+          ...(!incognito ? { paid_capability_absent: true } : {}),
         },
       },
     });

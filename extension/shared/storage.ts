@@ -15,6 +15,7 @@ import type {
   OptimizerRequestContext,
   PaidReceipt,
   PaidHistoryReceipt,
+  RateLimitInfo,
 } from "./types";
 import { isOptimizerRequestContext } from "./goal-options";
 
@@ -62,7 +63,7 @@ export interface PopupSessionDraft {
   changes: string[];
   goal: ImproveGoal | null;
   goalIsUserSelected?: boolean;
-  resultQuotaSource?: "paid" | "installation";
+  resultQuotaSource?: RateLimitInfo["quota_source"];
   lastRequestId: string | null;
   lastRequestContextKey: string | null;
   lastModel: string | null;

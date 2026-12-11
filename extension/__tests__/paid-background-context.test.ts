@@ -49,10 +49,10 @@ it.each([
   { window: 21, installationOnly: false, paid: false, verified: true },
   { window: 21, installationOnly: true, paid: false, verified: false },
   { window: 21, installationOnly: false, paid: true, verified: false },
-])("marks paid capability absence only after a permitted lookup: %j", async (context) => {
+])("preserves the API capability observation after a context-gated lookup: %j", async (context) => {
   const limits = vi.spyOn(apiClient, "limits").mockResolvedValue({
     quota_source: context.paid ? "paid" : "installation",
-    ...(context.verified ? { paid_access_status: "absent" } : {}),
+    ...(context.verified ? { paid_access_status: "absent", paid_capability_absent: true } : {}),
     per_day_remaining: 4,
     per_day_total: 5,
     per_minute_remaining: 4,
@@ -72,9 +72,14 @@ it.each([
       ? { beforeInstallation: expect.any(Function) }
       : {}),
   });
-  expect(response).toMatchObject({
+  expect(response).toEqual({
     type: "LIMITS_RESULT",
-    payload: { rate_limit: { paid_capability_absent: context.verified } },
+    payload: {
+      rate_limit: {
+        ...(await limits.mock.results[0]!.value),
+        paid_context_ineligible: context.window === undefined && !context.installationOnly,
+      },
+    },
   });
 });
 it.each(["PAID_HISTORY", "PAID_REOPEN"])(

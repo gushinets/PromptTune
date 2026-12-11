@@ -4,6 +4,7 @@ import { useT } from "@shared/i18n";
 import { resolveBrowserTarget, SourceSessionEndedError } from "@shared/browser-target";
 import { trackEvent } from "@shared/analytics";
 import type { AnalyticsSource } from "@shared/analytics-types";
+import type { RateLimitInfo } from "@shared/types";
 
 interface ActionBarProps {
   improved: string;
@@ -14,7 +15,7 @@ interface ActionBarProps {
   saveDisabled?: boolean;
   onSave: () => Promise<boolean>;
   requestId: string | null;
-  quotaSource?: "paid" | "installation";
+  quotaSource?: RateLimitInfo["quota_source"];
   source: AnalyticsSource;
   model?: string | null;
   latencyMs?: number | null;

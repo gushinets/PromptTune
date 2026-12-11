@@ -20,6 +20,7 @@ vi.mock("@shared/i18n", () => ({
     accountReauthRequired: "Sign in required",
     accountUnavailable: "Account unavailable",
     accountRetry: "Retry",
+    accountRefresh: "Refresh",
     accountIdentity: (id: string) => `Account: ${id}`,
     packageBuy: "Buy Prompt Optimizer package",
     packagePurchaseError: "Could not open purchase",
@@ -850,6 +851,9 @@ it.each([false, true])(
       [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry"),
     ).toBeUndefined();
     expect(
+      [...host.querySelectorAll("button")].find((b) => b.textContent === "Refresh"),
+    ).toBeUndefined();
+    expect(
       [...host.querySelectorAll("button")].find(
         (b) => b.textContent === (authenticated ? "Sign in again" : "Sign in"),
       ),
@@ -860,5 +864,159 @@ it.each([false, true])(
     if (buy) expect(buy.disabled).toBe(true);
     expect(browser.tabs.create).not.toHaveBeenCalled();
     expect(retry).not.toHaveBeenCalled();
+  },
+);
+
+it.each(
+  (["quota-first", "status-first"] as const).flatMap((order) =>
+    (
+      [
+        "pending",
+        "paid-disabled",
+        "ineligible",
+        "unverified",
+        "outage",
+        "disabled",
+        "healthy",
+        "guest",
+      ] as const
+    ).map((signal) => ({ order, signal })),
+  ),
+)(
+  "checks the committed editor after same-turn $signal revocation and $order validation",
+  async ({ order, signal }) => {
+    vi.useRealTimers();
+    type EditorState = {
+      quota: RateLimitInfo;
+      quotaLookupPending?: boolean;
+      quotaUnavailable?: boolean;
+      disabled?: boolean;
+    };
+    let publish!: (state: EditorState) => void;
+    function Editor() {
+      const [state, setState] = useState<EditorState>({ quota: paidQuota });
+      useEffect(() => {
+        publish = setState;
+      }, []);
+      return <AccountControl {...state} />;
+    }
+    await act(async () => root.render(<Editor />));
+    const offer =
+      signal === "guest" ? { ...guest, purchaseUrl: readyToBuy.purchaseUrl } : readyToBuy;
+    await act(async () => requests[0]!.resolve(offer));
+    await act(async () => buyButton()!.click());
+    const validation = requests.at(-1)!;
+    const next: EditorState = {
+      quota:
+        signal === "paid-disabled"
+          ? { ...paidQuota, paid_access_status: "disabled" }
+          : signal === "ineligible"
+            ? { ...paidQuota, paid_context_ineligible: true }
+            : signal === "unverified"
+              ? { ...paidQuota, quota_source: "installation" }
+              : paidQuota,
+      quotaLookupPending: signal === "pending" || signal === "guest",
+      quotaUnavailable: signal === "outage",
+      disabled: signal === "disabled",
+    };
+    // Runtime replies and editor updates may arrive within one browser task.
+    // Keep this outside act: it must not flush the parent before the reply.
+    const warnings = vi.spyOn(console, "error").mockImplementation(() => {});
+    if (order === "status-first") validation.resolve(offer);
+    publish(next);
+    if (order === "quota-first") validation.resolve(offer);
+    const allowed = signal === "healthy" || signal === "guest";
+    await vi.waitFor(() => expect(buyButton()!.disabled).toBe(!allowed), { interval: 1 });
+    await act(async () => {});
+    warnings.mockRestore();
+    expect(
+      warnings.mock.calls.every(([message]) => String(message).includes("not wrapped in act")),
+    ).toBe(true);
+    expect(browser.tabs.create).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  },
+);
+
+it.each([
+  ["paid balance", paidQuota],
+  [
+    "verified absence",
+    { ...paidQuota, quota_source: "installation" as const, paid_capability_absent: true },
+  ],
+])("offers manual Refresh for healthy %s", async (_label, quota) => {
+  const retry = vi.fn();
+  await mountPackage(quota, false, retry);
+  expect(host.textContent).not.toContain("Retry");
+  await act(async () =>
+    [...host.querySelectorAll("button")]
+      .find((button) => button.textContent === "Refresh")!
+      .click(),
+  );
+  expect(retry).toHaveBeenCalledOnce();
+  expect(requests).toHaveLength(2);
+});
+
+it.each([
+  ["pending", paidQuota, true],
+  ["unverified", { ...paidQuota, quota_source: "installation" as const }, false],
+  ["disabled", { ...paidQuota, paid_access_status: "disabled" as const }, false],
+])("offers Retry when package authority is %s", async (_label, quota, quotaLookupPending) => {
+  await act(async () =>
+    root.render(
+      <AccountControl
+        quota={quota}
+        quotaLookupPending={quotaLookupPending}
+        onRetryQuota={vi.fn()}
+      />,
+    ),
+  );
+  await act(async () => requests[0]!.resolve(readyToBuy));
+  expect(host.textContent).toContain("Retry");
+  expect(host.textContent).not.toContain("Refresh");
+});
+
+it.each(["logout", "epoch", "unmount", "newer-focus"] as const)(
+  "cancels a queued healthy purchase reply when %s arrives before commit",
+  async (signal) => {
+    vi.useRealTimers();
+    let publish!: (state: { epoch?: string; visible: boolean }) => void;
+    function Editor() {
+      const [state, setState] = useState<{ epoch?: string; visible: boolean }>({ visible: true });
+      useEffect(() => {
+        publish = setState;
+      }, []);
+      return state.visible ? <AccountControl quota={paidQuota} epoch={state.epoch} /> : null;
+    }
+    await act(async () => root.render(<Editor />));
+    await act(async () => requests[0]!.resolve(readyToBuy));
+    await act(async () => buyButton()!.click());
+    const validation = requests.at(-1)!;
+    const warnings = vi.spyOn(console, "error").mockImplementation(() => {});
+    validation.resolve(readyToBuy);
+    if (signal === "logout") signOut();
+    else if (signal === "newer-focus") window.dispatchEvent(new Event("focus"));
+    else publish({ epoch: "new-account", visible: signal !== "unmount" });
+    await vi.waitFor(
+      () => {
+        if (signal === "unmount") expect(host.childElementCount).toBe(0);
+        else if (signal === "logout") expect(buyButton()!.disabled).toBe(true);
+        else expect(requests).toHaveLength(3);
+      },
+      { interval: 1 },
+    );
+    await act(async () => {});
+    warnings.mockRestore();
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    if (signal === "newer-focus") {
+      await act(async () =>
+        requests.at(-1)!.resolve({ ...readyToBuy, purchaseUrl: "https://portal.test/newest" }),
+      );
+      expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({
+        url: "https://portal.test/newest",
+      });
+    } else if (signal === "epoch") {
+      await act(async () => requests.at(-1)!.resolve(readyToBuy));
+      expect(browser.tabs.create).not.toHaveBeenCalled();
+      expect(buyButton()!.disabled).toBe(false);
+    }
   },
 );

@@ -13,6 +13,7 @@ import { AccountControl } from "./components/AccountControl";
 import { sendViewMessage } from "@shared/paid-context";
 import { acknowledgePaidResult, acknowledgePaidHistory } from "@shared/paid-result";
 import { getResultQuotaSource } from "@shared/result-quota-source";
+import { compareInstant } from "@shared/instant";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
@@ -64,27 +65,27 @@ const SUPPORTED_AI_SITE_HOSTS = ["chatgpt.com", "claude.ai", "perplexity.ai"] as
 
 function emailIdentity(email: string | null | undefined): string | undefined {
   if (!email) return undefined;
-  const normalized = email.trim().toLowerCase().normalize("NFC");
-  const separator = normalized.lastIndexOf("@");
+  const original = email.trim();
+  const normalized = original.toLowerCase().normalize("NFC");
+  const separator = original.lastIndexOf("@");
   if (separator < 0) return normalized;
   try {
-    // Match the server's Unicode/IDNA domain normalization without folding
-    // compatibility characters in the local part.
-    const domain = new URL(`https://${normalized.slice(separator + 1)}`).hostname;
-    return `${normalized.slice(0, separator)}@${domain}`;
+    // Normalize the original domain before lowercasing: Unicode lowercase
+    // can introduce a final sigma that IDNA would otherwise map to sigma.
+    const domain = new URL(`https://${original.slice(separator + 1)}`).hostname;
+    return `${original.slice(0, separator).toLowerCase().normalize("NFC")}@${domain}`;
   } catch {
     return normalized;
   }
 }
 
 function sameEmailChallenge(left: RateLimitInfo | null, right: RateLimitInfo): boolean {
-  const leftDeadline = Date.parse(left?.verification_resend_at ?? "");
-  const rightDeadline = Date.parse(right.verification_resend_at ?? "");
+  const deadlineOrder = compareInstant(left?.verification_resend_at, right.verification_resend_at);
   return (
     left !== null &&
     emailIdentity(left.email) === emailIdentity(right.email) &&
-    (Number.isFinite(leftDeadline) && Number.isFinite(rightDeadline)
-      ? leftDeadline === rightDeadline
+    (deadlineOrder !== "unknown"
+      ? deadlineOrder === 0
       : left.verification_resend_at === right.verification_resend_at)
   );
 }
@@ -549,29 +550,69 @@ function OptimizerApp({
     },
     [t, resolveEmailQuotaError, reconcileEmailForm],
   );
+  const runLimitsLookup = useCallback(
+    async ({
+      offer = false,
+      isActive = () => true,
+    }: {
+      offer?: boolean | (() => boolean);
+      isActive?: () => boolean;
+    } = {}): Promise<RateLimitInfo | null> => {
+      const { isCurrent, finish } = startQuotaLookup();
+      try {
+        const info = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
+        if (!isActive() || !isCurrent()) return null;
+        if (!info) throw new Error(t.tooltipUnavailable);
+        applyQuota(info, typeof offer === "function" ? offer() : offer, "lookup");
+        return info;
+      } catch (error) {
+        if (!isActive() || !isCurrent()) return null;
+        markLimitsUnavailable();
+        throw error;
+      } finally {
+        finish();
+      }
+    },
+    [applyQuota, startQuotaLookup, markLimitsUnavailable, t.tooltipUnavailable],
+  );
   const recoverQuota = useCallback(
     (paidRefusal = false, refusalError?: ErrorInfo, offer = true) => {
       if (paidRefusal && refusalError) pendingPaidRefusal.current = refusalError;
-      const { isCurrent, finish } = startQuotaLookup();
-      void sendViewMessage({ type: "GET_LIMITS" })
-        .then((response) => {
-          if (!isCurrent()) return;
-          const info = extractRateLimitResponse(response);
-          if (info) {
-            applyQuota(info, offer, "lookup");
-          } else markLimitsUnavailable();
-        })
-        .catch(() => {
-          if (isCurrent()) markLimitsUnavailable();
-        })
-        .finally(finish);
+      void runLimitsLookup({ offer }).catch(() => undefined);
     },
-    [applyQuota, startQuotaLookup, markLimitsUnavailable],
+    [runLimitsLookup],
   );
   const revalidatePackageQuota = useCallback(() => {
     markPackageLookupUnavailable();
     recoverQuota(false, undefined, false);
   }, [recoverQuota, markPackageLookupUnavailable]);
+  const publishVerification = useCallback(
+    (
+      current: RateLimitInfo,
+      patch: Partial<
+        Pick<
+          RateLimitInfo,
+          | "email"
+          | "bonus_claimed"
+          | "email_verified"
+          | "verification_pending"
+          | "verification_resend_at"
+        >
+      >,
+      { revalidate = false, reconcile = false }: { revalidate?: boolean; reconcile?: boolean },
+    ) => {
+      // Metadata publication preserves accepted counters and outage state while
+      // fencing reads that predate the challenge or confirmation.
+      const updated = { ...current, ...patch };
+      quotaMutationVersion.current++;
+      quotaStateRevision.current++;
+      quotaSnapshot.current = updated;
+      setQuotaInfo(updated);
+      if (reconcile) reconcileEmailForm(updated);
+      if (revalidate) revalidatePackageQuota();
+    },
+    [reconcileEmailForm, revalidatePackageQuota],
+  );
   // Request publication belongs to the editor, so dismissing the modal cannot
   // discard a successful challenge. A rejected retry must not supersede it.
   const emailRequestOwner = useRef({
@@ -612,17 +653,17 @@ function OptimizerApp({
           if (request < owner.acceptedRequest && !pendingConfirmsBonus) return;
           owner.acceptedRequest = Math.max(owner.acceptedRequest, request);
           const current = quotaSnapshot.current;
-          const currentDeadline = Date.parse(current?.verification_resend_at ?? "");
-          const pendingDeadline = Date.parse(pending.verification_resend_at ?? "");
+          const deadlineOrder = compareInstant(
+            current?.verification_resend_at,
+            pending.verification_resend_at,
+          );
           // A send reply can have been sampled before a later lookup observed
           // replacement, failed delivery or expiry. Do not revive that challenge.
           if (
             !pendingConfirmsBonus &&
             current &&
             current !== submittedQuota &&
-            ((Number.isFinite(currentDeadline) &&
-              Number.isFinite(pendingDeadline) &&
-              currentDeadline > pendingDeadline) ||
+            (deadlineOrder === 1 ||
               (sameEmailChallenge(current, pending) &&
                 current.verification_pending === false &&
                 pending.verification_pending === true))
@@ -632,16 +673,9 @@ function OptimizerApp({
             if (editor && explicitEmailBonus.current === editor) reconcileEmailForm(current);
             return;
           }
-          const currentReset = Date.parse(current?.next_reset_at ?? "");
-          const pendingReset = Date.parse(pending.next_reset_at ?? "");
-          const pendingHasNewerPeriod =
-            Number.isFinite(currentReset) &&
-            Number.isFinite(pendingReset) &&
-            pendingReset > currentReset;
-          const pendingHasOlderPeriod =
-            Number.isFinite(currentReset) &&
-            Number.isFinite(pendingReset) &&
-            pendingReset < currentReset;
+          const periodOrder = compareInstant(pending.next_reset_at, current?.next_reset_at);
+          const pendingHasNewerPeriod = periodOrder === 1;
+          const pendingHasOlderPeriod = periodOrder === -1;
           const useConfirmedQuota = pendingConfirmsBonus && !pendingHasOlderPeriod;
           const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
           if (
@@ -654,21 +688,20 @@ function OptimizerApp({
             // Keep overlapping counters unless the reply proves a newer period
             // or confirms a bonus in the current period. Old-period confirmations
             // still publish verification and revalidate the credited allowance.
-            const updated = {
-              ...current,
-              email: pending.email,
-              bonus_claimed: pendingConfirmsBonus || current.bonus_claimed,
-              email_verified: pendingConfirmsBonus || current.email_verified,
-              verification_pending: pendingConfirmsBonus ? false : pending.verification_pending,
-              verification_resend_at: pending.verification_resend_at,
-            };
-            quotaMutationVersion.current++;
-            quotaStateRevision.current++;
-            quotaSnapshot.current = updated;
-            setQuotaInfo(updated);
-            reconcileEmailForm(updated);
-            // Reads started before challenge publication can still contain no code.
-            if (hadPendingLookup || pendingConfirmsBonus) revalidatePackageQuota();
+            publishVerification(
+              current,
+              {
+                email: pending.email,
+                bonus_claimed: pendingConfirmsBonus || current.bonus_claimed,
+                email_verified: pendingConfirmsBonus || current.email_verified,
+                verification_pending: pendingConfirmsBonus ? false : pending.verification_pending,
+                verification_resend_at: pending.verification_resend_at,
+              },
+              {
+                reconcile: true,
+                revalidate: hadPendingLookup || pendingConfirmsBonus,
+              },
+            );
             return;
           }
           const previousMutation = quotaMutationVersion.current;
@@ -686,7 +719,7 @@ function OptimizerApp({
         if (emailSendIntent.current === intent) emailSendIntent.current = null;
       }
     },
-    [applyQuota, revalidatePackageQuota, reconcileEmailForm],
+    [applyQuota, revalidatePackageQuota, reconcileEmailForm, publishVerification],
   );
   const confirmEmailBonus = useCallback(
     async (code: string) => {
@@ -705,16 +738,9 @@ function OptimizerApp({
       // Confirmed credit is terminal even when a later challenge was published.
       owner.acceptedRequest = Math.max(owner.acceptedRequest, request);
       const current = quotaSnapshot.current;
-      const currentReset = Date.parse(current?.next_reset_at ?? "");
-      const confirmedReset = Date.parse(info.next_reset_at ?? "");
-      const olderPeriod =
-        Number.isFinite(currentReset) &&
-        Number.isFinite(confirmedReset) &&
-        confirmedReset < currentReset;
-      const newerPeriod =
-        Number.isFinite(currentReset) &&
-        Number.isFinite(confirmedReset) &&
-        confirmedReset > currentReset;
+      const periodOrder = compareInstant(info.next_reset_at, current?.next_reset_at);
+      const olderPeriod = periodOrder === -1;
+      const newerPeriod = periodOrder === 1;
       const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
       if (
         current &&
@@ -727,19 +753,17 @@ function OptimizerApp({
       ) {
         // A later observation may already include spending or a new period.
         // Publish verification without replacing those accepted counters.
-        const updated = {
-          ...current,
-          email: info.email ?? current.email,
-          bonus_claimed: true,
-          email_verified: true,
-          verification_pending: false,
-          verification_resend_at: info.verification_resend_at,
-        };
-        quotaMutationVersion.current++;
-        quotaStateRevision.current++;
-        quotaSnapshot.current = updated;
-        setQuotaInfo(updated);
-        if (olderPeriod || hadPendingLookup) revalidatePackageQuota();
+        publishVerification(
+          current,
+          {
+            email: info.email ?? current.email,
+            bonus_claimed: true,
+            email_verified: true,
+            verification_pending: false,
+            verification_resend_at: info.verification_resend_at,
+          },
+          { revalidate: olderPeriod || hadPendingLookup },
+        );
       } else {
         const previousMutation = quotaMutationVersion.current;
         applyQuota(info, false, "email");
@@ -750,7 +774,15 @@ function OptimizerApp({
       closeEmailBonus();
       resolveEmailQuotaError(quotaSnapshot.current);
     },
-    [applyQuota, revalidatePackageQuota, resolveEmailQuotaError, closeEmailBonus, error, t],
+    [
+      applyQuota,
+      revalidatePackageQuota,
+      publishVerification,
+      resolveEmailQuotaError,
+      closeEmailBonus,
+      error,
+      t,
+    ],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
@@ -1160,24 +1192,14 @@ function OptimizerApp({
     let active = true;
     let initial = !initialQuotaSnapshot;
     const refresh = () => {
-      const { isCurrent, finish } = startQuotaLookup();
-      void sendViewMessage({ type: "GET_LIMITS" })
-        .then((response) => {
-          if (!active || !isCurrent()) return;
-          const info = extractRateLimitResponse(response);
-          if (info) {
-            applyQuota(
-              info,
-              initial && new URLSearchParams(window.location.search).get("quota") === "1",
-              "lookup",
-            );
-            initial = false;
-          } else markLimitsUnavailable();
+      void runLimitsLookup({
+        isActive: () => active,
+        offer: () => initial && new URLSearchParams(window.location.search).get("quota") === "1",
+      })
+        .then((info) => {
+          if (info) initial = false;
         })
-        .catch(() => {
-          if (active && isCurrent()) markLimitsUnavailable();
-        })
-        .finally(finish);
+        .catch(() => undefined);
     };
     refresh();
     window.addEventListener("focus", refresh);
@@ -1188,7 +1210,7 @@ function OptimizerApp({
       clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [applyQuota, startQuotaLookup, initialQuotaSnapshot, markLimitsUnavailable]);
+  }, [runLimitsLookup, initialQuotaSnapshot]);
 
   useEffect(() => {
     const className = viewMode === "sidepanel" ? "sidepanel-body" : "popup-body";
@@ -1469,25 +1491,11 @@ function OptimizerApp({
       if (isExhausted && quotaInfo?.quota_source !== "paid" && !canRecoverPaid) {
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
-        const { isCurrent, finish } = startQuotaLookup();
-        let limits: RateLimitInfo | null;
-        try {
-          limits = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
-          if (!limits) throw new Error(t.tooltipUnavailable);
-        } catch (error) {
-          if (!isCurrent()) return;
-          markLimitsUnavailable();
-          if (activeRequestRef.current !== requestKey) return;
-          throw error;
-        } finally {
-          finish();
-        }
-        if (!isCurrent()) return;
         // Quota reads belong to the editor even when the Improve action is canceled.
-        applyQuota(limits, activeRequestRef.current === requestKey, "lookup");
-        if (activeRequestRef.current !== requestKey) return;
-        setLimitsUnavailable(false);
-        setLimitsLoaded(true);
+        const limits = await runLimitsLookup({
+          offer: () => activeRequestRef.current === requestKey,
+        });
+        if (!limits || activeRequestRef.current !== requestKey) return;
         if ((limits.remaining ?? limits.per_day_remaining) <= 0) {
           setError({
             type: "rate-limit",
@@ -1589,12 +1597,13 @@ function OptimizerApp({
         );
         if (result.rate_limit) {
           const currentQuota = quotaSnapshot.current;
-          const currentReset = Date.parse(currentQuota?.next_reset_at ?? "");
-          const resultReset = Date.parse(result.rate_limit.next_reset_at ?? "");
+          const periodOrder = compareInstant(
+            result.rate_limit.next_reset_at,
+            currentQuota?.next_reset_at,
+          );
           const wouldRestoreObservedSpending =
             quotaStateRevision.current !== submittedQuotaRevision &&
-            Number.isFinite(currentReset) &&
-            currentReset === resultReset &&
+            periodOrder === 0 &&
             (currentQuota?.total ?? currentQuota?.per_day_total) ===
               (result.rate_limit.total ?? result.rate_limit.per_day_total) &&
             Boolean(currentQuota?.bonus_claimed) === Boolean(result.rate_limit.bonus_claimed) &&
@@ -1604,9 +1613,7 @@ function OptimizerApp({
             getResultQuotaSource(result) === "installation" &&
             currentQuota?.quota_source === "installation" &&
             (wouldRestoreObservedSpending ||
-              (Number.isFinite(currentReset) &&
-                Number.isFinite(resultReset) &&
-                resultReset < currentReset) ||
+              periodOrder === -1 ||
               (currentQuota.bonus_claimed === true &&
                 currentQuota.email_verified === true &&
                 result.rate_limit.bonus_claimed !== true));
@@ -1677,8 +1684,7 @@ function OptimizerApp({
     goal,
     isExhausted,
     quotaInfo?.quota_source,
-    startQuotaLookup,
-    markLimitsUnavailable,
+    runLimitsLookup,
     markPackageLookupUnavailable,
     isOriginalOverLimit,
     canRecoverPaid,

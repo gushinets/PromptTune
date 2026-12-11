@@ -1962,6 +1962,7 @@ it("does not claim package absence when paid lookup is bypassed", async () => {
     vi.fn(async (url: string) => {
       const path = new URL(url).pathname;
       if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+      if (path === "/v1/limits") return reply(quota);
       if (path === "/v1/improve")
         return reply({
           request_id: "installation-result",
@@ -1974,6 +1975,10 @@ it("does not claim package absence when paid lookup is bypassed", async () => {
   const result = await apiClient.improve(req, undefined, "epoch-a", { allowPaid: false });
   expect(result.rate_limit).toEqual(quota);
   expect(result.rate_limit).not.toHaveProperty("paid_capability_absent");
+  expect(await apiClient.limits("device", { allowPaid: false })).toEqual(quota);
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain(
+    "/v1/paid-limits",
+  );
 });
 
 it.each([502, 429])(

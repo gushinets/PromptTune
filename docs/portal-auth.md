@@ -714,7 +714,9 @@ but does not expose a purchase button. Mounted editors disable the cached offer
 when paid lookup is disabled or account/package status becomes unavailable.
 Each click refreshes account/purchase readiness before opening the Portal, using
 the fresh URL only. A newer disabled/outage signal during that validation blocks
-navigation, and a failed account refresh clears the cached URL.
+navigation, and a failed account refresh clears the cached URL. Navigation is
+authorized after React commits the validated status together with current quota
+readiness, so same-turn pending/unavailable signals revoke a queued purchase too.
 
 The shared account control used by popup, sidepanel and standalone editors shows
 the verified account ID (delegated identity contains no email/display name),
@@ -737,7 +739,8 @@ that observation and revalidates after delivering the result. This includes a
 lookup already outstanding at submission, so bundled quota cannot overwrite a
 newer balance, disabled lookup or unavailable state. A failed refresh hides stale available
 capacity and zero-balance banners/styling in the account control and header, and
-Retry requests server data again. Installation availability and package-lookup
+Retry requests server data again. The healthy account panel labels its manual
+lookup action Refresh; Retry is reserved for unavailable data. Installation availability and package-lookup
 availability are tracked separately: a successful email reply can restore the
 fresh installation counter while a signed-in account still sees its package
 lookup outage. An email reply cannot restore an unavailable paid snapshot.
@@ -946,7 +949,10 @@ Request replies cannot overwrite a later observed challenge or revive a challeng
 already observed inactive. A terminal bonus confirmation returned by a request
 reply outranks pending request order. Form reconciliation is separate from quota
 publication, so metadata-only replies preserve counter freshness and package
-availability. Address comparison follows case/NFC/IDNA identity, and equivalent
-ISO timestamps identify the same deadline. The protocol has no request ID: an
+availability. Address comparison normalizes the original domain through IDNA before applying
+mailbox lowercase/NFC identity. This preserves Unicode domain mappings such as
+uppercase Greek sigma. Equivalent ISO timestamps identify the same deadline.
+Shared timestamp comparison explicitly distinguishes unknown timestamps; callers
+retain raw equality only where legacy challenge identity requires it. The protocol has no request ID: an
 external same-address challenge observed before any accepted local deadline
 cannot be attributed uniquely; subsequent changed deadlines remain distinguishable.

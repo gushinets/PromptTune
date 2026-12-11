@@ -35,6 +35,7 @@ export const ru: TranslationKeys = {
   accountReauthRequired: "Требуется повторный вход",
   accountUnavailable: "Аккаунт временно недоступен",
   accountRetry: "Повторить",
+  accountRefresh: "Обновить",
 
   returnToResult: "Вернуться к результату",
   quotaPending: "Улучшения ещё обрабатываются. Остаток обновится после завершения запросов.",

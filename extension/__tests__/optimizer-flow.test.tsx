@@ -642,7 +642,7 @@ it.each(["focus", "retry"])(
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
     unavailable = true;
     if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
-    else await click("Retry");
+    else await click("Refresh");
     expect(host.textContent).toContain("Package data unavailable");
     expect(host.querySelector(".rate-limit-badge")?.textContent).not.toContain("12/15");
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("—");
@@ -688,7 +688,7 @@ it.each([
     expect(host.querySelector(".rate-limit-badge")?.classList.contains("exhausted")).toBe(true);
     unavailable = true;
     if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
-    else await click("Retry");
+    else await click("Refresh");
     expect(host.textContent).toContain("Package data unavailable");
     expect(host.querySelector(".upgrade-banner")).toBeNull();
     expect(host.querySelector(".rate-limit-badge")?.classList.contains("exhausted")).toBe(false);

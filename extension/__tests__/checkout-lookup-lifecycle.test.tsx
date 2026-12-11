@@ -119,7 +119,7 @@ it.each([
     expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
     if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
     else if (trigger === "poll") await act(async () => vi.advanceTimersByTime(60_000));
-    else await click("Retry");
+    else await click("Refresh");
     expect(finish).toBeTypeOf("function");
     expect(button("Buy Prompt Optimizer package").disabled).toBe(signedIn);
     if (signedIn) expect(host.textContent).not.toContain("No purchased package");
