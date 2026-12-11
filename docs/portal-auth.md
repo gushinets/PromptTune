@@ -864,3 +864,17 @@ failure handling as other quota reads. An active/current HTTP, transport or
 invalid-response failure hides stale package data and disables Buy until a
 successful retry. A superseded or canceled check cannot invalidate a newer quota
 observation or publish a stale error.
+
+Quota reads share one lifecycle for initial load, focus, periodic refresh, manual
+retry, recovery and Improve preflight. Starting a read marks package readiness
+pending; only the newest read can end that pending state. Every path settles it
+in finally, including ignored responses and canceled Improve actions. Signed-in
+checkout waits for the current package read; normal guest checkout does not.
+Cached execution counters remain separate from package readiness. Canceling
+Improve prevents execution but does not discard an otherwise-current quota read.
+
+Email confirmation is owned by the editor, like code requests. Closing its dialog
+does not discard a confirmed bonus; replacing/unmounting the editor does. A late
+confirmation preserves newer-period or already-confirmed spending counters and
+revalidates when required. Terminal server confirmation takes precedence over a
+newer pending challenge, without allowing an older challenge to demote a bonus.

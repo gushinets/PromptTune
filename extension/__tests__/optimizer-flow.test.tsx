@@ -920,7 +920,8 @@ it.each([
         },
       }),
     );
-    expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
     expect(host.textContent).not.toContain("No purchased package");
     expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
       "Installation result",
@@ -1466,10 +1467,13 @@ it.each([
     if (trigger === "initial") await act(async () => finishInitial({ rate_limit: newer }));
     else if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
     else await act(async () => vi.advanceTimersByTime(60_000));
-    const expectNewer = () => {
-      if (observed === "balance")
-        expect(host.textContent).toContain("Available: 5 · Purchased: 10");
-      else if (observed === "disabled")
+    const expectNewer = (pending = false) => {
+      if (observed === "balance") {
+        expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("5/10");
+        expect(host.textContent).toContain(
+          pending ? "Package data unavailable" : "Available: 5 · Purchased: 10",
+        );
+      } else if (observed === "disabled")
         expect(host.textContent).toContain("The paid package cannot be checked right now");
       else {
         expect(host.textContent).toContain("Package data unavailable");
@@ -1496,7 +1500,7 @@ it.each([
     expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
       "Paid result",
     );
-    expectNewer();
+    expectNewer(true);
     expect(host.textContent).not.toContain("Available: 6 · Purchased: 10");
     expect(finishQuota).toBeTypeOf("function");
     expect(browser.runtime.sendMessage).toHaveBeenCalledWith(

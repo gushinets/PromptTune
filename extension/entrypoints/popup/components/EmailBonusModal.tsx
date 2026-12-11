@@ -11,13 +11,15 @@ export function EmailBonusModal({
   initialQuota,
   onPending,
   requestEmail,
+  confirmEmail,
   closeLabel,
 }: {
   onClose: () => void;
-  onConfirmed: (info: RateLimitInfo) => void;
+  onConfirmed?: (info: RateLimitInfo) => void;
   initialQuota?: RateLimitInfo | null;
   onPending?: (info: RateLimitInfo) => void;
   requestEmail?: (email: string) => Promise<void>;
+  confirmEmail?: (code: string) => Promise<void>;
   closeLabel?: string;
 }) {
   const t = useT();
@@ -127,12 +129,13 @@ export function EmailBonusModal({
     event.preventDefault();
     void run(async () => {
       if (stage === "email") return send();
+      if (confirmEmail) return confirmEmail(code);
       const response = await browser.runtime.sendMessage({ type: "CONFIRM_EMAIL_BONUS", code });
       if (!active.current) return;
       const info = extractRateLimitResponse(response);
       if (!info || !info.email_verified || !info.bonus_claimed)
         throw new Error(t.errorGenericFallback);
-      onConfirmed(info);
+      onConfirmed?.(info);
     });
   };
   const keyDown = (event: KeyboardEvent<HTMLDivElement>) => {

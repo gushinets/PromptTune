@@ -22,10 +22,12 @@ export function AccountControl({
   onOpenPaidIntent,
   quota,
   quotaUnavailable = false,
+  quotaLookupPending = false,
   onRetryQuota,
 }: {
   quota?: RateLimitInfo | null;
   quotaUnavailable?: boolean;
+  quotaLookupPending?: boolean;
   onRetryQuota?: () => void;
   disabled?: boolean;
   epoch?: string;
@@ -154,6 +156,7 @@ export function AccountControl({
     void refresh().catch(() => undefined);
   };
   const packageUnavailable =
+    quotaLookupPending ||
     quotaUnavailable ||
     !quota ||
     (quota.quota_source !== "paid" && quota.paid_capability_absent !== true);

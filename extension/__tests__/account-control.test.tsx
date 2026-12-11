@@ -464,6 +464,62 @@ function buyButton() {
 }
 
 it.each([
+  ["paid balance", paidQuota],
+  [
+    "verified absence",
+    { ...paidQuota, quota_source: "installation", paid_capability_absent: true },
+  ],
+] as const)(
+  "blocks signed-in checkout while refreshing %s until the lookup completes",
+  async (_label, quota) => {
+    await mountPackage(quota);
+    await act(async () => root.render(<AccountControl quota={quota} quotaLookupPending />));
+    expect(host.textContent).toContain("Package unavailable");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(host.textContent).not.toContain("Available 7");
+    expect(buyButton()!.disabled).toBe(true);
+    const statusRequests = requests.length;
+    await act(async () => buyButton()!.click());
+    expect(requests).toHaveLength(statusRequests);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+
+    await act(async () => root.render(<AccountControl quota={quota} quotaLookupPending={false} />));
+    expect(buyButton()!.disabled).toBe(false);
+    await act(async () => buyButton()!.click());
+    await act(async () => requests.at(-1)!.resolve(readyToBuy));
+    expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: readyToBuy.purchaseUrl });
+  },
+);
+
+it("keeps guest checkout available during a package lookup", async () => {
+  const guestOffer = { ...guest, purchaseUrl: readyToBuy.purchaseUrl };
+  await act(async () => root.render(<AccountControl quotaLookupPending />));
+  await act(async () => requests[0]!.resolve(guestOffer));
+  expect(buyButton()!.disabled).toBe(false);
+  await act(async () => buyButton()!.click());
+  await act(async () => requests.at(-1)!.resolve(guestOffer));
+  expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: guestOffer.purchaseUrl });
+});
+
+it("revokes checkout when a package lookup starts during purchase validation", async () => {
+  await mountPackage(paidQuota);
+  await act(async () => buyButton()!.click());
+  await act(async () => root.render(<AccountControl quota={paidQuota} quotaLookupPending />));
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  expect(buyButton()!.disabled).toBe(true);
+});
+
+it("requires a completed package lookup when fresh guest checkout validation becomes signed in", async () => {
+  await act(async () => root.render(<AccountControl quota={paidQuota} quotaLookupPending />));
+  await act(async () => requests[0]!.resolve({ ...guest, purchaseUrl: readyToBuy.purchaseUrl }));
+  await act(async () => buyButton()!.click());
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  expect(buyButton()!.disabled).toBe(true);
+});
+
+it.each([
   ["paid balance", paidQuota, "Available 7; purchased 10"],
   [
     "verified absence",

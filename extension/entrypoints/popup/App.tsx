@@ -331,6 +331,7 @@ function OptimizerApp({
   const [limitsLoaded, setLimitsLoaded] = useState(Boolean(initialQuotaSnapshot));
   const [limitsUnavailable, setLimitsUnavailable] = useState(false);
   const [packageLookupUnavailable, setPackageLookupUnavailable] = useState(false);
+  const [quotaLookupPending, setQuotaLookupPending] = useState(false);
   const quotaStateRevision = useRef(0);
   const quotaRefreshRequest = useRef(0);
   const quotaObservedRequest = useRef(0);
@@ -346,8 +347,14 @@ function OptimizerApp({
   const startQuotaLookup = useCallback(() => {
     const request = ++quotaRefreshRequest.current;
     const version = quotaMutationVersion.current;
-    return () =>
-      request === quotaRefreshRequest.current && version === quotaMutationVersion.current;
+    setQuotaLookupPending(true);
+    return {
+      isCurrent: () =>
+        request === quotaRefreshRequest.current && version === quotaMutationVersion.current,
+      finish: () => {
+        if (request === quotaRefreshRequest.current) setQuotaLookupPending(false);
+      },
+    };
   }, []);
   const [quotaInfo, setQuotaInfo] = useState<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
@@ -427,7 +434,7 @@ function OptimizerApp({
   const recoverQuota = useCallback(
     (paidRefusal = false, refusalError?: ErrorInfo, offer = true) => {
       if (paidRefusal && refusalError) pendingPaidRefusal.current = refusalError;
-      const isCurrent = startQuotaLookup();
+      const { isCurrent, finish } = startQuotaLookup();
       void sendViewMessage({ type: "GET_LIMITS" })
         .then((response) => {
           if (!isCurrent()) return;
@@ -438,7 +445,8 @@ function OptimizerApp({
         })
         .catch(() => {
           if (isCurrent()) markLimitsUnavailable();
-        });
+        })
+        .finally(finish);
     },
     [applyQuota, startQuotaLookup, markLimitsUnavailable],
   );
@@ -530,6 +538,67 @@ function OptimizerApp({
       }
     },
     [applyQuota, revalidatePackageQuota],
+  );
+  const confirmEmailBonus = useCallback(
+    async (code: string) => {
+      const owner = emailRequestOwner.current;
+      const lifetime = owner.lifetime;
+      const request = ++owner.nextRequest;
+      const submittedQuota = quotaSnapshot.current;
+      const response = await browser.runtime.sendMessage({ type: "CONFIRM_EMAIL_BONUS", code });
+      if (!owner.mounted || lifetime !== owner.lifetime) return;
+      const info = extractRateLimitResponse(response);
+      if (!info || !info.email_verified || !info.bonus_claimed)
+        throw new Error(t.errorGenericFallback);
+      // Confirmed credit is terminal even when a later challenge was published.
+      owner.acceptedRequest = Math.max(owner.acceptedRequest, request);
+      const current = quotaSnapshot.current;
+      const currentReset = Date.parse(current?.next_reset_at ?? "");
+      const confirmedReset = Date.parse(info.next_reset_at ?? "");
+      const olderPeriod =
+        Number.isFinite(currentReset) &&
+        Number.isFinite(confirmedReset) &&
+        confirmedReset < currentReset;
+      const newerPeriod =
+        Number.isFinite(currentReset) &&
+        Number.isFinite(confirmedReset) &&
+        confirmedReset > currentReset;
+      const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
+      if (
+        current &&
+        current.quota_source !== "paid" &&
+        (olderPeriod ||
+          (current !== submittedQuota &&
+            !newerPeriod &&
+            current.bonus_claimed &&
+            current.email_verified))
+      ) {
+        // A later observation may already include spending or a new period.
+        // Publish verification without replacing those accepted counters.
+        const updated = {
+          ...current,
+          email: info.email ?? current.email,
+          bonus_claimed: true,
+          email_verified: true,
+          verification_pending: false,
+          verification_resend_at: info.verification_resend_at,
+        };
+        quotaMutationVersion.current++;
+        quotaStateRevision.current++;
+        quotaSnapshot.current = updated;
+        setQuotaInfo(updated);
+        if (olderPeriod || hadPendingLookup) revalidatePackageQuota();
+      } else {
+        const previousMutation = quotaMutationVersion.current;
+        applyQuota(info, false, "email");
+        if (hadPendingLookup && quotaMutationVersion.current !== previousMutation)
+          revalidatePackageQuota();
+      }
+      setEmailBonusNotice(info.email_bonus_outcome === "already_claimed");
+      setShowEmailBonus(false);
+      setError(null);
+    },
+    [applyQuota, revalidatePackageQuota, t],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
@@ -938,7 +1007,7 @@ function OptimizerApp({
     let active = true;
     let initial = !initialQuotaSnapshot;
     const refresh = () => {
-      const isCurrent = startQuotaLookup();
+      const { isCurrent, finish } = startQuotaLookup();
       void sendViewMessage({ type: "GET_LIMITS" })
         .then((response) => {
           if (!active || !isCurrent()) return;
@@ -954,7 +1023,8 @@ function OptimizerApp({
         })
         .catch(() => {
           if (active && isCurrent()) markLimitsUnavailable();
-        });
+        })
+        .finally(finish);
     };
     refresh();
     window.addEventListener("focus", refresh);
@@ -1244,18 +1314,23 @@ function OptimizerApp({
       if (isExhausted && quotaInfo?.quota_source !== "paid" && !canRecoverPaid) {
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
-        const isCurrent = startQuotaLookup();
+        const { isCurrent, finish } = startQuotaLookup();
         let limits: RateLimitInfo | null;
         try {
           limits = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
           if (!limits) throw new Error(t.tooltipUnavailable);
         } catch (error) {
-          if (activeRequestRef.current !== requestKey || !isCurrent()) return;
+          if (!isCurrent()) return;
           markLimitsUnavailable();
+          if (activeRequestRef.current !== requestKey) return;
           throw error;
+        } finally {
+          finish();
         }
-        if (activeRequestRef.current !== requestKey || !isCurrent()) return;
-        applyQuota(limits, true, "lookup");
+        if (!isCurrent()) return;
+        // Quota reads belong to the editor even when the Improve action is canceled.
+        applyQuota(limits, activeRequestRef.current === requestKey, "lookup");
+        if (activeRequestRef.current !== requestKey) return;
         setLimitsUnavailable(false);
         setLimitsLoaded(true);
         if ((limits.remaining ?? limits.per_day_remaining) <= 0) {
@@ -1637,19 +1712,7 @@ function OptimizerApp({
           initialQuota={quotaInfo}
           requestEmail={requestEmailBonus}
           onClose={() => setShowEmailBonus(false)}
-          onConfirmed={(info) => {
-            const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
-            const previousMutation = quotaMutationVersion.current;
-            applyQuota(info, false, "email");
-            if (hadPendingLookup && quotaMutationVersion.current !== previousMutation) {
-              // Confirmation invalidates an overlapping package read. Recheck
-              // before presenting the old package observation as current.
-              revalidatePackageQuota();
-            }
-            setEmailBonusNotice(info.email_bonus_outcome === "already_claimed");
-            setShowEmailBonus(false);
-            setError(null);
-          }}
+          confirmEmail={confirmEmailBonus}
         />
       )}
       <header className="header">
@@ -1753,6 +1816,7 @@ function OptimizerApp({
         epoch={accountEpoch}
         quota={quotaInfo}
         quotaUnavailable={packageLookupUnavailable}
+        quotaLookupPending={quotaLookupPending}
         onRetryQuota={() => recoverQuota()}
         onOpenPaidIntent={() => {
           const revision = ++draftRevision.current;
