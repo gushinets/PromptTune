@@ -2010,3 +2010,142 @@ it.each(["popup", "sidepanel"] as const)(
     expect(button("Retry limits")).toBeDefined();
   },
 );
+
+it.each([
+  ["popup", "paid"],
+  ["sidepanel", "paid"],
+  ["popup", "absent"],
+  ["sidepanel", "absent"],
+  ["popup", "outage"],
+  ["sidepanel", "outage"],
+] as const)(
+  "revalidates an in-flight package lookup after email confirmation in %s (%s)",
+  async (viewMode, outcome) => {
+    await act(async () => root.unmount());
+    const installation = {
+      quota_source: "installation" as const,
+      paid_access_status: "absent" as const,
+      paid_capability_absent: true,
+      remaining: 0,
+      total: 50,
+      exhausted: true,
+      per_day_remaining: 0,
+      per_day_total: 50,
+      per_minute_remaining: 10,
+      per_minute_total: 10,
+    };
+    const confirmed = {
+      ...installation,
+      remaining: 50,
+      total: 100,
+      per_day_remaining: 50,
+      per_day_total: 100,
+      exhausted: false,
+      bonus_claimed: true,
+      email_verified: true,
+      email: "buyer@example.com",
+      verification_pending: false,
+    };
+    const paid = {
+      ...confirmed,
+      quota_source: "paid" as const,
+      paid_access_status: undefined,
+      paid_capability_absent: undefined,
+      remaining: 12,
+      total: 15,
+      per_day_remaining: 12,
+      per_day_total: 15,
+    };
+    let initial = true;
+    const lookups: ((value: unknown) => void)[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return {
+          enabled: true,
+          signedIn: true,
+          userId: "buyer",
+          pending: false,
+          purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+        };
+      if (type === "GET_LIMITS") {
+        if (initial) {
+          initial = false;
+          return { rate_limit: installation };
+        }
+        return new Promise((resolve) => lookups.push(resolve));
+      }
+      if (type === "REQUEST_EMAIL_BONUS")
+        return {
+          rate_limit: {
+            ...installation,
+            email: "buyer@example.com",
+            verification_pending: true,
+          },
+        };
+      if (type === "CONFIRM_EMAIL_BONUS") return { rate_limit: confirmed };
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await typeOriginal("Use the purchased balance");
+    await click("Get 50 more improvements?");
+    const input = async (label: string, value: string) => {
+      await act(async () => {
+        const field = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          field,
+          value,
+        );
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const submit = async () => {
+      await act(async () =>
+        host
+          .querySelector("form")!
+          .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+      );
+    };
+    await input("Email", "buyer@example.com");
+    await submit();
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(lookups).toHaveLength(1);
+    await input("Verification code", "123456");
+    await submit();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+    expect(button("Improve").disabled).toBe(false);
+    expect(lookups).toHaveLength(2);
+    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () => lookups[0]!({ rate_limit: paid }));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () =>
+      lookups[1]!(
+        outcome === "outage"
+          ? { ok: false }
+          : {
+              rate_limit:
+                outcome === "paid" ? { ...paid, remaining: 11, per_day_remaining: 11 } : confirmed,
+            },
+      ),
+    );
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".upgrade-banner")).toBeNull();
+    if (outcome === "paid") {
+      expect(host.textContent).toContain("Available: 11 · Purchased: 15");
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("11/15");
+    } else if (outcome === "absent") {
+      expect(host.textContent).toContain("No purchased package");
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+    } else {
+      expect(host.textContent).toContain("Package data unavailable");
+      expect(button("Retry limits")).toBeDefined();
+    }
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(outcome === "outage");
+  },
+);

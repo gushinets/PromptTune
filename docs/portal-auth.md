@@ -834,3 +834,10 @@ and IMPROVE_REQUEST, including initial status and click-time validation. Private
 or unresolved toolbar contexts retain installation execution without checkout.
 Signed-in checkout also waits for a verified paid/absent package observation;
 guest checkout remains available in an eligible normal context.
+
+Email confirmation also replaces a package lookup invalidated by publishing its
+installation counters. Until that replacement settles, the package panel marks
+its old observation unavailable and disables Buy, while confirmed installation
+quota remains usable. Fresh paid or verified-absent state restores the account
+controls; lookup failure leaves manual retry available. This balance recheck does
+not show another email bonus offer.

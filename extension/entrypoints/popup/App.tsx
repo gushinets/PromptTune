@@ -1621,7 +1621,15 @@ function OptimizerApp({
           requestEmail={requestEmailBonus}
           onClose={() => setShowEmailBonus(false)}
           onConfirmed={(info) => {
+            const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
+            const previousMutation = quotaMutationVersion.current;
             applyQuota(info, false, "email");
+            if (hadPendingLookup && quotaMutationVersion.current !== previousMutation) {
+              // Confirmation invalidates an overlapping package read. Recheck
+              // before presenting the old package observation as current.
+              setPackageLookupUnavailable(true);
+              recoverQuota(false, undefined, false);
+            }
             setEmailBonusNotice(info.email_bonus_outcome === "already_claimed");
             setShowEmailBonus(false);
             setError(null);
