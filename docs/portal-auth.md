@@ -841,3 +841,14 @@ its old observation unavailable and disables Buy, while confirmed installation
 quota remains usable. Fresh paid or verified-absent state restores the account
 controls; lookup failure leaves manual retry available. This balance recheck does
 not show another email bonus offer.
+
+Email-code replies use the same package revalidation gate as confirmation when
+their publication replaces an outstanding read. This includes metadata-only
+challenge publication after another quota observation. Buy stays disabled and
+stale absence messaging stays hidden until the replacement settles; verification
+and fresh installation counters remain available.
+
+A matching-key, retired paid admission refusal retains paid analytics provenance
+for service failures as well as quota refusals. Its UI quota metadata remains
+unchanged: a verified 503 service refusal is not presented as paid exhaustion.
+Unverified refusals and unknown paid-service outages do not gain that provenance.

@@ -1577,13 +1577,15 @@ it("revalidates paid quota when an initial lookup is still outstanding at submis
 });
 
 it.each([
-  ["focus", "paid"],
-  ["poll", "paid"],
-  ["focus", "absent"],
-  ["poll", "absent"],
+  ["focus", "paid", false],
+  ["poll", "paid", false],
+  ["focus", "absent", false],
+  ["poll", "absent", false],
+  ["focus", "paid", true],
+  ["poll", "paid", true],
 ] as const)(
-  "revalidates package state after a dismissed email reply supersedes a pending %s lookup (%s)",
-  async (trigger, outcome) => {
+  "revalidates package state after a dismissed email reply supersedes a pending %s lookup (%s, metadata only=%s)",
+  async (trigger, outcome, metadataOnly) => {
     await act(async () => root.unmount());
     if (trigger === "poll") vi.useFakeTimers();
     const installation = {
@@ -1612,6 +1614,7 @@ it.each([
     let finishEmail!: (value: unknown) => void;
     const lookups: ((value: unknown) => void)[] = [];
     let initial = true;
+    let settleIntermediate = false;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
       const { type } = raw as { type: string };
       if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
@@ -1620,12 +1623,17 @@ it.each([
           enabled: true,
           signedIn: true,
           pending: false,
-          user: { email: "buyer@example.com" },
+          userId: "buyer",
+          purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
         };
       if (type === "GET_LIMITS") {
         if (initial) {
           initial = false;
           return { rate_limit: installation };
+        }
+        if (settleIntermediate) {
+          settleIntermediate = false;
+          return { rate_limit: { ...installation } };
         }
         return new Promise((resolve) => lookups.push(resolve));
       }
@@ -1653,6 +1661,10 @@ it.each([
         .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
     );
     await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    if (metadataOnly) {
+      settleIntermediate = true;
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    }
     if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
     else await act(async () => vi.advanceTimersByTime(60_000));
     expect(lookups).toHaveLength(1);
@@ -1667,6 +1679,11 @@ it.each([
     );
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(lookups).toHaveLength(2);
+    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await click("Buy Prompt Optimizer package");
+    expect(browser.tabs.create).not.toHaveBeenCalled();
     await click("Get 50 more improvements?");
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain("buyer@example.com");
@@ -1689,6 +1706,7 @@ it.each([
     );
     if (outcome === "paid") expect(host.textContent).not.toContain("No purchased package");
     expect(button("Improve").disabled).toBe(outcome !== "paid");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
   },
 );
 

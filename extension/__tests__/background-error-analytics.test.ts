@@ -211,6 +211,9 @@ it.each([
   ["absent", 429, "installation", "free"],
   ["disabled", 429, "installation", "free"],
   ["outage", 503, undefined, "signed_in"],
+  ["paid-refusal", 503, "paid", "paid"],
+  ["paid-outage", 503, undefined, "signed_in"],
+  ["unverified-paid-refusal", 503, undefined, "signed_in"],
 ] as const)(
   "attributes signed-in API errors to the executed route (paid lookup=%s)",
   async (lookup, status, quotaSource, plan) => {
@@ -250,11 +253,28 @@ it.each([
     const paths: string[] = [];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) => {
+      vi.fn(async (url: string, init?: RequestInit) => {
         const path = new URL(url).pathname;
         paths.push(path);
         if (path === "/v1/config")
           return new Response(JSON.stringify({ prompt_input_max_chars: 30000 }));
+        if (path === "/v1/paid-access" && lookup.includes("paid-"))
+          return new Response(JSON.stringify({ allowance_id: "allowance" }));
+        if (path === "/v1/paid-improvements") {
+          const { idempotency_key } = JSON.parse(String(init?.body));
+          return new Response(
+            JSON.stringify({
+              detail: {
+                code: lookup === "paid-outage" ? "service_unavailable" : "paid_admission_refused",
+                message: "Paid service unavailable",
+                key_retired: true,
+                idempotency_key:
+                  lookup === "unverified-paid-refusal" ? "different-key" : idempotency_key,
+              },
+            }),
+            { status: 503 },
+          );
+        }
         if (path === "/v1/paid-access")
           return new Response(
             JSON.stringify({
@@ -295,7 +315,8 @@ it.each([
     expect(result).toMatchObject({ type: "IMPROVE_ERROR", error: { status } });
     // Route attribution must not turn a non-admission error into paid exhaustion in the UI.
     expect((result as { error: { quota_source?: string } }).error.quota_source).toBeUndefined();
-    expect(paths.includes("/v1/improve")).toBe(lookup !== "outage");
+    expect(paths.includes("/v1/improve")).toBe(lookup === "absent" || lookup === "disabled");
+    expect(paths.includes("/v1/paid-improvements")).toBe(lookup.includes("paid-"));
     await vi.waitFor(() => {
       const sent = events.mock.calls.flatMap(([batch]) => batch);
       expect(sent.find((event) => event.name === "api_error")).toMatchObject({

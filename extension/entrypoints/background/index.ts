@@ -947,7 +947,11 @@ export default defineBackground(() => {
                     quota_source:
                       error.quota_source ??
                       error.request_quota_source ??
-                      (error.code === "paid_operation_terminal" ? "paid" : undefined),
+                      (["paid_operation_terminal", "paid_admission_refused"].includes(
+                        error.code ?? "",
+                      )
+                        ? "paid"
+                        : undefined),
                     status: error.status,
                     error_code: error.detail,
                     error_type:

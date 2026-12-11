@@ -442,6 +442,10 @@ function OptimizerApp({
     },
     [applyQuota, startQuotaLookup, markLimitsUnavailable],
   );
+  const revalidatePackageQuota = useCallback(() => {
+    setPackageLookupUnavailable(true);
+    recoverQuota(false, undefined, false);
+  }, [recoverQuota]);
   // Request publication belongs to the editor, so dismissing the modal cannot
   // discard a successful challenge. A rejected retry must not supersede it.
   const emailRequestOwner = useRef({
@@ -514,7 +518,7 @@ function OptimizerApp({
           setQuotaInfo(updated);
           if (pendingConfirmsBonus) setShowEmailBonus(false);
           // Reads started before challenge publication can still contain no code.
-          if (hadPendingLookup || pendingConfirmsBonus) recoverQuota(false, undefined, false);
+          if (hadPendingLookup || pendingConfirmsBonus) revalidatePackageQuota();
           return;
         }
         const previousMutation = quotaMutationVersion.current;
@@ -522,10 +526,10 @@ function OptimizerApp({
         // Publishing installation data invalidates reads already in flight.
         // Replace that read so returning purchases still reach the editor.
         if (hadPendingLookup && quotaMutationVersion.current !== previousMutation)
-          recoverQuota(false, undefined, false);
+          revalidatePackageQuota();
       }
     },
-    [applyQuota, recoverQuota],
+    [applyQuota, revalidatePackageQuota],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
@@ -1627,8 +1631,7 @@ function OptimizerApp({
             if (hadPendingLookup && quotaMutationVersion.current !== previousMutation) {
               // Confirmation invalidates an overlapping package read. Recheck
               // before presenting the old package observation as current.
-              setPackageLookupUnavailable(true);
-              recoverQuota(false, undefined, false);
+              revalidatePackageQuota();
             }
             setEmailBonusNotice(info.email_bonus_outcome === "already_claimed");
             setShowEmailBonus(false);
