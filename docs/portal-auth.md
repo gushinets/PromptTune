@@ -802,10 +802,19 @@ Local verification on 2026-12-09 includes mocked server-confirmation/cancellatio
 paths for popup and sidepanel, balance outage/retry, account clearing and restored
 paid-copy analytics. Full backend tests ran with separate disposable PostgreSQL,
 Redis, actual Caddy log encoding and the actual Portal consumer at revision
-`bfabca05e8078932237f4fb22373d072bfc4f05f`. Live Portal offer publication, payment
-provider confirmation and the second-device Chrome acceptance still require the
-configured test offer/environment owned by DEV-962/DEV-960. These automated tests
-do not establish that a real purchase was completed.
+`bfabca05e8078932237f4fb22373d072bfc4f05f`. These automated tests are separate
+from the [Chrome acceptance run recorded in DEV-959](https://linear.app/paveldik/issue/DEV-959).
+On 2026-12-10, extension revision `4f3b694` and local Portal revision `112a51c7`
+completed a purchase through test billing (LBX 043). The extension opened the
+100-improvement, 10 ₽ non-expiring offer and showed a confirmed **100/100** balance
+for the buyer after payment in one Chrome profile. The ticket contains the
+protocol, screenshot and billing/Portal reconciliation attachment. That run did
+not execute a paid improvement and does not establish acceptance of later commits.
+
+Second-installation acceptance remains open: sign into the same account on a
+second installation and verify that it shows the current package and balance
+without reinstalling or repurchasing. The recorded single-profile purchase does
+not cover that check.
 
 Checkout validation follows the latest accepted account-status refresh when focus
 supersedes the request started by a Buy click. The click remains pending until
@@ -818,3 +827,10 @@ pending. Confirmed current-period quota is applied with its credited allowance.
 An older-period confirmation preserves newer counters, closes the form and
 revalidates the current allowance. Installation API failures retain their known
 request quota source in analytics independently of paid admission error metadata.
+
+The extension background supplies a product-card URL only for a verified editor
+context allowed to execute paid work. AUTH_STATUS uses the same sender/window check as GET_LIMITS
+and IMPROVE_REQUEST, including initial status and click-time validation. Private
+or unresolved toolbar contexts retain installation execution without checkout.
+Signed-in checkout also waits for a verified paid/absent package observation;
+guest checkout remains available in an eligible normal context.

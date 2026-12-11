@@ -4,6 +4,7 @@ import { ensureBrowserSessionId } from "./browser-target";
 import { initializePopupSessionDraft, setOptimizerHandoff } from "./storage";
 import { LIMITS } from "./constants";
 import type { ImproveGoal, ImproveResponse } from "./types";
+import { getResultQuotaSource } from "./result-quota-source";
 
 /** Keep hotkey results in an extension-owned surface when its allowance runs out. */
 export async function openQuotaWindow(
@@ -89,7 +90,7 @@ export async function openQuotaWindow(
       goal,
       result_context: result ? { mode: "ai", goal } : undefined,
       paidReceipt: result?.paid_receipt,
-      resultQuotaSource: result?.paid_receipt ? "paid" : result?.rate_limit?.quota_source,
+      resultQuotaSource: getResultQuotaSource(result),
       lastRequestId: result?.request_id ?? null,
       lastRequestContextKey: result ? `ai|${goal}|${original.trim()}` : null,
       lastModel: result?.model ?? null,

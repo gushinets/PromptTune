@@ -2,6 +2,7 @@ import browser from "webextension-polyfill";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "@shared/i18n";
 import { BACKEND_MODE } from "@shared/constants";
+import { sendViewMessage } from "@shared/paid-context";
 import type { PaidOperation, RateLimitInfo } from "@shared/types";
 import { PaidHistory } from "./PaidHistory";
 
@@ -40,6 +41,7 @@ export function AccountControl({
   const statusRequest = useRef(0);
   const mounted = useRef(false);
   const purchaseAllowed = useRef(false);
+  const packageReady = useRef(false);
   const purchaseValidation = useRef<{
     resolve: (status: Status | null) => void;
     reject: (error: unknown) => void;
@@ -52,7 +54,7 @@ export function AccountControl({
   const refresh = useCallback(async () => {
     const request = ++statusRequest.current;
     try {
-      const value = (await browser.runtime.sendMessage({ type: "AUTH_STATUS" })) as
+      const value = (await sendViewMessage({ type: "AUTH_STATUS" })) as
         | (Partial<Status> & { ok?: boolean })
         | undefined;
       if (
@@ -151,6 +153,11 @@ export function AccountControl({
     onRetryQuota?.();
     void refresh().catch(() => undefined);
   };
+  const packageUnavailable =
+    quotaUnavailable ||
+    !quota ||
+    (quota.quota_source !== "paid" && quota.paid_capability_absent !== true);
+  packageReady.current = !packageUnavailable;
   const canPurchase =
     status?.enabled === true &&
     !disabled &&
@@ -158,6 +165,7 @@ export function AccountControl({
     !status.pending &&
     !unavailable &&
     !quotaUnavailable &&
+    (!status.signedIn || !packageUnavailable) &&
     quota?.paid_access_status !== "disabled" &&
     (!status.userId || status.signedIn);
   purchaseAllowed.current = canPurchase;
@@ -180,6 +188,7 @@ export function AccountControl({
         !fresh?.enabled ||
         fresh.pending ||
         fresh.sessionUnavailable ||
+        (fresh.signedIn && !packageReady.current) ||
         (fresh.userId && !fresh.signedIn) ||
         !fresh.purchaseUrl
       )
@@ -192,10 +201,6 @@ export function AccountControl({
     }
   };
   const showPackage = status?.signedIn && !unavailable && !busy;
-  const packageUnavailable =
-    quotaUnavailable ||
-    !quota ||
-    (quota.quota_source !== "paid" && quota.paid_capability_absent !== true);
   return (
     <div className={visible ? "account-control" : undefined}>
       <div className={visible ? "account-control-row" : undefined}>

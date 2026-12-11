@@ -7,6 +7,7 @@ import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response
 import { ApiError } from "@shared/api-client";
 import { getPaidAccessMessage } from "@shared/paid-access-message";
 import { acknowledgePaidResult } from "@shared/paid-result";
+import { getResultQuotaSource } from "@shared/result-quota-source";
 import { throwIfBackgroundFailed, backgroundAccountEpoch } from "@shared/background-error";
 import type { Message } from "@shared/messages";
 import type { ImproveGoal } from "@shared/types";
@@ -227,7 +228,7 @@ export default defineContentScript({
                 "result_displayed",
                 {
                   request_id: result.request_id,
-                  quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
+                  quota_source: getResultQuotaSource(result),
                   model: result.model,
                   latency_ms: result.latency_ms,
                 },
@@ -237,7 +238,7 @@ export default defineContentScript({
                 "result_copied",
                 {
                   request_id: result.request_id,
-                  quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
+                  quota_source: getResultQuotaSource(result),
                   copy_method: "hotkey_auto_insert",
                   model: result.model,
                   latency_ms: result.latency_ms,

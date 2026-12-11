@@ -1,4 +1,4 @@
-import { act, StrictMode } from "react";
+import { act, StrictMode, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
@@ -463,6 +463,60 @@ function buyButton() {
   );
 }
 
+it.each([
+  ["paid balance", paidQuota, "Available 7; purchased 10"],
+  [
+    "verified absence",
+    { ...paidQuota, quota_source: "installation", paid_capability_absent: true },
+    "No purchased package",
+  ],
+] as const)(
+  "waits for initial GET_LIMITS before signed-in checkout with %s",
+  async (_label, readyQuota, message) => {
+    const limits = deferred<RateLimitInfo>();
+    const sendMessage = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation((request, ...args) => {
+      if ((request as { type: string }).type === "GET_LIMITS") return limits.promise;
+      return sendMessage(request, ...args);
+    });
+    function InitialLimits() {
+      const [quota, setQuota] = useState<RateLimitInfo | null>(null);
+      useEffect(() => {
+        void browser.runtime.sendMessage({ type: "GET_LIMITS" }).then((value) => {
+          setQuota(value as RateLimitInfo);
+        });
+      }, []);
+      return <AccountControl quota={quota} />;
+    }
+    await act(async () => root.render(<InitialLimits />));
+    await act(async () => requests[0]!.resolve(readyToBuy));
+    await focus();
+    await act(async () => requests[1]!.resolve(readyToBuy));
+    expect(host.textContent).toContain("Package unavailable");
+    expect(buyButton()!.disabled).toBe(true);
+    await act(async () => buyButton()!.click());
+    expect(requests).toHaveLength(2);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+
+    await act(async () => limits.resolve(readyQuota));
+    expect(host.textContent).toContain(message);
+    expect(buyButton()!.disabled).toBe(false);
+    await act(async () => buyButton()!.click());
+    await act(async () => requests.at(-1)!.resolve(readyToBuy));
+    expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({
+      url: readyToBuy.purchaseUrl,
+    });
+  },
+);
+
+it("blocks signed-in checkout when quota does not verify paid capability", async () => {
+  await mountPackage({ ...paidQuota, quota_source: "installation" });
+  expect(host.textContent).toContain("Package unavailable");
+  expect(buyButton()!.disabled).toBe(true);
+  await act(async () => buyButton()!.click());
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+});
+
 it.each(["disabled", "quota-outage", "account-outage"] as const)(
   "blocks a cached purchase URL after %s",
   async (signal) => {
@@ -528,6 +582,29 @@ it("rechecks a disabled quota signal received during purchase validation", async
   );
   await act(async () => requests.at(-1)!.resolve(readyToBuy));
   expect(browser.tabs.create).not.toHaveBeenCalled();
+});
+
+it("includes the hosting window when requesting account status", async () => {
+  vi.mocked(browser.windows.getCurrent).mockResolvedValueOnce({
+    id: 17,
+    incognito: false,
+  } as browser.Windows.Window);
+  await act(async () => root.render(<AccountControl />));
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+    type: "AUTH_STATUS",
+    source_window_id: 17,
+  });
+  await act(async () => requests[0]!.resolve(guest));
+  expect(host.textContent).toContain("Guest");
+});
+
+it("requires package readiness if guest checkout validation becomes signed in", async () => {
+  await act(async () => root.render(<AccountControl quota={null} />));
+  await act(async () => requests[0]!.resolve({ ...guest, purchaseUrl: readyToBuy.purchaseUrl }));
+  await act(async () => buyButton()!.click());
+  await act(async () => requests.at(-1)!.resolve(readyToBuy));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  expect(buyButton()!.disabled).toBe(true);
 });
 
 it("retains guest checkout after a fresh readiness response", async () => {
@@ -650,7 +727,7 @@ it("cancels a pending purchase when the component unmounts", async () => {
   expect(browser.tabs.create).not.toHaveBeenCalled();
 });
 
-it.each(["disabled", "quota-outage", "paid-disabled"] as const)(
+it.each(["disabled", "quota-outage", "paid-disabled", "quota-pending", "unverified"] as const)(
   "rechecks %s while a purchase waits for a superseding focus refresh",
   async (signal) => {
     await mountPackage(paidQuota);
@@ -667,7 +744,11 @@ it.each(["disabled", "quota-outage", "paid-disabled"] as const)(
           quota={
             signal === "paid-disabled"
               ? { ...paidQuota, paid_access_status: "disabled" }
-              : paidQuota
+              : signal === "quota-pending"
+                ? null
+                : signal === "unverified"
+                  ? { ...paidQuota, quota_source: "installation" }
+                  : paidQuota
           }
         />,
       ),

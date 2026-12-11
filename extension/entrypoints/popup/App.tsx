@@ -12,6 +12,7 @@ import { SiteIcons } from "./components/SiteIcons";
 import { AccountControl } from "./components/AccountControl";
 import { sendViewMessage } from "@shared/paid-context";
 import { acknowledgePaidResult, acknowledgePaidHistory } from "@shared/paid-result";
+import { getResultQuotaSource } from "@shared/result-quota-source";
 import { Library } from "./components/Library";
 import { ErrorToast } from "./components/ErrorToast";
 import { RatingBar } from "./components/RatingBar";
@@ -1318,7 +1319,7 @@ function OptimizerApp({
         setResultContext({ mode: audienceMode, goal });
         setChanges(result.changes ?? []);
         setLastRequestId(result.request_id);
-        setResultQuotaSource(result.paid_receipt ? "paid" : result.rate_limit?.quota_source);
+        setResultQuotaSource(getResultQuotaSource(result));
         setLastRequestContextKey(currentRequestContextKey);
         setLastModel(result.model ?? null);
         setLastLatencyMs(typeof result.latency_ms === "number" ? result.latency_ms : null);
@@ -1330,7 +1331,7 @@ function OptimizerApp({
             {
               attempt_n: nextAttempt,
               request_id: result.request_id,
-              quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
+              quota_source: getResultQuotaSource(result),
             },
             viewMode,
           );
@@ -1339,7 +1340,7 @@ function OptimizerApp({
           "result_displayed",
           {
             request_id: result.request_id,
-            quota_source: result.paid_receipt ? "paid" : result.rate_limit?.quota_source,
+            quota_source: getResultQuotaSource(result),
             model: result.model,
             latency_ms: result.latency_ms,
           },
@@ -1347,7 +1348,7 @@ function OptimizerApp({
         );
         if (result.rate_limit) {
           if (
-            (result.paid_receipt || result.rate_limit.quota_source === "paid") &&
+            getResultQuotaSource(result) === "paid" &&
             (quotaStateRevision.current !== submittedQuotaRevision ||
               quotaRefreshRequest.current !== submittedQuotaLookup ||
               hadUnobservedQuotaLookup)

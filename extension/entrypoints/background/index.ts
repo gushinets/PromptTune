@@ -612,7 +612,10 @@ export default defineBackground(() => {
             await preparePortalView();
             return { ok: true };
           }
-          if (msg.type === "AUTH_STATUS") return await portalStatus();
+          if (msg.type === "AUTH_STATUS")
+            return await portalStatus({
+              allowPurchase: await allowsPaidWork(sender, msg.source_window_id),
+            });
           if (msg.type === "AUTH_LOGIN") {
             await loginToPortal();
             await withPortalAccountLock(async () => {

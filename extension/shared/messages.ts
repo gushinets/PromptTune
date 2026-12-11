@@ -11,7 +11,8 @@ import type { AnalyticsTrackPayload, AnalyticsTrackContext } from "./analytics-t
 export const IMPROVE_OWNER_PORT = "prompttune-improve-owner";
 
 export type Message =
-  | { type: "AUTH_STATUS" | "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
+  | { type: "AUTH_STATUS"; source_window_id?: number }
+  | { type: "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
   | {
       type: "PAID_HISTORY";
       source_window_id?: number;

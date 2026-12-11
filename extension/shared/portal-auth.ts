@@ -433,7 +433,9 @@ export async function logoutFromPortal(): Promise<void> {
   if (session) await authRequest("logout", {}, session.session_token).catch(() => undefined);
 }
 
-export async function portalStatus(): Promise<{
+export async function portalStatus({
+  allowPurchase = false,
+}: { allowPurchase?: boolean } = {}): Promise<{
   enabled: boolean | null;
   signedIn: boolean;
   sessionUnavailable: boolean;
@@ -471,7 +473,8 @@ export async function portalStatus(): Promise<{
     const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
     return {
       enabled: config.enabled,
-      ...(config.enabled &&
+      ...(allowPurchase &&
+      config.enabled &&
       isPortalPurchaseUrlAllowed(
         config.purchase_url,
         API_BASE_URL,
