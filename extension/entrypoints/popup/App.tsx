@@ -1364,8 +1364,12 @@ function OptimizerApp({
             result.rate_limit.quota_source === "installation" &&
             (result.rate_limit.paid_access_status || quotaSnapshot.current?.quota_source === "paid")
           ) {
+            const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
+            const previousMutation = quotaMutationVersion.current;
             applyQuota(result.rate_limit, true, "installation-result");
-            recoverQuota(false, undefined, false);
+            if (hadPendingLookup && quotaMutationVersion.current !== previousMutation)
+              revalidatePackageQuota();
+            else recoverQuota(false, undefined, false);
           } else {
             applyQuota(result.rate_limit, true);
           }
@@ -1417,6 +1421,7 @@ function OptimizerApp({
     mapErrorToToast,
     applyQuota,
     recoverQuota,
+    revalidatePackageQuota,
     original,
     improved,
     siteHostname,

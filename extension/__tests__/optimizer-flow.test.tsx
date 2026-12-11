@@ -2167,3 +2167,102 @@ it.each([
     expect(button("Buy Prompt Optimizer package").disabled).toBe(outcome === "outage");
   },
 );
+
+it.each([
+  ["popup", "focus"],
+  ["sidepanel", "focus"],
+  ["popup", "poll"],
+  ["sidepanel", "poll"],
+] as const)(
+  "pauses checkout while a late installation result replaces a %s %s package lookup",
+  async (viewMode, trigger) => {
+    await act(async () => root.unmount());
+    if (trigger === "poll") vi.useFakeTimers();
+    const installation = {
+      quota_source: "installation" as const,
+      paid_access_status: "absent" as const,
+      paid_capability_absent: true,
+      remaining: 1,
+      total: 50,
+      exhausted: false,
+      per_day_remaining: 1,
+      per_day_total: 50,
+      per_minute_remaining: 10,
+      per_minute_total: 10,
+    };
+    const paid = {
+      ...installation,
+      quota_source: "paid" as const,
+      paid_access_status: undefined,
+      paid_capability_absent: undefined,
+      remaining: 12,
+      total: 15,
+      per_day_remaining: 12,
+      per_day_total: 15,
+    };
+    let initial = true;
+    let finishImprove!: (value: unknown) => void;
+    const lookups: ((value: unknown) => void)[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return {
+          enabled: true,
+          signedIn: true,
+          userId: "buyer",
+          pending: false,
+          purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+        };
+      if (type === "GET_LIMITS") {
+        if (initial) {
+          initial = false;
+          return { rate_limit: installation };
+        }
+        return new Promise((resolve) => lookups.push(resolve));
+      }
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          finishImprove = resolve;
+        });
+      return { ok: true };
+    });
+    root = createRoot(host);
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await typeOriginal("Keep the last free result after purchasing a package");
+    await click("Improve");
+    if (trigger === "focus") await act(async () => window.dispatchEvent(new Event("focus")));
+    else await act(async () => vi.advanceTimersByTime(60_000));
+    expect(lookups).toHaveLength(1);
+    await act(async () =>
+      finishImprove({
+        request_id: "last-free-result",
+        improved_text: "Useful installation result",
+        rate_limit: { ...installation, remaining: 0, per_day_remaining: 0, exhausted: true },
+      }),
+    );
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Useful installation result",
+    );
+    expect(lookups).toHaveLength(2);
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain(
+      "Get 50 more improvements?",
+    );
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.textContent).not.toContain("No purchased package");
+    await act(async () => lookups[0]!({ rate_limit: paid }));
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await click("Buy Prompt Optimizer package");
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    await act(async () =>
+      lookups[1]!({ rate_limit: { ...paid, remaining: 11, per_day_remaining: 11 } }),
+    );
+    expect(host.textContent).toContain("Available: 11 · Purchased: 15");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Useful installation result",
+    );
+  },
+);

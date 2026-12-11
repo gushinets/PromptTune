@@ -852,3 +852,9 @@ A matching-key, retired paid admission refusal retains paid analytics provenance
 for service failures as well as quota refusals. Its UI quota metadata remains
 unchanged: a verified 503 service refusal is not presented as paid exhaustion.
 Unverified refusals and unknown paid-service outages do not gain that provenance.
+
+A late installation result that invalidates an outstanding package read uses the
+same package revalidation gate: retain the improvement, hide the old package
+observation and disable Buy until the replacement settles. If newer paid state
+already superseded the installation result, preserve it while refreshing. The
+balance recheck does not reopen a dismissed bonus form.
