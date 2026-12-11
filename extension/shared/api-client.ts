@@ -1,6 +1,6 @@
 import { portalHeaders } from "./portal-session";
 import { paidImprovements } from "./paid-improvements";
-import { ApiError } from "./api-error";
+import { ApiError, markPackageRecheckRequired } from "./api-error";
 export { ApiError } from "./api-error";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
@@ -212,8 +212,8 @@ export const apiClient = {
       if (value !== undefined && (typeof value !== "string" || Array.from(value).length > limit))
         delete request[field];
     }
+    let paidStatus: RateLimitInfo["paid_access_status"];
     try {
-      let paidStatus: RateLimitInfo["paid_access_status"];
       const paid =
         options.allowPaid === false
           ? null
@@ -240,7 +240,7 @@ export const apiClient = {
       return result;
     } catch (error) {
       rememberInputLengthError(error);
-      throw error;
+      throw paidStatus === "disabled" ? markPackageRecheckRequired(error) : error;
     }
   },
 

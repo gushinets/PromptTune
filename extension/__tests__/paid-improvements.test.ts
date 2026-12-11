@@ -2,6 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { AUTH_EPOCH_KEY, AUTH_OWNER_KEY, AUTH_SESSION_KEY } from "@shared/portal-session";
 import { apiClient } from "@shared/api-client";
+import { ApiError, requiresPackageRecheck } from "@shared/api-error";
 import { paidImprovements } from "@shared/paid-improvements";
 import { createPortPair } from "./port-mock";
 import { serializeBackgroundError, throwIfBackgroundFailed } from "@shared/background-error";
@@ -2128,6 +2129,241 @@ it.each([
     } finally {
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
+    }
+  },
+);
+
+it.each(["access", "limits"] as const)(
+  "preserves paid %s lookup origin through background messaging for HTTP, transport and malformed responses",
+  async (lookup) => {
+    for (const failure of ["http", "transport", "json", "dto"] as const) {
+      const transportError = new TypeError("Network unavailable");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          if (failure === "transport") throw transportError;
+          if (failure === "http") return reply({ detail: "Portal unavailable" }, 503);
+          if (failure === "json") return new Response("not json");
+          return reply({});
+        }),
+      );
+      const error = await (
+        lookup === "access"
+          ? paidImprovements.improve({ ...req, text: `lookup ${failure}` }, undefined, "epoch-a")
+          : paidImprovements.limits("epoch-a")
+      ).catch((error: unknown) => error);
+      expect(requiresPackageRecheck(error)).toBe(true);
+      if (failure === "http" || failure === "dto") {
+        expect(error).toBeInstanceOf(ApiError);
+        expect(error).toMatchObject({ status: failure === "http" ? 503 : 502 });
+        expect((error as ApiError).quota_source).toBeUndefined();
+      }
+      if (failure === "transport") expect(error).toBe(transportError);
+      if (failure === "json") expect(error).toBeInstanceOf(SyntaxError);
+      const wire = JSON.parse(
+        JSON.stringify(
+          serializeBackgroundError(error, lookup === "access" ? "IMPROVE_ERROR" : "LIMITS_ERROR"),
+        ),
+      );
+      expect(wire.error.package_recheck_required).toBe(true);
+      try {
+        throwIfBackgroundFailed(wire);
+        throw new Error("Expected background failure");
+      } catch (restored) {
+        expect(requiresPackageRecheck(restored)).toBe(true);
+        if (error instanceof ApiError) expect(restored).toMatchObject({ status: error.status });
+        else
+          expect(restored).toMatchObject({
+            name: (error as Error).name,
+            message: (error as Error).message,
+          });
+      }
+    }
+  },
+);
+
+it("does not require package rechecks for aborts or unrelated background errors", async () => {
+  const aborted = new DOMException("Aborted", "AbortError");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      throw aborted;
+    }),
+  );
+  const abortError = await paidImprovements.limits("epoch-a").catch((error: unknown) => error);
+  expect(abortError).toBe(aborted);
+  expect(requiresPackageRecheck(abortError)).toBe(false);
+  for (const error of [
+    abortError,
+    new ApiError(503, "Unknown origin"),
+    new Error("Unknown origin"),
+  ]) {
+    expect(requiresPackageRecheck(error)).toBe(false);
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error).not.toHaveProperty("package_recheck_required");
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(requiresPackageRecheck(restored)).toBe(false);
+    }
+  }
+});
+
+it.each(["admission", "terminal", "provider", "network"] as const)(
+  "requires fresh package proof after a verified paid route %s failure",
+  async (kind) => {
+    network(async (key) => {
+      if (kind === "network") throw new TypeError("Paid provider disconnected");
+      if (kind === "terminal") return reply(operation(key, "failed"));
+      if (kind === "provider") return reply({ detail: "Provider unavailable" }, 503);
+      return reply(
+        {
+          detail: {
+            code: "paid_admission_refused",
+            key_retired: true,
+            idempotency_key: key,
+            message: "Package expired",
+          },
+        },
+        503,
+      );
+    });
+    const error = await paidImprovements
+      .improve(req, undefined, "epoch-a")
+      .catch((error: unknown) => error);
+    expect(requiresPackageRecheck(error)).toBe(true);
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error.package_recheck_required).toBe(true);
+    expect(wire.error.quota_source).toBeUndefined();
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(requiresPackageRecheck(restored)).toBe(true);
+    }
+  },
+);
+
+it.each(["disabled", "absent", "guest"] as const)(
+  "requires package recheck on an installation failure only after disabled lookup (%s)",
+  async (lookup) => {
+    if (lookup === "guest") {
+      local = {};
+      session = {};
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+        if (path === "/v1/paid-access")
+          return reply(
+            {
+              detail: {
+                code: lookup === "disabled" ? "paid_access_disabled" : "paid_access_denied",
+              },
+            },
+            lookup === "disabled" ? 503 : 403,
+          );
+        if (path === "/v1/improve") return reply({ detail: "Provider unavailable" }, 503);
+        throw new Error(`Unexpected route ${path}`);
+      }),
+    );
+    const error = await apiClient
+      .improve(req, undefined, lookup === "guest" ? undefined : "epoch-a")
+      .catch((error: unknown) => error);
+    expect(error).toMatchObject({ status: 503 });
+    expect(requiresPackageRecheck(error)).toBe(lookup === "disabled");
+  },
+);
+
+it("does not mark a shared local input validation failure as needing package proof", async () => {
+  const entered = checkpoint();
+  const release = checkpoint();
+  let inputHashes = 0;
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (algorithm, data) => {
+    const result = await digest(algorithm, data);
+    if (new TextDecoder().decode(data as ArrayBuffer).includes("original")) {
+      if (++inputHashes === 2) entered.resolve();
+      await release.promise;
+    }
+    return result;
+  });
+  const validationError = new ApiError(422, "Input exceeds local limit");
+  const first = paidImprovements
+    .improve(req, undefined, "epoch-a", () => {
+      throw validationError;
+    })
+    .catch((error: unknown) => error);
+  const second = paidImprovements
+    .improve(req, undefined, "epoch-a")
+    .catch((error: unknown) => error);
+  await entered.promise;
+  release.resolve();
+  const errors = await Promise.all([first, second]);
+  expect(errors).toEqual([validationError, validationError]);
+  for (const error of errors) expect(requiresPackageRecheck(error)).toBe(false);
+});
+
+it.each(["recovery", "improve"] as const)(
+  "requires fresh package proof when %s credentials fail before entering a flight",
+  async (route) => {
+    for (const failure of ["missing-session", "session-storage"] as const) {
+      session = {};
+      if (failure === "session-storage") {
+        vi.mocked(browser.storage.session.get).mockRejectedValueOnce(
+          new Error("Session storage unavailable"),
+        );
+      }
+      const error = await (
+        route === "recovery"
+          ? paidImprovements.bindRecoveryCancellation(req, "epoch-a")
+          : paidImprovements.improve(req, undefined, "epoch-a")
+      ).catch((error: unknown) => error);
+      if (failure === "missing-session") expect(error).toMatchObject({ status: 401 });
+      else expect(error).toMatchObject({ message: "Session storage unavailable" });
+      expect(requiresPackageRecheck(error)).toBe(true);
+      const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+      expect(wire.error.package_recheck_required).toBe(true);
+      try {
+        throwIfBackgroundFailed(wire);
+      } catch (restored) {
+        expect(requiresPackageRecheck(restored)).toBe(true);
+      }
+    }
+  },
+);
+
+it.each([
+  ["recovery", "journal-read"],
+  ["recovery", "hash"],
+  ["improve", "hash"],
+] as const)(
+  "requires fresh package proof when authenticated %s preparation fails at %s",
+  async (route, failure) => {
+    const preparationError = new Error("Paid preparation unavailable");
+    if (failure === "hash") {
+      vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(preparationError);
+    } else {
+      const get = vi.mocked(browser.storage.local.get).getMockImplementation()!;
+      vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+        if (typeof key === "string" && key.startsWith("paid_operation_")) throw preparationError;
+        return get(key);
+      });
+    }
+    const error = await (
+      route === "recovery"
+        ? paidImprovements.bindRecoveryCancellation(req, "epoch-a")
+        : paidImprovements.improve(req, undefined, "epoch-a")
+    ).catch((error: unknown) => error);
+    expect(error).toBe(preparationError);
+    expect(requiresPackageRecheck(error)).toBe(true);
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error.package_recheck_required).toBe(true);
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(requiresPackageRecheck(restored)).toBe(true);
     }
   },
 );

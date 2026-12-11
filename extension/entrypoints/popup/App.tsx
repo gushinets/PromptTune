@@ -33,6 +33,7 @@ import {
 } from "@shared/storage";
 import { FEATURES, BACKEND_MODE, DEFAULT_PROMPT_INPUT_MAX_CHARS } from "@shared/constants";
 import { apiClient, ApiError } from "@shared/api-client";
+import { requiresPackageRecheck } from "@shared/api-error";
 import { throwIfBackgroundFailed } from "@shared/background-error";
 import {
   describeUnexpectedBackgroundResponse,
@@ -335,15 +336,20 @@ function OptimizerApp({
   const quotaStateRevision = useRef(0);
   const quotaRefreshRequest = useRef(0);
   const quotaObservedRequest = useRef(0);
-  const markLimitsUnavailable = useCallback(() => {
+  const quotaMutationVersion = useRef(0);
+  const markPackageLookupUnavailable = useCallback(() => {
+    // Failed authority checks revoke the observation and fence earlier reads.
+    quotaMutationVersion.current++;
     quotaStateRevision.current++;
-    quotaObservedRequest.current = quotaRefreshRequest.current;
-    setLimitsUnavailable(true);
     setPackageLookupUnavailable(true);
   }, []);
+  const markLimitsUnavailable = useCallback(() => {
+    markPackageLookupUnavailable();
+    quotaObservedRequest.current = quotaRefreshRequest.current;
+    setLimitsUnavailable(true);
+  }, [markPackageLookupUnavailable]);
   const [libraryCount, setLibraryCount] = useState(0);
   const [showTooltip, setShowTooltip] = useState(false);
-  const quotaMutationVersion = useRef(0);
   const startQuotaLookup = useCallback(() => {
     const request = ++quotaRefreshRequest.current;
     const version = quotaMutationVersion.current;
@@ -464,9 +470,9 @@ function OptimizerApp({
     [applyQuota, startQuotaLookup, markLimitsUnavailable],
   );
   const revalidatePackageQuota = useCallback(() => {
-    setPackageLookupUnavailable(true);
+    markPackageLookupUnavailable();
     recoverQuota(false, undefined, false);
-  }, [recoverQuota]);
+  }, [recoverQuota, markPackageLookupUnavailable]);
   // Request publication belongs to the editor, so dismissing the modal cannot
   // discard a successful challenge. A rejected retry must not supersede it.
   const emailRequestOwner = useRef({
@@ -1507,6 +1513,7 @@ function OptimizerApp({
       if (activeRequestRef.current !== requestKey) return;
       if ((err instanceof Error || err instanceof DOMException) && err.name === "AbortError")
         return;
+      if (requiresPackageRecheck(err)) markPackageLookupUnavailable();
       const info = mapErrorToToast(err);
       setError(info);
       if (info.type === "paid-access") recoverQuota();
@@ -1539,6 +1546,7 @@ function OptimizerApp({
     quotaInfo?.quota_source,
     startQuotaLookup,
     markLimitsUnavailable,
+    markPackageLookupUnavailable,
     isOriginalOverLimit,
     canRecoverPaid,
     lastRequestId,

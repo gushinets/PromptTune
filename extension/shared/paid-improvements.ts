@@ -1,6 +1,6 @@
 import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
-import { ApiError } from "./api-error";
+import { ApiError, markPackageRecheckRequired } from "./api-error";
 import {
   AUTH_OWNER_KEY,
   assertAccountEpoch,
@@ -61,17 +61,21 @@ function identityKey(identity: {
 }
 
 async function credentialsUnlocked(epoch?: string, owner?: string) {
-  await assertAccountReady();
-  if (epoch !== undefined) await assertAccountEpoch(epoch);
-  const session = await getPortalSession();
-  if (!session) {
-    if (owner || (await browser.storage.local.get(AUTH_OWNER_KEY))[AUTH_OWNER_KEY])
-      throw new ApiError(401, "Sign in again to recover paid improvements");
-    return null;
+  try {
+    await assertAccountReady();
+    if (epoch !== undefined) await assertAccountEpoch(epoch);
+    const session = await getPortalSession();
+    if (!session) {
+      if (owner || (await browser.storage.local.get(AUTH_OWNER_KEY))[AUTH_OWNER_KEY])
+        throw new ApiError(401, "Sign in again to recover paid improvements");
+      return null;
+    }
+    const current = identityKey(session.identity);
+    if (owner !== undefined && owner !== current) throw new Error("Account changed");
+    return { owner: current, headers: { Authorization: `Bearer ${session.session_token}` } };
+  } catch (error) {
+    throw markPackageRecheckRequired(error);
   }
-  const current = identityKey(session.identity);
-  if (owner !== undefined && owner !== current) throw new Error("Account changed");
-  return { owner: current, headers: { Authorization: `Bearer ${session.session_token}` } };
 }
 
 async function credentials(epoch?: string, owner?: string) {
@@ -107,6 +111,22 @@ function isRateLimitInfo(value: unknown): value is RateLimitInfo {
 }
 
 async function call(
+  path: string,
+  owner: string,
+  epoch?: string,
+  signal?: AbortSignal,
+  body?: unknown,
+) {
+  try {
+    return await paidRequest(path, owner, epoch, signal, body);
+  } catch (error) {
+    if (path === "/v1/paid-access" || path === "/v1/paid-limits")
+      throw markPackageRecheckRequired(error);
+    throw error;
+  }
+}
+
+async function paidRequest(
   path: string,
   owner: string,
   epoch?: string,
@@ -217,8 +237,12 @@ function pause(signal?: AbortSignal): Promise<void> {
 type LogicalInput = Pick<ImproveRequest, "text" | "audience_mode" | "goal">;
 
 async function journalKey(owner: string, req: LogicalInput): Promise<string> {
-  const input = JSON.stringify([req.text, req.audience_mode ?? "ai", req.goal ?? "general"]);
-  return `paid_operation_${await digest(owner)}_${await digest(input)}`;
+  try {
+    const input = JSON.stringify([req.text, req.audience_mode ?? "ai", req.goal ?? "general"]);
+    return `paid_operation_${await digest(owner)}_${await digest(input)}`;
+  } catch (error) {
+    throw markPackageRecheckRequired(error);
+  }
 }
 
 interface Flight {
@@ -227,6 +251,7 @@ interface Flight {
   promise: Promise<PaidAttemptOutcome>;
   journal?: Journal;
   cancelAttempted?: boolean;
+  packageRecheckOnFailure?: boolean;
 }
 const flights = new Map<string, Flight>();
 const cancellationFences = new Map<string, Map<string | Flight, Promise<void>>>();
@@ -403,6 +428,7 @@ async function runPaid(
   validateNew: () => void,
   flight: Flight,
 ): Promise<PaidAttemptOutcome> {
+  flight.packageRecheckOnFailure = true;
   let journal = await withPortalAccountLock(async () => {
     await assertAccountReady();
     if (epoch !== undefined) await assertAccountEpoch(epoch);
@@ -410,7 +436,12 @@ async function runPaid(
     return saved;
   });
   if (!journal) {
-    validateNew();
+    try {
+      validateNew();
+    } catch (error) {
+      flight.packageRecheckOnFailure = false;
+      throw error;
+    }
     const authority = await call("/v1/paid-access", auth.owner, epoch, signal);
     if (authority === VERIFIED_PAID_ABSENCE || authority === PAID_LOOKUP_DISABLED) return authority;
     journal = await withPortalAccountLock(async () => {
@@ -545,6 +576,8 @@ export const paidImprovements = {
       const key = await journalKey(auth.owner, req);
       const journal = (await browser.storage.local.get(key))[key] as Journal | undefined;
       return { auth, key, journal };
+    }).catch((error: unknown) => {
+      throw markPackageRecheckRequired(error);
     });
     if (!captured) return async () => {};
     const { auth, key, journal } = captured;
@@ -678,6 +711,9 @@ export const paidImprovements = {
       const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };
       created.promise = Promise.resolve()
         .then(() => runPaid(req, auth, key, controller.signal, epoch, validateNew, created))
+        .catch((error: unknown) => {
+          throw created.packageRecheckOnFailure ? markPackageRecheckRequired(error) : error;
+        })
         .finally(() => {
           if (flights.get(key) === created) flights.delete(key);
         });

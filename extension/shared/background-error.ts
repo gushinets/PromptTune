@@ -1,12 +1,19 @@
-import { ApiError } from "./api-client";
+import { ApiError, requiresPackageRecheck, markPackageRecheckRequired } from "./api-error";
 
 export type BackgroundErrorResponse = {
   account_epoch?: string;
   type: "IMPROVE_ERROR" | "LIMITS_ERROR";
   error:
-    | { kind: "api"; status: number; detail: string; quota_source?: "paid"; code?: string }
+    | {
+        kind: "api";
+        status: number;
+        detail: string;
+        quota_source?: "paid";
+        code?: string;
+        package_recheck_required?: true;
+      }
     | { kind: "aborted" }
-    | { kind: "error"; name: string; message: string };
+    | { kind: "error"; name: string; message: string; package_recheck_required?: true };
 };
 
 /** Return plain data: runtime messaging does not preserve custom Error fields. */
@@ -19,6 +26,7 @@ export function serializeBackgroundError(
       type,
       error: {
         kind: "api",
+        ...(requiresPackageRecheck(error) ? { package_recheck_required: true } : {}),
         status: error.status,
         detail: error.detail,
         ...(error.quota_source ? { quota_source: error.quota_source } : {}),
@@ -33,6 +41,7 @@ export function serializeBackgroundError(
     type,
     error: {
       kind: "error",
+      ...(requiresPackageRecheck(error) ? { package_recheck_required: true } : {}),
       name: error instanceof Error ? error.name : "Error",
       message: error instanceof Error ? error.message : String(error),
     },
@@ -48,12 +57,14 @@ export function throwIfBackgroundFailed(response: unknown): void {
   )
     return;
   const { error } = response as BackgroundErrorResponse;
-  if (error.kind === "api")
-    throw new ApiError(error.status, error.detail, error.quota_source, error.code);
+  if (error.kind === "api") {
+    const restored = new ApiError(error.status, error.detail, error.quota_source, error.code);
+    throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
+  }
   if (error.kind === "aborted") throw new DOMException("Aborted", "AbortError");
   const restored = new Error(error.message);
   restored.name = error.name;
-  throw restored;
+  throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
 }
 
 export function backgroundAccountEpoch(response: unknown): string | undefined {

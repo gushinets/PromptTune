@@ -17,3 +17,16 @@ export class ApiError extends Error {
     this.detail = safeDetail;
   }
 }
+
+const packageRecheckFailures = new WeakSet<object>();
+
+/** Require fresh package proof without changing the failure's class or HTTP classification. */
+export function markPackageRecheckRequired<T>(error: T): T {
+  if (error && typeof error === "object" && !("name" in error && error.name === "AbortError"))
+    packageRecheckFailures.add(error);
+  return error;
+}
+
+export function requiresPackageRecheck(error: unknown): boolean {
+  return !!error && typeof error === "object" && packageRecheckFailures.has(error);
+}

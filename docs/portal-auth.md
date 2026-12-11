@@ -896,3 +896,19 @@ completion order cannot strand a resolved error or clear a newer unrelated one.
 A bundled installation balance that would restore spending already observed in
 the same period and entitlement is also revalidated. This is not a permanent cap:
 a fresh backend lookup can publish legitimately refunded capacity.
+
+Package authority invalidation is an explicit error contract rather than a toast
+or HTTP-status inference. Paid credential proof, entitlement reads, and paid
+execution failures carry `package_recheck_required` through the background DTO;
+a disabled paid lookup followed by a failed installation execution carries it
+too. This preserves the original error class/status and quota attribution. Abort,
+pre-routing input validation, ordinary guest execution and installation failures
+after verified package absence do not acquire the marker.
+
+The editor's common package invalidation advances the quota mutation fence and
+marks package readiness unavailable. An earlier in-flight GET_LIMITS therefore
+cannot restore stale absence or enable Buy after the failure. A new successful
+package check is required; installation counters remain separate from package
+readiness. Full limits failures use the same invalidation fence.
+Authenticated recovery snapshot and journal-key preparation failures use that
+same contract, including failures before Improve reaches the paid HTTP request.
