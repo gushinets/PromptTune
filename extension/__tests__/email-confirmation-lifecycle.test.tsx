@@ -42,6 +42,37 @@ function button(label: string) {
   if (!result) throw new Error(`Missing action ${label}`);
   return result;
 }
+async function enterEmail(value: string) {
+  await act(async () => {
+    const field = host.querySelector<HTMLInputElement>('input[aria-label="Email"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+async function submitEmailForm() {
+  await act(async () =>
+    host
+      .querySelector("form")!
+      .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+  );
+}
+function delayEmailSend() {
+  let resolve!: (value: unknown) => void;
+  let reject!: (error: Error) => void;
+  const previous = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as { type: string }).type === "REQUEST_EMAIL_BONUS")
+      return new Promise((accept, refuse) => {
+        resolve = accept;
+        reject = refuse;
+      });
+    return previous(raw);
+  });
+  return {
+    succeed: (quota = currentQuota) => resolve({ rate_limit: quota }),
+    fail: () => reject(new Error("Delivery failed")),
+  };
+}
 async function startConfirmation() {
   await act(async () => button("Get 50 more improvements?").click());
   await act(async () => {
@@ -288,6 +319,235 @@ it.each(["popup", "sidepanel"] as const)(
     expect(host.querySelector('[role="dialog"]')).not.toBeNull();
   },
 );
+it.each([
+  ["popup", "focus"],
+  ["sidepanel", "focus"],
+  ["popup", "poll"],
+  ["sidepanel", "poll"],
+] as const)(
+  "keeps an owned changed-email send busy when %s %s observes it before delivery",
+  async (viewMode, refresh) => {
+    vi.useFakeTimers();
+    currentQuota = { ...exhausted, remaining: 50, per_day_remaining: 50, exhausted: false };
+    const send = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Confirm email").click());
+    await act(async () => button("Change email").click());
+    const entered = viewMode === "popup" ? "  NeW@EXAMPLE.COM  " : "  NE\u0301W@ＦＯＯ.example  ";
+    await enterEmail(entered);
+    await submitEmailForm();
+    currentQuota = {
+      ...currentQuota,
+      email: viewMode === "popup" ? "new@example.com" : "néw@foo.example",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => {
+      if (refresh === "focus") window.dispatchEvent(new Event("focus"));
+      else await vi.advanceTimersByTimeAsync(60_000);
+    });
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Email"]');
+    expect(input?.value).toBe(entered);
+    expect(input?.readOnly).toBe(true);
+    expect(host.querySelector('button[type="submit"]')?.getAttribute("aria-disabled")).toBe("true");
+    await act(async () => send.succeed());
+    expect(host.querySelector('input[aria-label="Verification code"]')).not.toBeNull();
+    currentQuota = { ...currentQuota, verification_resend_at: "2027-01-02T03:00:00+03:00" };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  },
+);
+
+it.each(["initial", "resend", "failure"] as const)(
+  "retains an early observed own challenge for %s",
+  async (scenario) => {
+    currentQuota = {
+      ...exhausted,
+      remaining: 50,
+      per_day_remaining: 50,
+      exhausted: false,
+      verification_pending: scenario !== "initial",
+      verification_resend_at: new Date(0).toISOString(),
+    };
+    if (scenario === "initial")
+      currentQuota = { ...currentQuota, ...exhausted, verification_pending: false };
+    const send = delayEmailSend();
+    await act(async () => root.render(<App />));
+    await act(async () =>
+      button(scenario === "initial" ? "Get 50 more improvements?" : "Confirm email").click(),
+    );
+    if (scenario === "resend")
+      await act(async () =>
+        host.querySelector<HTMLButtonElement>(".email-bonus-secondary button")!.click(),
+      );
+    else {
+      if (scenario !== "initial") await act(async () => button("Change email").click());
+      await enterEmail("new@example.com");
+      await submitEmailForm();
+    }
+    currentQuota = {
+      ...currentQuota,
+      email: scenario === "resend" ? "guest@example.com" : "new@example.com",
+      verification_pending: true,
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    if (scenario === "failure") {
+      // Delivery failure clears the persisted challenge before the HTTP error
+      // reaches this editor. A concurrent lookup can see that cleanup first.
+      currentQuota = { ...currentQuota, verification_pending: false };
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.readOnly).toBe(
+        true,
+      );
+    }
+    await act(async () => (scenario === "failure" ? send.fail() : send.succeed()));
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    if (scenario === "failure") {
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe("Delivery failed");
+      expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.readOnly).toBe(
+        false,
+      );
+      currentQuota = {
+        ...currentQuota,
+        verification_pending: true,
+        verification_resend_at: "2027-01-02T00:02:00Z",
+      };
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+    } else expect(host.querySelector('input[aria-label="Verification code"]')).not.toBeNull();
+  },
+);
+
+it.each(["same address", "different address", "expired"] as const)(
+  "preserves a newer observed challenge against a delayed send reply (%s)",
+  async (change) => {
+    const send = delayEmailSend();
+    await act(async () => root.render(<App />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("new@example.com");
+    await submitEmailForm();
+    const delivered = {
+      ...exhausted,
+      email: "new@example.com",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    currentQuota = delivered;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    currentQuota = {
+      ...delivered,
+      email: change === "different address" ? "external@example.com" : delivered.email,
+      verification_pending: change !== "expired",
+      verification_resend_at:
+        change === "expired" ? delivered.verification_resend_at : "2027-01-02T00:02:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    if (change === "expired") expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    else expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => send.succeed(delivered));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => button("Get 50 more improvements?").click());
+    if (change === "expired")
+      expect(host.querySelector('input[aria-label="Email"]')).not.toBeNull();
+    else {
+      expect(host.querySelector(".email-bonus-address")?.textContent).toBe(currentQuota.email);
+      // Reopening retains the observed deadline, not the older reply's one.
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    }
+  },
+);
+
+it.each(["rejected", "pending", "confirmed"] as const)(
+  "keeps overlapping send ownership when the older request settles %s",
+  async (outcome) => {
+    vi.useFakeTimers();
+    const first = delayEmailSend();
+    await act(async () => root.render(<App />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("first@example.com");
+    await submitEmailForm();
+    const firstPending = {
+      ...exhausted,
+      email: "first@example.com",
+      verification_resend_at: new Date(Date.now() + 60_000).toISOString(),
+    };
+    currentQuota = firstPending;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () => vi.advanceTimersByTimeAsync(60_001));
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("second@example.com");
+    const second = delayEmailSend();
+    await submitEmailForm();
+    if (outcome === "rejected") await act(async () => first.fail());
+    currentQuota = {
+      ...firstPending,
+      email: "second@example.com",
+      verification_resend_at: new Date(Date.now() + 60_000).toISOString(),
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "second@example.com",
+    );
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.readOnly).toBe(true);
+    await act(async () => second.succeed());
+    expect(host.querySelector(".email-bonus-address")?.textContent).toBe("second@example.com");
+    if (outcome === "pending") await act(async () => first.succeed(firstPending));
+    if (outcome === "confirmed") {
+      await act(async () => first.succeed(confirmed));
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+    } else
+      expect(host.querySelector(".email-bonus-address")?.textContent).toBe("second@example.com");
+  },
+);
+
+it("keeps a precommit rejected send's previous challenge but releases its intent", async () => {
+  const send = delayEmailSend();
+  await act(async () => root.render(<App />));
+  await act(async () => button("Get 50 more improvements?").click());
+  await act(async () => button("Change email").click());
+  await enterEmail("new@example.com");
+  await submitEmailForm();
+  await act(async () => send.fail());
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+    "new@example.com",
+  );
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("Delivery failed");
+  currentQuota = {
+    ...exhausted,
+    email: "new@example.com",
+    verification_resend_at: "2027-01-02T00:00:00Z",
+  };
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("retires an owned form when its send reply observes an external challenge", async () => {
+  const send = delayEmailSend();
+  await act(async () => root.render(<App />));
+  await act(async () => button("Get 50 more improvements?").click());
+  await act(async () => button("Change email").click());
+  await enterEmail("new@example.com");
+  await submitEmailForm();
+  currentQuota = {
+    ...exhausted,
+    email: "external@example.com",
+    verification_resend_at: "2027-01-02T00:00:00Z",
+  };
+  await act(async () => send.succeed());
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  await act(async () => button("Get 50 more improvements?").click());
+  expect(host.querySelector(".email-bonus-address")?.textContent).toBe("external@example.com");
+});
+
 it.each(["popup", "sidepanel"] as const)(
   "publishes confirmation after dismissing its modal in %s",
   async (viewMode) => {

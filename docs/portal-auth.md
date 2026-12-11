@@ -934,3 +934,19 @@ and improvement results. The account panel explains that only installation quota
 is available in that context rather than reporting a package outage or offering
 a package retry. Authentication controls remain available; private/unresolved
 contexts still cannot expose checkout.
+
+Email form ownership records this editor's send intent before awaiting delivery.
+The server commits a challenge first, so focus/poll can observe that same send
+while its reply is still pending. Matching canonical email and the first accepted
+challenge deadline preserve the busy draft; a later different challenge retires
+it. Matching inactive cleanup during a failed delivery preserves the form long
+enough to show the delivery error, without reviving an expired successful send.
+
+Request replies cannot overwrite a later observed challenge or revive a challenge
+already observed inactive. A terminal bonus confirmation returned by a request
+reply outranks pending request order. Form reconciliation is separate from quota
+publication, so metadata-only replies preserve counter freshness and package
+availability. Address comparison follows case/NFC/IDNA identity, and equivalent
+ISO timestamps identify the same deadline. The protocol has no request ID: an
+external same-address challenge observed before any accepted local deadline
+cannot be attributed uniquely; subsequent changed deadlines remain distinguishable.

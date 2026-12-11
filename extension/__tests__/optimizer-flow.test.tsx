@@ -1020,7 +1020,7 @@ it.each([
         };
       }
       if (type === "REQUEST_EMAIL_BONUS")
-        return { rate_limit: { ...quota, verification_pending: true } };
+        return { rate_limit: { ...quota, email: "guest@example.com", verification_pending: true } };
       if (type === "CONFIRM_EMAIL_BONUS") {
         confirmed = true;
         return { rate_limit: confirmedQuota };
