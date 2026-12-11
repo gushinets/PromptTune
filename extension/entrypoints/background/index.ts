@@ -930,6 +930,9 @@ export default defineBackground(() => {
             controller.signal.throwIfAborted();
             await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
             controller.signal.throwIfAborted();
+            if (result.rate_limit) {
+              result.rate_limit.paid_context_ineligible = !allowPaid;
+            }
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at ??= Date.now();
             if (typeof result.latency_ms !== "number") {
@@ -1048,6 +1051,7 @@ export default defineBackground(() => {
               rate_limit: {
                 ...rate_limit,
                 paid_capability_absent: allowPaid && rate_limit.paid_access_status === "absent",
+                paid_context_ineligible: msg.installation_only !== true && !allowPaid,
               },
             },
           };

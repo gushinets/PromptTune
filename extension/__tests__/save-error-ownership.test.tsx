@@ -119,3 +119,50 @@ it("shows a save failure while its result still owns the editor", async () => {
   await act(async () => rejectSave(new Error("Current save failed")));
   expect(host.textContent).toContain("Current save failed");
 });
+it.each([false, true])(
+  "reports a save failure across Library navigation (return: %s)",
+  async (returnToResult) => {
+    await startSave();
+    await click(".tab-bar button:nth-child(2)");
+    if (returnToResult) await click(".tab-bar button:first-child");
+    await act(async () => rejectSave(new Error("Current save failed")));
+    expect(host.textContent).toContain("Current save failed");
+    if (!returnToResult) {
+      await click(".tab-bar button:first-child");
+      expect(host.textContent).toContain("Current save failed");
+    }
+  },
+);
+it("keeps save ownership while editing the original and choosing another goal", async () => {
+  await startSave();
+  await click(".btn-edit");
+  const textarea = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+      textarea,
+      "Edited original",
+    );
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(textarea.value).toBe("Edited original");
+  await click('input[value="claude"]');
+  await click(".email-bonus-return");
+  await act(async () => rejectSave(new Error("Current save failed")));
+  expect(host.textContent).toContain("Current save failed");
+  expect(host.textContent).toContain("Improved prompt");
+});
+it("ignores a save failure after changing mode removes its result", async () => {
+  await startSave();
+  await click('[data-mode="content"]');
+  await act(async () => rejectSave(new Error("Old save failed")));
+  expect(host.textContent).not.toContain("Old save failed");
+});
+it("ignores a save failure after restoring a replacement result in the same editor", async () => {
+  await startSave();
+  await act(async () =>
+    root.render(<App initialDraft={{ ...draft, improved: "Replacement result" }} />),
+  );
+  await act(async () => rejectSave(new Error("Old save failed")));
+  expect(host.textContent).toContain("Replacement result");
+  expect(host.textContent).not.toContain("Old save failed");
+});

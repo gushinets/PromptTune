@@ -155,14 +155,16 @@ export function AccountControl({
     onRetryQuota?.();
     void refresh().catch(() => undefined);
   };
+  const contextIneligible = quota?.paid_context_ineligible === true;
   const packageUnavailable =
     quotaLookupPending ||
     quotaUnavailable ||
     !quota ||
     (quota.quota_source !== "paid" && quota.paid_capability_absent !== true);
-  packageReady.current = !packageUnavailable;
+  packageReady.current = !contextIneligible && !packageUnavailable;
   const canPurchase =
     status?.enabled === true &&
+    !contextIneligible &&
     !disabled &&
     !busy &&
     !status.pending &&
@@ -203,7 +205,7 @@ export function AccountControl({
       if (mounted.current) setOpeningPurchase(false);
     }
   };
-  const showPackage = status?.signedIn && !unavailable && !busy;
+  const showPackage = (status?.signedIn || (visible && contextIneligible)) && !unavailable && !busy;
   return (
     <div className={visible ? "account-control" : undefined}>
       <div className={visible ? "account-control-row" : undefined}>
@@ -253,7 +255,9 @@ export function AccountControl({
       )}
       <div role="status" aria-live="polite" aria-atomic="true" className="package-status">
         {showPackage &&
-          (quotaUnavailable ? (
+          (contextIneligible ? (
+            t.packageContextIneligible
+          ) : quotaUnavailable ? (
             t.packageUnavailable
           ) : quota?.paid_access_status === "disabled" ? (
             t.packageNotChecked
@@ -278,7 +282,7 @@ export function AccountControl({
             </>
           ))}
       </div>
-      {showPackage && onRetryQuota && (
+      {showPackage && !contextIneligible && onRetryQuota && (
         <button type="button" disabled={disabled || busy} onClick={retry}>
           {t.accountRetry}
         </button>

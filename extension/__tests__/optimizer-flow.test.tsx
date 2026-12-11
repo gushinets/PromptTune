@@ -1937,6 +1937,10 @@ it.each([
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain(
       outcome === "confirmation" ? "50/100" : "50/50",
     );
+    if (outcome === "renewal") {
+      expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Confirm your email");
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    }
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(button("Improve").disabled).toBe(false);
     if (outcome === "renewal") {

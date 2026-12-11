@@ -114,31 +114,56 @@ afterEach(async () => {
 
 it.each(
   cases.flatMap((value) =>
-    (["popup", "sidepanel"] as const).map((viewMode) => ({ ...value, viewMode })),
+    (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+      (value.required || value.name === "local validation" ? [false, true] : [false]).map(
+        (paidSnapshot) => ({ ...value, viewMode, paidSnapshot }),
+      ),
+    ),
   ),
-)("handles package readiness after $name in $viewMode", async (value) => {
-  let quotaReads = 0;
-  messages(
-    () => ({ rate_limit: ++quotaReads === 1 ? installation : paid }),
-    () => failure(value),
-  );
-  await act(async () => root.render(<App viewMode={value.viewMode} />));
-  await input();
-  await click("Improve");
-  expect(host.querySelector(".error-toast")).not.toBeNull();
-  expect(host.querySelector(".error-toast.error-rate-limit")).toBeNull();
-  expect(button("Buy Prompt Optimizer package").disabled).toBe(value.required);
-  expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("4/50");
-  if (value.required) {
-    expect(host.textContent).toContain("Package data unavailable");
-    expect(host.textContent).not.toContain("No purchased package");
-    await click("Buy Prompt Optimizer package");
-    expect(browser.tabs.create).not.toHaveBeenCalled();
-    await click("Retry limits");
-    expect(host.textContent).toContain("Available: 12 · Purchased: 15");
-    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
-  } else expect(host.textContent).toContain("No purchased package");
-});
+)(
+  "handles package readiness after $name in $viewMode (paid snapshot=$paidSnapshot)",
+  async (value) => {
+    let quotaReads = 0;
+    messages(
+      () => ({
+        rate_limit: ++quotaReads === 1 ? (value.paidSnapshot ? paid : installation) : paid,
+      }),
+      () => failure(value),
+    );
+    await act(async () => root.render(<App viewMode={value.viewMode} />));
+    await input();
+    await click("Improve");
+    expect(host.querySelector(".error-toast")).not.toBeNull();
+    expect(host.querySelector(".error-toast.error-rate-limit")).toBeNull();
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(value.required);
+    const badge = host.querySelector<HTMLButtonElement>(".rate-limit-badge")!;
+    if (value.required && value.paidSnapshot) {
+      expect(badge.textContent).toContain("—");
+      expect(badge.textContent).not.toContain("12/15");
+      expect(badge.title).toMatch(/unavailable/i);
+      expect(host.querySelector(".rate-limit-badge .sr-only")?.textContent).toBe(badge.title);
+      await act(async () => badge.focus());
+      expect(host.querySelector('[role="tooltip"]')?.textContent).toMatch(
+        /couldn't load your current balance/i,
+      );
+      expect(host.querySelector('[role="tooltip"]')?.textContent).not.toContain("12");
+    } else {
+      expect(badge.textContent).toContain(value.paidSnapshot ? "12/15" : "4/50");
+    }
+    if (value.required) {
+      expect(host.textContent).toContain("Package data unavailable");
+      expect(host.textContent).not.toContain("No purchased package");
+      await click("Buy Prompt Optimizer package");
+      expect(browser.tabs.create).not.toHaveBeenCalled();
+      await click("Retry limits");
+      expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    } else
+      expect(host.textContent).toContain(
+        value.paidSnapshot ? "Available: 12 · Purchased: 15" : "No purchased package",
+      );
+  },
+);
 
 it.each(["popup", "sidepanel"] as const)(
   "fences a package read sampled before a paid failure in %s",

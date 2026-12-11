@@ -18,6 +18,8 @@ export const ru: TranslationKeys = {
   packagePurchaseError: "Не удалось открыть портал. Попробуйте ещё раз.",
   packageNotChecked: "Платный пакет сейчас проверить нельзя. Гостевой лимит доступен отдельно.",
   packageNoPackage: "Купленного пакета нет. Гостевой лимит доступен отдельно.",
+  packageContextIneligible:
+    "В этом контексте доступен только лимит установки. Откройте обычное окно браузера, чтобы использовать платный пакет.",
   packageUnavailable: "Данные пакета недоступны. Проверьте ещё раз.",
   packageBalance: (remaining: number, total: number) =>
     `Доступно: ${remaining} · Куплено: ${total} улучшений`,

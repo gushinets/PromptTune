@@ -13,6 +13,7 @@ export function EmailBonusModal({
   requestEmail,
   confirmEmail,
   closeLabel,
+  onInteract,
 }: {
   onClose: () => void;
   onConfirmed?: (info: RateLimitInfo) => void;
@@ -21,6 +22,7 @@ export function EmailBonusModal({
   requestEmail?: (email: string) => Promise<void>;
   confirmEmail?: (code: string) => Promise<void>;
   closeLabel?: string;
+  onInteract?: () => void;
 }) {
   const t = useT();
   const dialog = useRef<HTMLDivElement>(null);
@@ -67,6 +69,10 @@ export function EmailBonusModal({
   const [clock, setClock] = useState(Date.now());
   const inFlight = useRef(false);
   const interacted = useRef(false);
+  const markInteracted = () => {
+    interacted.current = true;
+    onInteract?.();
+  };
   useEffect(() => {
     if (interacted.current || !initialQuota?.verification_pending || !initialQuota.email) return;
     setEmail(initialQuota.email);
@@ -111,7 +117,7 @@ export function EmailBonusModal({
       setError(t.emailBonusConsentRequired);
       return;
     }
-    interacted.current = true;
+    markInteracted();
     inFlight.current = true;
     setBusy(true);
     setError("");
@@ -198,7 +204,7 @@ export function EmailBonusModal({
               placeholder="your@email.com"
               value={email}
               onChange={(e) => {
-                interacted.current = true;
+                markInteracted();
                 setEmail(e.target.value);
               }}
               readOnly={busy}
@@ -217,7 +223,7 @@ export function EmailBonusModal({
                 placeholder="000000"
                 value={code}
                 onChange={(e) => {
-                  interacted.current = true;
+                  markInteracted();
                   setCode(e.target.value);
                 }}
                 readOnly={busy}
@@ -280,7 +286,7 @@ export function EmailBonusModal({
               aria-disabled={busy}
               onClick={() => {
                 if (inFlight.current) return;
-                interacted.current = true;
+                markInteracted();
                 setStage("email");
                 setError("");
               }}

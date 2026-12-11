@@ -25,6 +25,8 @@ vi.mock("@shared/i18n", () => ({
     packagePurchaseError: "Could not open purchase",
     packageNoPackage: "No purchased package",
     packageUnavailable: "Package unavailable",
+    packageContextIneligible:
+      "Only installation quota is available in this context. Open a regular browser window to use a paid package.",
     packageNotChecked: "Paid package cannot be checked right now",
     packageBalance: (remaining: number, total: number) =>
       `Available ${remaining}; purchased ${total}`,
@@ -824,3 +826,39 @@ it("cancels a pending purchase when logout invalidates account status", async ()
   await act(async () => validation.resolve(readyToBuy));
   expect(browser.tabs.create).not.toHaveBeenCalled();
 });
+
+it.each([false, true])(
+  "explains installation-only context without retry or checkout (signedIn=%s)",
+  async (authenticated) => {
+    const retry = vi.fn();
+    const quota = {
+      ...paidQuota,
+      quota_source: "installation" as const,
+      paid_context_ineligible: true,
+    };
+    await act(async () => root.render(<AccountControl quota={quota} onRetryQuota={retry} />));
+    await act(async () =>
+      requests[0]!.resolve({
+        ...(authenticated ? signedIn : guest),
+        purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+      }),
+    );
+    expect(host.textContent).toContain("Only installation quota is available in this context");
+    expect(host.textContent).not.toContain("Package unavailable");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(
+      [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry"),
+    ).toBeUndefined();
+    expect(
+      [...host.querySelectorAll("button")].find(
+        (b) => b.textContent === (authenticated ? "Sign in again" : "Sign in"),
+      ),
+    ).toBeDefined();
+    const buy = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent === "Buy Prompt Optimizer package",
+    );
+    if (buy) expect(buy.disabled).toBe(true);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
+  },
+);

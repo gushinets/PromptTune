@@ -17,6 +17,8 @@ export const en = {
   packageNotChecked:
     "The paid package cannot be checked right now. Guest quota is available separately.",
   packageNoPackage: "No purchased package. Guest quota is available separately.",
+  packageContextIneligible:
+    "Only installation quota is available in this context. Open a regular browser window to use a paid package.",
   packageUnavailable: "Package data unavailable. Check again.",
   packageBalance: (remaining: number, total: number) =>
     `Available: ${remaining} · Purchased: ${total} improvements`,

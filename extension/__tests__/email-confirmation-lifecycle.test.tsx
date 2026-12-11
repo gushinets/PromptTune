@@ -104,7 +104,190 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
+it.each([
+  ["popup", "focus"],
+  ["sidepanel", "focus"],
+  ["popup", "poll"],
+  ["sidepanel", "poll"],
+] as const)(
+  "preserves a resumed pending code through healthy %s %s refreshes",
+  async (viewMode, refresh) => {
+    vi.useFakeTimers();
+    currentQuota = {
+      ...exhausted,
+      remaining: 50,
+      per_day_remaining: 50,
+      exhausted: false,
+      verification_resend_at: "2027-01-01T00:00:00Z",
+    };
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Confirm email").click());
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "123");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const refreshQuota = async () => {
+      currentQuota = { ...currentQuota };
+      await act(async () => {
+        if (refresh === "focus") window.dispatchEvent(new Event("focus"));
+        else await vi.advanceTimersByTimeAsync(60_000);
+      });
+    };
+    await refreshQuota();
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]')?.value,
+    ).toBe("123");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await refreshQuota();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => button("Confirm email").click());
+    currentQuota = confirmed;
+    await refreshQuota();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "closes an automatic offer when capacity returns in %s",
+  async (viewMode) => {
+    window.history.replaceState(null, "", "?quota=1");
+    try {
+      await act(async () => root.render(<App viewMode={viewMode} />));
+      expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+      currentQuota = { ...exhausted, remaining: 50, per_day_remaining: 50, exhausted: false };
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  },
+);
+it.each([
+  ["popup", "focus"],
+  ["sidepanel", "focus"],
+  ["popup", "poll"],
+  ["sidepanel", "poll"],
+] as const)(
+  "preserves a code entered into an automatic offer through healthy %s %s refreshes",
+  async (viewMode, refresh) => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "?quota=1");
+    try {
+      await act(async () => root.render(<App viewMode={viewMode} />));
+      await act(async () => {
+        const field = host.querySelector<HTMLInputElement>(
+          'input[aria-label="Verification code"]',
+        )!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          field,
+          "123",
+        );
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      currentQuota = { ...exhausted, remaining: 50, per_day_remaining: 50, exhausted: false };
+      await act(async () => {
+        if (refresh === "focus") window.dispatchEvent(new Event("focus"));
+        else await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(
+        host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]')?.value,
+      ).toBe("123");
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "keeps an automatic offer engaged by a challenge request after renewal in %s",
+  async (viewMode) => {
+    currentQuota = { ...exhausted, verification_pending: false, email: undefined };
+    const previous = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      if ((raw as { type: string }).type === "REQUEST_EMAIL_BONUS") {
+        currentQuota = { ...exhausted, remaining: 50, per_day_remaining: 50, exhausted: false };
+        return { rate_limit: currentQuota };
+      }
+      return previous(raw);
+    });
+    window.history.replaceState(null, "", "?quota=1");
+    try {
+      await act(async () => root.render(<App viewMode={viewMode} />));
+      await act(async () => {
+        const field = host.querySelector<HTMLInputElement>('input[aria-label="Email"]')!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          field,
+          "guest@example.com",
+        );
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () =>
+        host
+          .querySelector("form")!
+          .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+      );
+      expect(
+        host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]'),
+      ).not.toBeNull();
+      expect(host.querySelector('[role="dialog"]')?.textContent).toContain("guest@example.com");
+    } finally {
+      window.history.replaceState(null, "", "/");
+    }
+  },
+);
+it.each(["popup", "sidepanel"] as const)(
+  "retires a resumed form when a different challenge supersedes it in %s",
+  async (viewMode) => {
+    currentQuota = { ...exhausted, remaining: 50, per_day_remaining: 50, exhausted: false };
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Confirm email").click());
+    currentQuota = { ...currentQuota, email: "replacement@example.com" };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => button("Confirm email").click());
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("replacement@example.com");
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "keeps an explicitly changed email challenge open with renewed capacity in %s",
+  async (viewMode) => {
+    currentQuota = { ...exhausted, remaining: 50, per_day_remaining: 50, exhausted: false };
+    const previous = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      if ((raw as { type: string }).type === "REQUEST_EMAIL_BONUS") {
+        currentQuota = { ...currentQuota, email: "new@example.com" };
+        return { rate_limit: currentQuota };
+      }
+      return previous(raw);
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Confirm email").click());
+    await act(async () => button("Change email").click());
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>('input[aria-label="Email"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field,
+        "new@example.com",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    );
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]'),
+    ).not.toBeNull();
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain("new@example.com");
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  },
+);
 it.each(["popup", "sidepanel"] as const)(
   "publishes confirmation after dismissing its modal in %s",
   async (viewMode) => {

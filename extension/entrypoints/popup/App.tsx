@@ -314,6 +314,9 @@ function OptimizerApp({
   const activeOwnerRef = useRef<ImproveOwner | null>(null);
   const explicitCancellations = useRef(new Map<string, Promise<unknown>>());
   const draftRevision = useRef(0);
+  // Result ownership survives navigation and draft edits, but ends when a new
+  // attempt starts or the displayed result is removed or replaced.
+  const resultRevision = useRef(0);
   const pendingPaidDelivery = useRef<{
     id: string;
     text: string;
@@ -325,6 +328,8 @@ function OptimizerApp({
   const [error, setError] = useState<ErrorInfo | null>(() =>
     selectionLaunchFailed ? { type: "generic", message: t.errorSelectionUnavailable } : null,
   );
+  const latestErrorRef = useRef(error);
+  latestErrorRef.current = error;
   const [rateLimit, setRateLimit] = useState(() => ({
     remaining: initialQuotaSnapshot?.remaining ?? initialQuotaSnapshot?.per_day_remaining ?? 0,
     total: initialQuotaSnapshot?.total ?? initialQuotaSnapshot?.per_day_total ?? 0,
@@ -373,6 +378,20 @@ function OptimizerApp({
         !initialQuotaSnapshot.bonus_claimed,
       ),
   );
+  // Resumed or engaged challenges survive routine allowance refreshes. An
+  // untouched automatic exhaustion offer disappears when capacity returns.
+  const explicitEmailBonus = useRef<RateLimitInfo | null>(null);
+  const engageEmailBonus = () => {
+    explicitEmailBonus.current = quotaSnapshot.current;
+  };
+  const openEmailBonus = () => {
+    engageEmailBonus();
+    setShowEmailBonus(true);
+  };
+  const closeEmailBonus = useCallback(() => {
+    explicitEmailBonus.current = null;
+    setShowEmailBonus(false);
+  }, []);
   const [emailBonusNotice, setEmailBonusNotice] = useState(false);
   const pendingPaidRefusal = useRef<ErrorInfo | null>(null);
   const pendingEmailQuotaErrors = useRef(new Set<ErrorInfo>());
@@ -403,6 +422,8 @@ function OptimizerApp({
           ...info,
           paid_access_status: previous?.paid_access_status ?? info.paid_access_status,
           paid_capability_absent: previous?.paid_capability_absent ?? info.paid_capability_absent,
+          paid_context_ineligible:
+            previous?.paid_context_ineligible ?? info.paid_context_ineligible,
         };
       }
       if (source !== "lookup") quotaMutationVersion.current += 1;
@@ -433,8 +454,25 @@ function OptimizerApp({
         pendingPaidRefusal.current = next;
         setError((current) => (current === refusal ? next : current));
       }
-      if (remaining > 0 || info.bonus_claimed || !isPeriodQuotaExhausted(info))
-        setShowEmailBonus(false);
+      const explicitChallenge = explicitEmailBonus.current;
+      const samePendingChallenge =
+        explicitChallenge?.verification_pending === true &&
+        info.verification_pending === true &&
+        info.quota_source !== "paid" &&
+        !info.bonus_claimed &&
+        !info.email_verified &&
+        explicitChallenge.email === info.email &&
+        explicitChallenge.verification_resend_at === info.verification_resend_at;
+      if (
+        !samePendingChallenge &&
+        (remaining > 0 ||
+          info.bonus_claimed ||
+          info.email_verified ||
+          info.quota_source === "paid" ||
+          !isPeriodQuotaExhausted(info) ||
+          explicitChallenge?.verification_pending)
+      )
+        closeEmailBonus();
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
       setQuotaInfo(info);
       setLimitsUnavailable(false);
@@ -448,7 +486,7 @@ function OptimizerApp({
       )
         setShowEmailBonus(true);
     },
-    [t, resolveEmailQuotaError],
+    [t, resolveEmailQuotaError, closeEmailBonus],
   );
   const recoverQuota = useCallback(
     (paidRefusal = false, refusalError?: ErrorInfo, offer = true) => {
@@ -506,6 +544,7 @@ function OptimizerApp({
       const pending = extractRateLimitResponse(response);
       if (pending) {
         owner.acceptedRequest = request;
+        if (explicitEmailBonus.current) explicitEmailBonus.current = pending;
         const current = quotaSnapshot.current;
         const currentReset = Date.parse(current?.next_reset_at ?? "");
         const pendingReset = Date.parse(pending.next_reset_at ?? "");
@@ -543,7 +582,7 @@ function OptimizerApp({
           quotaStateRevision.current++;
           quotaSnapshot.current = updated;
           setQuotaInfo(updated);
-          if (pendingConfirmsBonus) setShowEmailBonus(false);
+          if (pendingConfirmsBonus) closeEmailBonus();
           // Reads started before challenge publication can still contain no code.
           if (hadPendingLookup || pendingConfirmsBonus) revalidatePackageQuota();
           return;
@@ -556,7 +595,7 @@ function OptimizerApp({
           revalidatePackageQuota();
       }
     },
-    [applyQuota, revalidatePackageQuota],
+    [applyQuota, revalidatePackageQuota, closeEmailBonus],
   );
   const confirmEmailBonus = useCallback(
     async (code: string) => {
@@ -617,10 +656,10 @@ function OptimizerApp({
           revalidatePackageQuota();
       }
       setEmailBonusNotice(info.email_bonus_outcome === "already_claimed");
-      setShowEmailBonus(false);
+      closeEmailBonus();
       resolveEmailQuotaError(quotaSnapshot.current);
     },
-    [applyQuota, revalidatePackageQuota, resolveEmailQuotaError, error, t],
+    [applyQuota, revalidatePackageQuota, resolveEmailQuotaError, closeEmailBonus, error, t],
   );
   const [siteContext, setSiteContext] = useState<{
     hostname?: string;
@@ -797,6 +836,7 @@ function OptimizerApp({
         );
         if (draftRevision.current === revisionAtLoad) setActiveTab(draft.activeTab);
         setOriginal(draft.original);
+        resultRevision.current++;
         setImproved(draft.improved);
         const [requestMode, requestGoal] = draft.lastRequestContextKey?.split("|") ?? [];
         const legacyContext = { mode: requestMode, goal: requestGoal };
@@ -1197,7 +1237,8 @@ function OptimizerApp({
     isExhausted,
   ]);
   const isPaidQuota = quotaInfo?.quota_source === "paid";
-  const showQuotaWarnings = !limitsUnavailable && (!isPaidQuota || !packageLookupUnavailable);
+  const displayedQuotaUnavailable = limitsUnavailable || (isPaidQuota && packageLookupUnavailable);
+  const showQuotaWarnings = !displayedQuotaUnavailable;
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
   const canResumeEmailVerification =
     BACKEND_MODE === "fastapi" &&
@@ -1213,7 +1254,7 @@ function OptimizerApp({
   const rateLimitBadgeText =
     BACKEND_MODE !== "fastapi"
       ? t.rateLimitUnlimited
-      : limitsUnavailable
+      : displayedQuotaUnavailable
         ? t.rateLimitUnavailable
         : !limitsLoaded
           ? t.rateLimitLoading
@@ -1324,6 +1365,7 @@ function OptimizerApp({
       lastRequestContextKey === currentRequestContextKey;
 
     draftRevision.current++;
+    resultRevision.current++;
     const requestKey = crypto.randomUUID();
     activeRequestRef.current = requestKey;
     setProcessingContext({ mode: audienceMode, goal });
@@ -1632,6 +1674,7 @@ function OptimizerApp({
   const handleNew = useCallback(() => {
     if (layoutTransitionRef.current) return;
     draftRevision.current++;
+    resultRevision.current++;
     setSaveOnEditOnly(false);
     // New in the side panel follows the active tab; a standalone window keeps its launch target.
     setSourceTabId(undefined);
@@ -1670,7 +1713,8 @@ function OptimizerApp({
     const originalTrimmed = submittedOriginal || original.trim();
     const improvedTrimmed = improved.trim();
     if (!originalTrimmed || !improvedTrimmed) return false;
-    const submittedRevision = draftRevision.current;
+    const submittedResultRevision = resultRevision.current;
+    const submittedError = latestErrorRef.current;
     const editorOwner = emailRequestOwner.current;
     const submittedLifetime = editorOwner.lifetime;
     saveInFlightRef.current = true;
@@ -1704,7 +1748,8 @@ function OptimizerApp({
       if (
         !editorOwner.mounted ||
         editorOwner.lifetime !== submittedLifetime ||
-        draftRevision.current !== submittedRevision
+        resultRevision.current !== submittedResultRevision ||
+        latestErrorRef.current !== submittedError
       )
         return false;
       const info: ErrorInfo =
@@ -1747,6 +1792,7 @@ function OptimizerApp({
     async (mode: AudienceMode) => {
       if (layoutTransitionRef.current || mode === audienceMode) return;
       draftRevision.current++;
+      resultRevision.current++;
       setSaveOnEditOnly(false);
       setGoalIsUserSelected(false);
       setAudienceModeState(mode);
@@ -1772,8 +1818,9 @@ function OptimizerApp({
         <EmailBonusModal
           initialQuota={quotaInfo}
           requestEmail={requestEmailBonus}
-          onClose={() => setShowEmailBonus(false)}
+          onClose={closeEmailBonus}
           confirmEmail={confirmEmailBonus}
+          onInteract={engageEmailBonus}
         />
       )}
       <header className="header">
@@ -1832,7 +1879,7 @@ function OptimizerApp({
               {showRateLimitTooltip && <span className="status-dot" />}
               <span className="sr-only">{rateLimitBadgeText}</span>
               <span aria-hidden="true">
-                {BACKEND_MODE === "fastapi" && limitsUnavailable
+                {BACKEND_MODE === "fastapi" && displayedQuotaUnavailable
                   ? "—"
                   : BACKEND_MODE === "fastapi" && limitsLoaded
                     ? rateLimit.total > 0
@@ -1840,14 +1887,14 @@ function OptimizerApp({
                       : String(rateLimit.remaining)
                     : BACKEND_MODE !== "fastapi"
                       ? "∞"
-                      : limitsUnavailable
+                      : displayedQuotaUnavailable
                         ? "—"
                         : "…"}
               </span>
             </button>
             {showRateLimitTooltip && showTooltip && (
               <div className="rate-limit-tooltip" id={RATE_LIMIT_TOOLTIP_ID} role="tooltip">
-                {limitsUnavailable ? (
+                {displayedQuotaUnavailable ? (
                   <p>{t.tooltipUnavailable}</p>
                 ) : !limitsLoaded ? (
                   <p>{t.tooltipLoading}</p>
@@ -1931,6 +1978,7 @@ function OptimizerApp({
             compactHistory,
           };
           setOriginal(operation.original_text);
+          resultRevision.current++;
           setImproved(result.improved_text);
           setAudienceModeState(operation.audience_mode);
           setGoal(operation.goal);
@@ -2001,7 +2049,7 @@ function OptimizerApp({
         {canResumeEmailVerification &&
           !showEmailBonus &&
           !(activeTab === "improve" && showQuotaWarnings && isExhausted && !isQuotaPending) && (
-            <button type="button" className="btn-secondary" onClick={() => setShowEmailBonus(true)}>
+            <button type="button" className="btn-secondary" onClick={openEmailBonus}>
               {t.emailBonusConfirm}
             </button>
           )}
@@ -2023,7 +2071,7 @@ function OptimizerApp({
                   <>
                     <p>{renewalMessage}</p>
                     {!quotaInfo?.bonus_claimed && (
-                      <button className="btn-upgrade" onClick={() => setShowEmailBonus(true)}>
+                      <button className="btn-upgrade" onClick={openEmailBonus}>
                         {t.emailBonusTitle}
                       </button>
                     )}

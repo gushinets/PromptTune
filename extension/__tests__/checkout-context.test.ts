@@ -2,6 +2,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { apiClient } from "@shared/api-client";
 
+vi.mock("@shared/constants", async (original) => ({
+  ...(await original<typeof import("@shared/constants")>()),
+  ANALYTICS_ENABLED: false,
+}));
+
 let handle: (message: unknown, sender: unknown) => Promise<unknown>;
 const purchaseUrl = "https://portal.test/ru/products/prompt_optimizer";
 beforeEach(async () => {
@@ -44,7 +49,17 @@ it.each([false, true])(
       per_minute_remaining: 5,
       per_minute_total: 10,
     });
-    await handle({ type: "GET_LIMITS", source_window_id: 21 }, sender);
+    const result = await handle({ type: "GET_LIMITS", source_window_id: 21 }, sender);
+    expect(result).toMatchObject({
+      payload: { rate_limit: { paid_context_ineligible: incognito } },
+    });
+    const installationOnly = await handle(
+      { type: "GET_LIMITS", source_window_id: 21, installation_only: true },
+      sender,
+    );
+    expect(installationOnly).toMatchObject({
+      payload: { rate_limit: { paid_context_ineligible: false } },
+    });
     expect(limits).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ allowPaid: !incognito }),
@@ -57,3 +72,100 @@ it("does not offer checkout from an unresolved toolbar context", async () => {
     await handle({ type: "AUTH_STATUS" }, { url: browser.runtime.getURL("popup.html") }),
   ).not.toHaveProperty("purchaseUrl");
 });
+
+it("explains fail-closed package lookup in an unresolved toolbar context", async () => {
+  vi.spyOn(apiClient, "limits").mockResolvedValue({
+    quota_source: "installation",
+    per_day_remaining: 5,
+    per_day_total: 50,
+    per_minute_remaining: 5,
+    per_minute_total: 10,
+  });
+  expect(
+    await handle({ type: "GET_LIMITS" }, { url: browser.runtime.getURL("popup.html") }),
+  ).toMatchObject({
+    payload: { rate_limit: { paid_context_ineligible: true, paid_capability_absent: false } },
+  });
+});
+
+it.each([false, true])(
+  "keeps signed-in session status independent of toolbar privacy (incognito=%s)",
+  async (incognito) => {
+    Object.assign(browser.windows, { get: vi.fn(async (id) => ({ id, incognito })) });
+    vi.mocked(browser.storage.session.get).mockResolvedValue({
+      portal_auth_session: {
+        session_token: "session-token",
+        expires_at: Date.now() / 1000 + 3600,
+        identity: { user_id: "buyer", tenant_id: "tenant", region: "ru", consumer_id: "consumer" },
+      },
+    });
+    const status = await handle(
+      { type: "AUTH_STATUS", source_window_id: 21 },
+      { url: browser.runtime.getURL("popup.html") },
+    );
+    expect(status).toMatchObject({
+      enabled: true,
+      signedIn: true,
+      sessionUnavailable: false,
+      userId: "buyer",
+    });
+    if (incognito) expect(status).not.toHaveProperty("purchaseUrl");
+    else expect(status).toHaveProperty("purchaseUrl", purchaseUrl);
+    vi.spyOn(apiClient, "limits").mockResolvedValue({
+      quota_source: "installation",
+      paid_access_status: "absent",
+      per_day_remaining: 5,
+      per_day_total: 50,
+      per_minute_remaining: 5,
+      per_minute_total: 10,
+    });
+    expect(
+      await handle(
+        { type: "GET_LIMITS", source_window_id: 21 },
+        { url: browser.runtime.getURL("popup.html") },
+      ),
+    ).toMatchObject({
+      payload: {
+        rate_limit: {
+          paid_context_ineligible: incognito,
+          paid_capability_absent: !incognito,
+        },
+      },
+    });
+  },
+);
+
+it.each([false, true])(
+  "carries context eligibility through successful installation improvements (incognito=%s)",
+  async (incognito) => {
+    Object.assign(browser.windows, { get: vi.fn(async (id) => ({ id, incognito })) });
+    vi.spyOn(apiClient, "promptInputLimit").mockResolvedValue({
+      max_chars: 30000,
+      fallback: false,
+    });
+    vi.spyOn(apiClient, "improve").mockResolvedValue({
+      request_id: "result",
+      improved_text: "improved",
+      rate_limit: {
+        quota_source: "installation",
+        per_day_remaining: 4,
+        per_day_total: 50,
+        per_minute_remaining: 4,
+        per_minute_total: 10,
+      },
+    });
+    expect(
+      await handle(
+        {
+          type: "IMPROVE_REQUEST",
+          source_window_id: 21,
+          payload: { text: "original", account_epoch: "" },
+        },
+        { url: browser.runtime.getURL("popup.html") },
+      ),
+    ).toMatchObject({
+      type: "IMPROVE_RESULT",
+      payload: { rate_limit: { paid_context_ineligible: incognito } },
+    });
+  },
+);

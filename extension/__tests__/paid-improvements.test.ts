@@ -2276,7 +2276,7 @@ it.each(["disabled", "absent", "guest"] as const)(
   },
 );
 
-it("does not mark a shared local input validation failure as needing package proof", async () => {
+it("does not mark concurrent local input validation failures as needing package proof", async () => {
   const entered = checkpoint();
   const release = checkpoint();
   let inputHashes = 0;
@@ -2290,13 +2290,16 @@ it("does not mark a shared local input validation failure as needing package pro
     return result;
   });
   const validationError = new ApiError(422, "Input exceeds local limit");
+  const validate = () => {
+    throw validationError;
+  };
+  // Every subscriber supplies the same production validation contract. Either
+  // may create the flight; crypto completion order must not alter the outcome.
   const first = paidImprovements
-    .improve(req, undefined, "epoch-a", () => {
-      throw validationError;
-    })
+    .improve(req, undefined, "epoch-a", validate)
     .catch((error: unknown) => error);
   const second = paidImprovements
-    .improve(req, undefined, "epoch-a")
+    .improve(req, undefined, "epoch-a", validate)
     .catch((error: unknown) => error);
   await entered.promise;
   release.resolve();

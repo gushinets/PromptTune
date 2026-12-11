@@ -912,3 +912,25 @@ package check is required; installation counters remain separate from package
 readiness. Full limits failures use the same invalidation fence.
 Authenticated recovery snapshot and journal-key preparation failures use that
 same contract, including failures before Improve reaches the paid HTTP request.
+
+The header uses freshness of the quota source it displays: a paid-source counter,
+accessible label, title and tooltip become unavailable when package authority is
+invalidated, while an independently healthy installation counter stays visible.
+
+Save ownership follows the displayed result and editor lifetime, separately from
+draft navigation. Opening Library, editing the draft or changing its goal does
+not discard a failure for that saved result; New, a new Improve attempt, restored
+replacement results and owner changes end that ownership. Later errors retain
+their own ownership.
+
+A resumed pending email challenge stays open, including its partially entered
+code, during focus/poll refreshes for the same challenge. Interaction with an
+automatic offer also establishes explicit form ownership. Untouched automatic
+offers may close when quota returns; terminal confirmation, dismissal or a
+superseding challenge still close the form.
+
+Installation-only sender contexts carry `paid_context_ineligible` through limits
+and improvement results. The account panel explains that only installation quota
+is available in that context rather than reporting a package outage or offering
+a package retry. Authentication controls remain available; private/unresolved
+contexts still cannot expose checkout.
