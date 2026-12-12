@@ -45,7 +45,7 @@ export function AccountControl({
   quotaUnavailable?: boolean;
   quotaLookupPending?: boolean;
   onRetryQuota?: () => void;
-  onStatusUnavailable?: () => void;
+  onStatusUnavailable?: (knownAccount: boolean) => void;
   onStatusAvailable?: (purchaseContextRecovered: boolean) => void;
   statusRefreshRequest?: number;
   disabled?: boolean;
@@ -64,6 +64,7 @@ export function AccountControl({
   epochRef.current = epoch;
   const contextObservation = useRef({ epoch, ineligible: quota?.paid_context_ineligible });
   const purchaseContextNeedsRecovery = useRef(false);
+  const knownAccount = useRef(false);
   const onStatusUnavailableRef = useRef(onStatusUnavailable);
   onStatusUnavailableRef.current = onStatusUnavailable;
   const onStatusAvailableRef = useRef(onStatusAvailable);
@@ -112,6 +113,7 @@ export function AccountControl({
         const next = value as Status;
         const checkoutUrl = getCheckoutUrl(next);
         setStatus(next);
+        knownAccount.current = next.signedIn || !!next.userId;
         if (next.purchaseContextUnavailable) purchaseContextNeedsRecovery.current = true;
         // A retained identity without a live session is not fresh paid authority.
         // Pending account publication and disabled auth do not prove session loss.
@@ -120,7 +122,7 @@ export function AccountControl({
           next.sessionUnavailable === true ||
           (next.enabled === true && !next.pending && !next.signedIn && !!next.userId)
         )
-          onStatusUnavailableRef.current?.();
+          onStatusUnavailableRef.current?.(knownAccount.current);
         else if (!next.pending) {
           const purchaseContextRecovered = purchaseContextNeedsRecovery.current && !!checkoutUrl;
           if (purchaseContextRecovered) purchaseContextNeedsRecovery.current = false;
@@ -136,7 +138,7 @@ export function AccountControl({
       }
     } catch (error) {
       if (isCurrent()) {
-        onStatusUnavailableRef.current?.();
+        onStatusUnavailableRef.current?.(knownAccount.current);
         setStatus((current) => ({
           ...(current ?? { signedIn: false, pending: false }),
           enabled: null,

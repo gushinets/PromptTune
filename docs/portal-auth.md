@@ -1115,10 +1115,20 @@ partial: it can update independent counters and verification metadata, but canno
 restore package authority or clear its unavailable flag. Fresh installation data
 can replace a hidden paid snapshot and restore the email bonus flow. This covers
 limits requests started both before and during an authenticated 401 recheck.
+During recovery, background refreshes and retries can read `/v1/limits` directly.
+The resulting counters do not settle a paid refusal or gate Improve for a known
+account that may still have paid capacity. Browser contexts reported as
+installation-only continue to enforce their installation quota.
 Paid lookup responses and bundled paid results cannot publish balance authority
 until account recovery settles; delivered result text remains available. A healthy
 settled account status starts a new full limits request before checkout becomes
-ready. An expired or unavailable status keeps the barrier in place.
-The editor's limits retry rechecks the account while that barrier is in place,
-so it can recover after automatic retries end. When no current counter can be
-displayed, the same action also retries independent installation limits.
+ready. An authenticated 401 from a current limits lookup starts an account status
+check. If status recovers and the single full retry returns another 401, recovery
+waits for the next user retry or focus. When a full retry fails after replacing an
+independent limits request, the editor tries the independent read again.
+
+A current successful installation Improve with verified package absence can
+replace a prior paid snapshot. A newer paid observation takes precedence. If a
+package outage intervened, the result can still supply installation counters and
+the email bonus without restoring checkout readiness. A failed package refresh
+after the result keeps those counters visible.
