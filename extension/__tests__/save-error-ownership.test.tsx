@@ -120,6 +120,12 @@ it("shows a save failure while its result still owns the editor", async () => {
   await act(async () => rejectSave(new Error("Current save failed")));
   expect(host.textContent).toContain("Current save failed");
 });
+it("does not offer an Improve retry for a network failure while saving", async () => {
+  await startSave();
+  await act(async () => rejectSave(new Error("Failed to fetch")));
+  expect(host.textContent).toContain("Check your internet and try again");
+  expect(host.querySelector(".error-toast-retry")).toBeNull();
+});
 it.each([
   { viewMode: "popup" as const, dismiss: false },
   { viewMode: "popup" as const, dismiss: true },

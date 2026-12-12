@@ -123,6 +123,25 @@ it.each([false, true])(
       });
   },
 );
+
+it.each([false, true])(
+  "ships window context on a failed full read, without inventing scope for installation-only=%s",
+  async (installationOnly) => {
+    vi.spyOn(apiClient, "limits").mockRejectedValue(
+      new ApiError(429, "Installation limits unavailable"),
+    );
+    const result = await handle(
+      { type: "GET_LIMITS", account_epoch: "epoch-a", installation_only: installationOnly },
+      { tab: { incognito: true } },
+    );
+    expect(result).toMatchObject({
+      type: "LIMITS_ERROR",
+      error: { kind: "api", status: 429 },
+    });
+    if (installationOnly) expect(result).not.toHaveProperty("paid_context_ineligible");
+    else expect(result).toHaveProperty("paid_context_ineligible", true);
+  },
+);
 it.each(["PAID_HISTORY", "PAID_REOPEN"])(
   "allows %s from a resolved normal toolbar window",
   async (type) => {

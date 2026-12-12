@@ -194,6 +194,103 @@ it.each(["popup", "sidepanel"] as const)(
   },
 );
 
+it.each(["session replacement", "network failure", "paid admission refusal"] as const)(
+  "offers a retry only for the original automatic sidepanel goal after %s",
+  async (failure) => {
+    let activeTab = { id: 1, windowId: 7, url: "https://chatgpt.com/" } as browser.Tabs.Tab;
+    vi.mocked(browser.tabs.query).mockImplementation(async () => [activeTab]);
+    const attempts: { text: string; audience_mode: string; goal: string }[] = [];
+    let finish!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type, payload } = raw as { type: string; payload: (typeof attempts)[number] };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") return { rate_limit: paid };
+      if (type === "IMPROVE_REQUEST") {
+        attempts.push(payload);
+        if (attempts.length === 1)
+          return new Promise((resolve) => {
+            finish = resolve;
+          });
+        return { request_id: "retry", improved_text: "Recovered result", rate_limit: paid };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode="sidepanel" />));
+    await submitImprove();
+    expect(attempts[0]).toMatchObject({ audience_mode: "ai", goal: "chatgpt" });
+    const activate = async (id: number, url: string) => {
+      activeTab = { id, windowId: 7, url } as browser.Tabs.Tab;
+      await act(async () =>
+        vi
+          .mocked(browser.tabs.onActivated.addListener)
+          .mock.calls.at(-1)![0]({ tabId: id, windowId: 7 }),
+      );
+    };
+    // The automatic goal changes before the first failure reaches the editor.
+    await activate(2, "https://claude.ai/");
+    const error =
+      failure === "session replacement"
+        ? { kind: "session-replaced" }
+        : failure === "network failure"
+          ? { kind: "error", message: "Failed to fetch", name: "TypeError" }
+          : { kind: "api", status: 403, detail: "Paid plan ended", code: "paid_admission_refused" };
+    await act(async () => finish({ type: "IMPROVE_ERROR", error }));
+    expect(host.querySelector(".error-toast")).not.toBeNull();
+    expect(host.querySelector(".error-toast-retry")).toBeNull();
+    expect(attempts).toHaveLength(1);
+    await activate(1, "https://chatgpt.com/");
+    expect(host.querySelector(".error-toast-retry")).not.toBeNull();
+    await activate(2, "https://claude.ai/");
+    expect(host.querySelector(".error-toast-retry")).toBeNull();
+    await activate(1, "https://chatgpt.com/");
+    await act(async () => host.querySelector<HTMLButtonElement>(".error-toast-retry")!.click());
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toMatchObject({
+      text: attempts[0]!.text,
+      audience_mode: attempts[0]!.audience_mode,
+      goal: attempts[0]!.goal,
+    });
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Recovered result",
+    );
+  },
+);
+
+it.each(["text", "mode", "chosen goal"] as const)(
+  "does not retry the previous Improve after changing its %s",
+  async (changed) => {
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") return { rate_limit: paid };
+      if (type === "IMPROVE_REQUEST") return { ...sessionReplaced, type: "IMPROVE_ERROR" };
+      return { ok: true };
+    });
+    await act(async () => root.render(<App />));
+    await submitImprove();
+    expect(host.querySelector(".error-toast-retry")).not.toBeNull();
+    await act(async () => {
+      if (changed === "text") {
+        const prompt = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+          prompt,
+          "Different input",
+        );
+        prompt.dispatchEvent(new Event("input", { bubbles: true }));
+      } else {
+        const selector = changed === "mode" ? '[data-mode="content"]' : 'input[value="claude"]';
+        host.querySelector<HTMLElement>(selector)!.click();
+      }
+    });
+    expect(host.querySelector(".error-toast-retry")).toBeNull();
+    expect(
+      vi
+        .mocked(browser.runtime.sendMessage)
+        .mock.calls.filter(([raw]) => (raw as { type: string }).type === "IMPROVE_REQUEST"),
+    ).toHaveLength(1);
+  },
+);
+
 it("does not retry a replaced-token response after the view's account changed", async () => {
   let epoch = "first-account";
   vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
@@ -226,6 +323,95 @@ it("does not retry a replaced-token response after the view's account changed", 
   expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
 });
 
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["window", "window with stale counters", "paid access"] as const).map((restriction) => ({
+      viewMode,
+      restriction,
+    })),
+  ),
+)(
+  "rechecks the $restriction restriction after an absence-only observation in $viewMode",
+  async ({ viewMode, restriction }) => {
+    let quotaReads = 0;
+    const staleCounters = restriction === "window with stale counters";
+    const restrictWindow = restriction !== "paid access";
+    const {
+      paid_access_status: _access,
+      paid_capability_absent: _absence,
+      ...counters
+    } = installation;
+    let finishRefresh!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") {
+        quotaReads++;
+        if (staleCounters && quotaReads === 1)
+          return {
+            rate_limit: {
+              ...installation,
+              paid_context_ineligible: false,
+              next_reset_at: "2027-03-01T00:00:00Z",
+            },
+          };
+        if (quotaReads === (staleCounters ? 2 : 1)) return countersRefused;
+        return new Promise((resolve) => {
+          finishRefresh = resolve;
+        });
+      }
+      if (type === "IMPROVE_REQUEST")
+        return {
+          request_id: "installation-result",
+          improved_text: "Updated installation result",
+          rate_limit: {
+            ...counters,
+            paid_context_ineligible: restrictWindow,
+            ...(staleCounters ? { next_reset_at: "2027-02-01T00:00:00Z" } : {}),
+            ...(restriction === "paid access" ? { paid_access_status: "disabled" } : {}),
+          },
+        };
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    if (staleCounters) await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    await submitImprove();
+    expect(badge()).toContain(staleCounters ? "Limits unavailable" : "4/50");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    if (restrictWindow) {
+      expect(host.querySelector(".package-status")?.textContent).toContain(
+        "Open a regular browser window",
+      );
+      expect(button("Check purchase availability").disabled).toBe(staleCounters);
+      if (!staleCounters) {
+        await act(async () => button("Check purchase availability").click());
+        expect(quotaReads).toBe(2);
+      }
+    } else {
+      expect(quotaReads).toBe(2);
+      await act(async () =>
+        finishRefresh({
+          type: "LIMITS_ERROR",
+          error: {
+            kind: "error",
+            name: "TypeError",
+            message: "Failed to fetch",
+            package_recheck_required: true,
+          },
+        }),
+      );
+      await act(async () => button("Buy Prompt Optimizer package").click());
+      expect(browser.tabs.create).not.toHaveBeenCalled();
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    }
+    await act(async () =>
+      finishRefresh({ rate_limit: { ...installation, paid_context_ineligible: false } }),
+    );
+    expect(host.querySelector(".package-status")?.textContent).toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  },
+);
 it.each(
   (["popup", "sidepanel"] as const).flatMap((viewMode) =>
     (
@@ -290,6 +476,32 @@ it.each(
   },
 );
 
+it("reports the newly ineligible window even when its installation counters fail", async () => {
+  let first = true;
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type } = raw as { type: string };
+    if (type === "AUTH_STATUS") return signedIn;
+    if (type === "GET_LIMITS") {
+      if (first) {
+        first = false;
+        return countersRefused;
+      }
+      return {
+        ...limitsRefusal(429, false),
+        paid_context_ineligible: true,
+      };
+    }
+    return { ok: true };
+  });
+  await act(async () => root.render(<App />));
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+  expect(button("Check purchase availability").disabled).toBe(false);
+  expect(host.querySelector(".package-status")?.textContent).toContain(
+    "Open a regular browser window",
+  );
+});
 it("blocks checkout during a new paid check while an installation-only retry is pending", async () => {
   let healthy = true;
   let first = true;
@@ -326,6 +538,93 @@ it("blocks checkout during a new paid check while an installation-only retry is 
   await act(async () => full[2]!({ rate_limit: paid }));
   expect(badge()).toContain("12/15");
   expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+});
+
+it.each([false, true])(
+  "keeps newer Improve window evidence over an older package-only read (older reply first=%s)",
+  async (olderFirst) => {
+    let first = true;
+    const reads: ((value: unknown) => void)[] = [];
+    let finishImprove!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") {
+        if (first) {
+          first = false;
+          return countersRefused;
+        }
+        return new Promise((resolve) => reads.push(resolve));
+      }
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          finishImprove = resolve;
+        });
+      return { ok: true };
+    });
+    await act(async () => root.render(<App />));
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await submitImprove();
+    if (olderFirst) await act(async () => reads[0]!(countersRefused));
+    const {
+      paid_access_status: _access,
+      paid_capability_absent: _absence,
+      ...counters
+    } = installation;
+    await act(async () =>
+      finishImprove({
+        request_id: "newer",
+        improved_text: "Newer result",
+        rate_limit: { ...counters, paid_context_ineligible: true },
+      }),
+    );
+    if (!olderFirst) await act(async () => reads[0]!(countersRefused));
+    expect(host.querySelector(".package-status")?.textContent).toContain(
+      "Open a regular browser window",
+    );
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    if (!olderFirst) {
+      await act(async () => reads[1]!(countersRefused));
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    }
+  },
+);
+
+it("keeps the window restriction through installation-only reads during account recovery", async () => {
+  let first = true;
+  let sessionUnavailable = false;
+  let installationReads = 0;
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type, installation_only } = raw as { type: string; installation_only?: boolean };
+    if (type === "AUTH_STATUS") return { ...signedIn, sessionUnavailable };
+    if (type === "GET_LIMITS") {
+      if (first) {
+        first = false;
+        return { rate_limit: { ...installation, paid_context_ineligible: true } };
+      }
+      if (installation_only) {
+        installationReads++;
+        return { rate_limit: { ...installation, paid_context_ineligible: false } };
+      }
+      return new Promise(() => undefined);
+    }
+    return { ok: true };
+  });
+  await act(async () => root.render(<App />));
+  expect(host.querySelector(".package-status")?.textContent).toContain(
+    "Open a regular browser window",
+  );
+  sessionUnavailable = true;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(installationReads).toBe(1);
+  sessionUnavailable = false;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(installationReads).toBe(2);
+  expect(host.querySelector(".package-status")?.textContent).toContain(
+    "Open a regular browser window",
+  );
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
 });
 
 it.each(

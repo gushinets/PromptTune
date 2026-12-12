@@ -1131,12 +1131,16 @@ running and do not clear their counters.
 
 A 401 for a replaced token in the same account earns one immediate limits
 retry while the request is current. For Improve, the extension offers a manual
-retry and keeps any saved operation key. Account changes and explicit
-cancellation end the original request.
+retry while the trimmed text, mode, and goal match the original request. The
+same rule applies to retries after network and paid admission errors. Account
+changes and explicit cancellation end the original request.
 
 Confirmed package absence survives an installation limits or registration
 failure. Checkout still requires a valid account and purchase context. Free
 counters remain unavailable until an installation read succeeds.
+Window eligibility is tracked separately from package proof and counters. A
+new window restriction takes precedence over an earlier eligible observation,
+including when a full limits lookup could not load counters.
 
 An authenticated 401 from paid history or reopening a result also invalidates
 the current account check and cancels pending checkout in that view. It still

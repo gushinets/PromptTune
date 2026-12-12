@@ -1043,11 +1043,13 @@ export default defineBackground(() => {
       }
       case "GET_LIMITS": {
         const epoch = msg.account_epoch;
+        let contextIneligible: boolean | undefined;
         try {
           await preparePortalView();
           if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
           const allowPaid =
             msg.installation_only !== true && (await allowsPaidWork(sender, msg.source_window_id));
+          if (msg.installation_only !== true) contextIneligible = !allowPaid;
           if (!allowPaid) await registerInstallation();
           const installationId = await getInstallationId();
           const rate_limit = await apiClient.limits(installationId, {
@@ -1075,7 +1077,12 @@ export default defineBackground(() => {
               return serializeBackgroundError(accountError, "LIMITS_ERROR");
             }
           }
-          return serializeBackgroundError(error, "LIMITS_ERROR");
+          return {
+            ...serializeBackgroundError(error, "LIMITS_ERROR"),
+            ...(contextIneligible === undefined
+              ? {}
+              : { paid_context_ineligible: contextIneligible }),
+          };
         }
       }
 

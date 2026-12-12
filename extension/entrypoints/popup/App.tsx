@@ -142,7 +142,7 @@ export type ViewMode = "popup" | "sidepanel";
 export interface ErrorInfo {
   type: "rate-limit" | "network" | "auth" | "paid-access" | "generic";
   message: string;
-  retryImprove?: true;
+  retryImproveKey?: string;
 }
 
 const APP_ICON_SRC = browser.runtime.getURL("icon-32.png");
@@ -382,6 +382,16 @@ function OptimizerApp({
     "checked",
   );
   const packageLookupUnavailable = packageLookup === "unavailable";
+  const [paidContextIneligible, setPaidContextIneligible] = useState(
+    initialQuotaSnapshot?.paid_context_ineligible,
+  );
+  const paidContextSequence = useRef({ dispatched: 0, accepted: 0 });
+  const observePaidContext = useCallback((request: number, ineligible: boolean | undefined) => {
+    // Newer window evidence wins even if an earlier request replies first.
+    if (typeof ineligible !== "boolean" || request <= paidContextSequence.current.accepted) return;
+    paidContextSequence.current.accepted = request;
+    setPaidContextIneligible(ineligible);
+  }, []);
   const [pendingQuotaLookup, setPendingQuotaLookup] = useState<LimitsLookupMode | null>(null);
   const quotaLookupPending = pendingQuotaLookup !== null;
   const [installationQuotaAdvisory, setInstallationQuotaAdvisory] = useState(false);
@@ -665,12 +675,6 @@ function OptimizerApp({
             ? false
             : (previous?.paid_capability_absent ??
               (independent ? undefined : info.paid_capability_absent)),
-          paid_context_ineligible:
-            source === "installation-lookup"
-              ? previous?.paid_context_ineligible
-              : observation?.currentPackage && typeof info.paid_context_ineligible === "boolean"
-                ? info.paid_context_ineligible
-                : (previous?.paid_context_ineligible ?? info.paid_context_ineligible),
         };
       }
       if (source !== "lookup" && source !== "installation-lookup") quotaMutationVersion.current++;
@@ -713,6 +717,8 @@ function OptimizerApp({
       setQuotaInfo(info);
       setLimitsUnavailable(false);
       if (!installationOnly) setPackageLookup("checked");
+      else if (observedDisabledAccess)
+        setPackageLookup((current) => (current === "absence-only" ? "checked" : current));
       if (!installationOnly || replacesUnavailablePaid)
         setInstallationQuotaAdvisory(replacesUnavailablePaid);
       setLimitsLoaded(true);
@@ -746,18 +752,37 @@ function OptimizerApp({
         shouldOffer,
       );
       const packageRevision = packageObservationRevision.current;
+      let contextRequest = 0;
+      const observeLookupContext = (ineligible: boolean | undefined) => {
+        observePaidContext(contextRequest, ineligible);
+      };
       const currentRead = () => isActive() && isCurrent();
       const samePackageObservation = () => packageRevision === packageObservationRevision.current;
+      let failedLookupContext: boolean | undefined;
       const readQuota = async (beforeDispatch?: () => boolean) => {
+        failedLookupContext = undefined;
         const reply = await sendViewMessage(
           {
             type: "GET_LIMITS",
             ...(accountEpoch === undefined ? {} : { account_epoch: accountEpoch }),
             ...(mode === "installation" ? { installation_only: true } : {}),
           },
-          beforeDispatch,
+          () => {
+            if (beforeDispatch?.() === false) return false;
+            if (mode !== "installation") contextRequest = ++paidContextSequence.current.dispatched;
+            return true;
+          },
         );
         if (!currentRead()) return null;
+        if (
+          reply &&
+          typeof reply === "object" &&
+          "type" in reply &&
+          reply.type === "LIMITS_ERROR" &&
+          "paid_context_ineligible" in reply &&
+          typeof reply.paid_context_ineligible === "boolean"
+        )
+          failedLookupContext = reply.paid_context_ineligible;
         const info = extractRateLimitResponse(reply);
         if (!info) throw new Error(t.tooltipUnavailable);
         return info;
@@ -801,6 +826,7 @@ function OptimizerApp({
         // Consume the launch offer on the first accepted lookup, including retries.
         const offerOnLaunch = pendingLaunchEmailOffer.current;
         pendingLaunchEmailOffer.current = false;
+        observeLookupContext(info.paid_context_ineligible);
         applyQuota(
           info,
           offerOnLaunch || (shouldOffer ?? installationOffer)?.() === true,
@@ -812,6 +838,7 @@ function OptimizerApp({
         if (!currentRead() || (error instanceof DOMException && error.name === "AbortError"))
           return null;
         if (error instanceof PortalSessionReplacedError && !samePackageObservation()) return null;
+        if (!hasVerifiedPaidAbsence(error)) observeLookupContext(failedLookupContext);
         quotaObservedRequest.current = quotaRefreshRequest.current;
         const current = quotaSnapshot.current;
         if (mode === "installation") {
@@ -822,6 +849,7 @@ function OptimizerApp({
           packageObservationRevision.current++;
           quotaStateRevision.current++;
           setPackageLookup("absence-only");
+          observeLookupContext(false);
           setInstallationQuotaAdvisory(false);
           if (current?.quota_source === "paid") {
             quotaSnapshot.current = null;
@@ -867,6 +895,7 @@ function OptimizerApp({
     [
       accountEpoch,
       applyQuota,
+      observePaidContext,
       startQuotaLookup,
       handleAccountStatusUnavailable,
       markPackageLookupUnavailable,
@@ -1675,11 +1704,13 @@ function OptimizerApp({
     rateLimit.remaining <= 0;
   const recoveryInputKey = JSON.stringify([original.trim(), audienceMode, goal]);
   const [recoverablePaidInput, setRecoverablePaidInput] = useState<string | null>(null);
-  const canRecoverPaid = recoverablePaidInput === recoveryInputKey;
+  const canRecoverPaid =
+    paidContextIneligible !== true && recoverablePaidInput === recoveryInputKey;
   useEffect(() => {
     let active = true;
     if (
       BACKEND_MODE !== "fastapi" ||
+      paidContextIneligible === true ||
       (!isOriginalOverLimit && !isExhausted) ||
       !original.trim() ||
       !audienceMode
@@ -1716,6 +1747,7 @@ function OptimizerApp({
     original,
     recoveryInputKey,
     loading,
+    paidContextIneligible,
     isOriginalOverLimit,
     isExhausted,
   ]);
@@ -1724,9 +1756,7 @@ function OptimizerApp({
     limitsUnavailable ||
     (packageLookupUnavailable && (isPaidQuota || (!limitsLoaded && !quotaLookupPending)));
   const enforceInstallationQuota =
-    isExhausted &&
-    !isPaidQuota &&
-    (!installationQuotaAdvisory || quotaInfo?.paid_context_ineligible === true);
+    isExhausted && !isPaidQuota && (!installationQuotaAdvisory || paidContextIneligible === true);
   const showQuotaWarnings = !displayedQuotaUnavailable;
   const isQuotaPending = isExhausted && quotaInfo !== null && !isPeriodQuotaExhausted(quotaInfo);
   const canResumeEmailVerification =
@@ -1910,6 +1940,7 @@ function OptimizerApp({
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
       submittedPackageObservation = packageObservationRevision.current;
       const submittedQuotaRevision = quotaStateRevision.current;
+      let submittedPaidContext = 0;
       const submittedQuotaLookup = quotaRefreshRequest.current;
       const hadUnobservedQuotaLookup = quotaObservedRequest.current !== submittedQuotaLookup;
       const response = await sendViewMessage(
@@ -1926,8 +1957,15 @@ function OptimizerApp({
             analytics_context: { source: viewMode, view_mode: viewMode, attempt_n: nextAttempt },
           },
         },
-        () =>
-          activeRequestRef.current === requestKey && !explicitCancellations.current.has(requestKey),
+        () => {
+          if (
+            activeRequestRef.current !== requestKey ||
+            explicitCancellations.current.has(requestKey)
+          )
+            return false;
+          submittedPaidContext = ++paidContextSequence.current.dispatched;
+          return true;
+        },
       );
       if (activeRequestRef.current !== requestKey) return;
       throwIfBackgroundFailed(response);
@@ -1936,6 +1974,8 @@ function OptimizerApp({
       if (result) {
         if (!result.improved_text.trim()) throw new Error(t.errorEmptyResponse);
         const quotaSource = getResultQuotaSource(result);
+        if (quotaSource !== "paid" || result.rate_limit?.quota_source === "paid")
+          observePaidContext(submittedPaidContext, result.rate_limit?.paid_context_ineligible);
         pendingPaidDelivery.current = result.paid_receipt
           ? { id: result.request_id, text: result.improved_text, result }
           : null;
@@ -2057,7 +2097,7 @@ function OptimizerApp({
       if ((err instanceof Error || err instanceof DOMException) && err.name === "AbortError")
         return;
       if (err instanceof PortalSessionReplacedError) {
-        setError({ ...mapErrorToToast(err), retryImprove: true });
+        setError({ ...mapErrorToToast(err), retryImproveKey: recoveryInputKey });
         if (submitted && submittedPackageObservation === packageObservationRevision.current)
           recoverQuota();
         return;
@@ -2077,6 +2117,8 @@ function OptimizerApp({
       } else if ((markedPackageFailure && !newerPackageObservation) || conflictingPaidAbsence)
         markPackageLookupUnavailable();
       const info = mapErrorToToast(err);
+      if (info.type === "network" || info.type === "paid-access")
+        info.retryImproveKey = recoveryInputKey;
       setError(info);
       if (!accountRecheck && info.type === "paid-access") recoverQuota();
       else if (
@@ -2130,6 +2172,8 @@ function OptimizerApp({
     lastRequestId,
     lastRequestContextKey,
     mapErrorToToast,
+    recoveryInputKey,
+    observePaidContext,
     applyQuota,
     recoverQuota,
     revalidatePackageQuota,
@@ -2465,6 +2509,7 @@ function OptimizerApp({
         disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
         quota={quotaInfo}
+        paidContextIneligible={paidContextIneligible ?? null}
         onStatusUnavailable={handleAccountStatusUnavailable}
         onStatusAvailable={handleAccountStatusAvailable}
         sessionRecheckPending={accountQuotaRecoveryNeeded.current}
@@ -2593,8 +2638,11 @@ function OptimizerApp({
             onDismiss={handleDismissError}
             onRetry={
               activeTab === "improve" &&
-              (error.retryImprove || error.type === "network" || error.type === "paid-access")
-                ? handleImprove
+              sourceContextReady &&
+              error.retryImproveKey === recoveryInputKey
+                ? () => {
+                    if (latestErrorRef.current === error) void handleImprove();
+                  }
                 : undefined
             }
           />

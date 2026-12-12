@@ -9,6 +9,7 @@ import {
 
 export type BackgroundErrorResponse = {
   account_epoch?: string;
+  paid_context_ineligible?: boolean;
   type: "IMPROVE_ERROR" | "LIMITS_ERROR";
   error:
     | {

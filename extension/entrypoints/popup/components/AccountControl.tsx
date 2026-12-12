@@ -41,6 +41,7 @@ export function AccountControl({
   onOpenPaidIntent,
   sessionRecheckPending = false,
   quota,
+  paidContextIneligible = quota?.paid_context_ineligible,
   verifiedPackageAbsence = false,
   quotaUnavailable = false,
   quotaLookupPending = false,
@@ -50,6 +51,7 @@ export function AccountControl({
 }: {
   ref?: Ref<AccountControlHandle>;
   quota?: RateLimitInfo | null;
+  paidContextIneligible?: boolean | null;
   verifiedPackageAbsence?: boolean;
   quotaUnavailable?: boolean;
   quotaLookupPending?: boolean;
@@ -71,7 +73,7 @@ export function AccountControl({
   const statusRequest = useRef(0);
   const epochRef = useRef(epoch);
   epochRef.current = epoch;
-  const contextObservation = useRef({ epoch, ineligible: quota?.paid_context_ineligible });
+  const contextObservation = useRef({ epoch, ineligible: paidContextIneligible });
   const purchaseContextNeedsRecovery = useRef(false);
   const knownAccount = useRef(false);
   const onStatusUnavailableRef = useRef(onStatusUnavailable);
@@ -194,7 +196,7 @@ export function AccountControl({
   }, [refresh, invalidateStatus, epoch]);
   useEffect(() => {
     const previous = contextObservation.current;
-    const ineligible = verifiedPackageAbsence ? false : quota?.paid_context_ineligible;
+    const ineligible = paidContextIneligible;
     if (previous.epoch !== epoch) {
       contextObservation.current = { epoch, ineligible };
       return;
@@ -211,7 +213,7 @@ export function AccountControl({
       !import.meta.env.FIREFOX
     )
       void refresh().catch(() => undefined);
-  }, [quota?.paid_context_ineligible, verifiedPackageAbsence, epoch, refresh, status?.purchaseUrl]);
+  }, [paidContextIneligible, epoch, refresh, status?.purchaseUrl]);
   useEffect(() => {
     if (!status?.pending) return;
     let canceled = false;
@@ -264,7 +266,7 @@ export function AccountControl({
     if (!quotaLookupPending) onRetryQuota?.();
     void refresh().catch(() => undefined);
   };
-  const contextIneligible = !verifiedPackageAbsence && quota?.paid_context_ineligible === true;
+  const contextIneligible = paidContextIneligible === true;
   const packageCheckDisabled = !verifiedPackageAbsence && quota?.paid_access_status === "disabled";
   const checkoutUrl = getCheckoutUrl(status);
   const canRetryContext = contextIneligible && !!checkoutUrl && !!onRetryQuota;

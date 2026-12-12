@@ -1686,10 +1686,23 @@ describe("App", () => {
 
   it("allows an over-limit paid recovery while blocking new oversized input", async () => {
     let submitted = 0;
+    let restrictedWindow = false;
     const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
       const msg = message as { type: string; text?: string };
       if (msg.type === "GET_PROMPT_LIMIT") return { max_chars: 3, fallback: false };
+      if (msg.type === "AUTH_STATUS") return { enabled: true, signedIn: true, pending: false };
+      if (msg.type === "GET_LIMITS")
+        return {
+          rate_limit: {
+            quota_source: "installation",
+            per_day_remaining: 5,
+            per_day_total: 5,
+            per_minute_remaining: 5,
+            per_minute_total: 5,
+            paid_context_ineligible: restrictedWindow,
+          },
+        };
       if (msg.type === "HAS_PAID_RECOVERY")
         return { recoverable: msg.text === "old long input", account_epoch: "" };
       if (msg.type === "IMPROVE_REQUEST") {
@@ -1708,6 +1721,13 @@ describe("App", () => {
     await setOriginalPrompt(container, "old long input");
     await flushEffects();
     expect(getImproveButton(container).disabled).toBe(false);
+    restrictedWindow = true;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(getImproveButton(container).disabled).toBe(true);
+    await act(async () => getImproveButton(container).click());
+    expect(submitted).toBe(0);
+    restrictedWindow = false;
+    await act(async () => window.dispatchEvent(new Event("focus")));
     await act(async () => getImproveButton(container).click());
     expect(submitted).toBe(1);
   });
