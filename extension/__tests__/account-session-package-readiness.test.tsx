@@ -620,6 +620,32 @@ it.each(
 );
 
 it.each(["popup", "sidepanel"] as const)(
+  "can retry independent limits before the first full lookup settles in %s",
+  async (viewMode) => {
+    let finishInitial!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type, installation_only } = raw as { type: string; installation_only?: boolean };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") return { ...signedIn, signedIn: false, sessionUnavailable: true };
+      if (type === "GET_LIMITS") {
+        if (installation_only) return { rate_limit: installation };
+        return new Promise((resolve) => {
+          finishInitial = resolve;
+        });
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    expect(badge()).toContain("Loading limits");
+    await act(async () => button("Retry limits").click());
+    expect(badge()).toContain("4/50");
+    await act(async () => finishInitial({ rate_limit: paid }));
+    expect(badge()).toContain("4/50");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
   "checks account status again when an explicit Improve confirms session loss in %s",
   async (viewMode) => {
     vi.useFakeTimers();

@@ -2460,7 +2460,8 @@ function OptimizerApp({
             className="btn-secondary"
             onClick={() => {
               if (accountQuotaRecoveryNeeded.current) requestAccountStatusRefresh();
-              if (displayedQuotaUnavailable || !accountQuotaRecoveryNeeded.current) recoverQuota();
+              if (!limitsLoaded || displayedQuotaUnavailable || !accountQuotaRecoveryNeeded.current)
+                recoverQuota();
             }}
           >
             {t.rateLimitRetry}
