@@ -61,13 +61,18 @@ async function post<TReq, TRes>(
 
   if (!res.ok) {
     const rawDetail = await res.text().catch(() => res.statusText);
-    throw new ApiError(
+    const error = new ApiError(
       res.status,
       extractErrorDetail(rawDetail, res.statusText),
       undefined,
       undefined,
       path === "/v1/improve" ? "installation" : undefined,
     );
+    // Only a rejection of credentials actually sent proves this session must
+    // be checked again; an unrelated guest401 carries no such observation.
+    throw res.status === 401 && typeof authHeaders.Authorization === "string"
+      ? markPackageRecheckRequired(error)
+      : error;
   }
 
   return res.json();

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { App } from "../entrypoints/popup/App";
 import { ApiError } from "../shared/api-client";
+import { markPackageRecheckRequired } from "../shared/api-error";
 import { save, type PopupSessionDraft } from "../shared/storage";
 
 vi.mock("../shared/storage", async (original) => ({
@@ -203,3 +204,52 @@ it("ignores a save failure after restoring a replacement result in the same edit
   expect(host.textContent).toContain("Replacement result");
   expect(host.textContent).not.toContain("Old save failed");
 });
+
+it.each(["popup", "sidepanel"] as const)(
+  "refreshes account state for an owned authenticated save401 in %s",
+  async (viewMode) => {
+    let signedIn = true;
+    let statuses = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        statuses++;
+        return {
+          enabled: true,
+          signedIn,
+          userId: "owner",
+          pending: false,
+          purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+        };
+      }
+      if (type === "GET_LIMITS")
+        return {
+          rate_limit: {
+            quota_source: "installation",
+            paid_access_status: "absent",
+            paid_capability_absent: true,
+            remaining: 5,
+            per_day_remaining: 5,
+            total: 50,
+            per_day_total: 50,
+            per_minute_remaining: 10,
+            per_minute_total: 10,
+          },
+        };
+      return { ok: true };
+    });
+    await act(async () =>
+      root.render(<App key="authenticated-save" viewMode={viewMode} initialDraft={draft} />),
+    );
+    await startSave();
+    signedIn = false;
+    await act(async () =>
+      rejectSave(markPackageRecheckRequired(new ApiError(401, "Session expired"))),
+    );
+    expect(statuses).toBe(2);
+    expect(host.textContent).toContain("Sign in required");
+    expect(host.querySelector(".error-toast")).not.toBeNull();
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("5/50");
+  },
+);

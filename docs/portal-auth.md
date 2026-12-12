@@ -1070,3 +1070,26 @@ Loading limits after authorization recovers. Failed rechecks retain unavailable
 state and manual retry; pending account publication does not consume recovery.
 The recovery read does not repeat an email offer. Paid result delivery likewise
 observes the existing quota revision overlap guard.
+
+
+An older installation Improve failure marked for package recheck cannot discard
+an accepted package observation received after submission. The editor keeps that
+newer balance and starts a fresh lookup without repeating the email offer;
+signed-in checkout waits for it. A fresh lookup failure still revokes readiness.
+Without a newer observation, the original unavailable handling remains.
+
+A401 from an installation Improve or Save request that actually sent account
+credentials also requires fresh account status. The editor revokes package
+readiness immediately and routes the status refresh through the shared guarded
+account path. A settled healthy status starts the existing recovery lookup; a
+retained expired session requests sign-in. Guest401 and ordinary provider failures
+after verified package absence retain their original handling. Save failures must
+still own the current result and editor before affecting account readiness. Error
+status, detail and quota provenance survive this signaling unchanged.
+
+An installation result may independently observe that paid operations are no
+longer eligible in its browser context, or that eligibility has recovered. Its
+explicit context flag replaces the submission-time flag only when no newer
+package observation has been accepted. Newer accepted context always wins. The
+result's text and independent installation debit remain deliverable; this partial
+publication does not refresh entitlement or clear an existing package outage.

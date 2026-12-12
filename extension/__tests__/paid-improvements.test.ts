@@ -2250,7 +2250,7 @@ it.each(["admission", "terminal", "provider", "network"] as const)(
 
 it.each(
   (["disabled", "absent", "guest"] as const).flatMap((lookup) =>
-    (["api", "network", "abort"] as const).map((kind) => ({ lookup, kind })),
+    (["api", "unauthorized", "network", "abort"] as const).map((kind) => ({ lookup, kind })),
   ),
 )(
   "preserves package observations on an installation $kind failure after $lookup lookup",
@@ -2276,7 +2276,9 @@ it.each(
         if (path === "/v1/improve") {
           if (kind === "network") throw new TypeError("Failed to fetch");
           if (kind === "abort") throw new DOMException("Aborted", "AbortError");
-          return reply({ detail: "Provider unavailable" }, 503);
+          return kind === "unauthorized"
+            ? reply({ detail: "Session expired" }, 401)
+            : reply({ detail: "Provider unavailable" }, 503);
         }
         throw new Error(`Unexpected route ${path}`);
       }),
@@ -2284,16 +2286,20 @@ it.each(
     const error = await apiClient
       .improve(req, undefined, lookup === "guest" ? undefined : "epoch-a")
       .catch((error: unknown) => error);
-    if (kind === "api") expect(error).toMatchObject({ status: 503 });
+    if (kind === "api" || kind === "unauthorized")
+      expect(error).toMatchObject({ status: kind === "unauthorized" ? 401 : 503 });
     else expect(error).toMatchObject({ name: kind === "abort" ? "AbortError" : "TypeError" });
-    expect(requiresPackageRecheck(error)).toBe(lookup === "disabled" && kind !== "abort");
+    expect(requiresPackageRecheck(error)).toBe(
+      (lookup === "disabled" && kind !== "abort") ||
+        (lookup !== "guest" && kind === "unauthorized"),
+    );
     const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
     expect(wire.error.verified_paid_absence === true).toBe(lookup === "absent" && kind !== "abort");
-    if (kind === "api")
+    if (kind === "api" || kind === "unauthorized")
       expect(wire.error).toMatchObject({
         kind: "api",
-        status: 503,
-        detail: "Provider unavailable",
+        status: kind === "unauthorized" ? 401 : 503,
+        detail: kind === "unauthorized" ? "Session expired" : "Provider unavailable",
       });
     try {
       throwIfBackgroundFailed(wire);
@@ -2395,5 +2401,37 @@ it.each([
     } catch (restored) {
       expect(requiresPackageRecheck(restored)).toBe(true);
     }
+  },
+);
+
+it.each([false, true])(
+  "marks a save401 only when authentication was sent (authenticated=%s)",
+  async (authenticated) => {
+    if (!authenticated) {
+      local = {};
+      session = {};
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+        if (path === "/v1/prompts") return reply({ detail: "Session expired" }, 401);
+        throw new Error(`Unexpected route ${path}`);
+      }),
+    );
+    const error = await apiClient
+      .savePrompt(
+        {
+          installation_id: "device",
+          client: "extension",
+          original_text: "original",
+          improved_text: "improved",
+        },
+        authenticated ? "epoch-a" : undefined,
+      )
+      .catch((error: unknown) => error);
+    expect(error).toMatchObject({ status: 401, detail: "Session expired" });
+    expect(requiresPackageRecheck(error)).toBe(authenticated);
   },
 );

@@ -26,6 +26,7 @@ export function AccountControl({
   onRetryQuota,
   onStatusUnavailable,
   onStatusAvailable,
+  statusRefreshRequest = 0,
 }: {
   quota?: RateLimitInfo | null;
   quotaUnavailable?: boolean;
@@ -33,6 +34,7 @@ export function AccountControl({
   onRetryQuota?: () => void;
   onStatusUnavailable?: () => void;
   onStatusAvailable?: () => void;
+  statusRefreshRequest?: number;
   disabled?: boolean;
   epoch?: string;
   onOpenPaid?: (operation: PaidOperation) => void;
@@ -125,6 +127,10 @@ export function AccountControl({
       window.removeEventListener("focus", refreshQuietly);
     };
   }, [refresh, invalidateStatus, epoch]);
+  useEffect(() => {
+    if (!statusRefreshRequest || BACKEND_MODE !== "fastapi" || import.meta.env.FIREFOX) return;
+    void refresh().catch(() => undefined);
+  }, [statusRefreshRequest, refresh]);
   useEffect(() => {
     if (!status?.pending) return;
     let canceled = false;

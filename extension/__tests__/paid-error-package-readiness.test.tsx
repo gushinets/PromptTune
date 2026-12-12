@@ -136,6 +136,14 @@ it.each(
     await click("Improve");
     expect(host.querySelector(".error-toast")).not.toBeNull();
     expect(host.querySelector(".error-toast.error-rate-limit")).toBeNull();
+    // A current healthy AUTH_STATUS authorizes a fresh quota read after401.
+    // Retained expired sessions are covered separately below.
+    if (value.status === 401) {
+      expect(quotaReads).toBe(2);
+      expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+      return;
+    }
     const recheck = value.required;
     expect(button("Buy Prompt Optimizer package").disabled).toBe(recheck);
     const badge = host.querySelector<HTMLButtonElement>(".rate-limit-badge")!;
@@ -266,5 +274,121 @@ it.each(["popup", "sidepanel"] as const)(
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("9/15");
     expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
     expect(quotaReads).toBe(2);
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["paid", "absent", "outage"] as const).flatMap((newer) =>
+      [false, true].map((recheckFails) => ({ viewMode, newer, recheckFails })),
+    ),
+  ),
+)(
+  "rechecks an older marked failure without discarding $newer proof in $viewMode (failure=$recheckFails)",
+  async ({ viewMode, newer, recheckFails }) => {
+    let quotaReads = 0;
+    let finishImprove!: (value: unknown) => void;
+    let finishRecheck!: (value: unknown) => void;
+    messages(
+      () => {
+        if (++quotaReads === 1)
+          return {
+            rate_limit: {
+              ...installation,
+              paid_access_status: "disabled",
+              paid_capability_absent: false,
+            },
+          };
+        if (quotaReads === 2)
+          return newer === "outage"
+            ? { ok: false }
+            : { rate_limit: newer === "paid" ? paid : installation };
+        return new Promise((resolve) => {
+          finishRecheck = resolve;
+        });
+      },
+      () =>
+        new Promise((resolve) => {
+          finishImprove = resolve;
+        }),
+    );
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    await click("Improve");
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () =>
+      finishImprove(failure(cases.find((value) => value.name === "disabled fallback execution")!)),
+    );
+    expect(quotaReads).toBe(3);
+    if (newer === "paid")
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
+    if (newer === "absent")
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("4/50");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    const message = host.querySelector(".error-toast")?.textContent;
+    await act(async () => finishRecheck(recheckFails ? { ok: false } : { rate_limit: paid }));
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(recheckFails);
+    expect(host.querySelector(".error-toast")?.textContent).toBe(message);
+    if (recheckFails) expect(host.textContent).toContain("Package data unavailable");
+    else expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "refreshes account state after an authenticated installation401 in %s",
+  async (viewMode) => {
+    let status = {
+      enabled: true,
+      signedIn: true,
+      userId: "buyer",
+      pending: false,
+      purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+    };
+    let statuses = 0;
+    let quotaReads = 0;
+    let finishRecheck!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        statuses++;
+        return status;
+      }
+      if (type === "GET_LIMITS") {
+        if (++quotaReads === 1) return { rate_limit: installation };
+        return new Promise((resolve) => {
+          finishRecheck = resolve;
+        });
+      }
+      if (type === "IMPROVE_REQUEST") {
+        status = { ...status, signedIn: false };
+        return {
+          type: "IMPROVE_ERROR",
+          error: {
+            kind: "api",
+            status: 401,
+            detail: "Session expired",
+            package_recheck_required: true,
+            verified_paid_absence: true,
+          },
+        };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    await click("Improve");
+    expect(statuses).toBe(2);
+    expect(host.textContent).toContain("Sign in required");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("4/50");
+    status = { ...status, signedIn: true };
+    await click("Sign in again");
+    expect(quotaReads).toBe(2);
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () => finishRecheck({ rate_limit: paid }));
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
   },
 );

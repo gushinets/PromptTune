@@ -43,3 +43,8 @@ export function markVerifiedPaidAbsence<T>(error: T): T {
 export function hasVerifiedPaidAbsence(error: unknown): boolean {
   return !!error && typeof error === "object" && verifiedPaidAbsenceFailures.has(error);
 }
+
+/** A marked401 came from a request that carried account credentials. */
+export function requiresAccountRecheck(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401 && requiresPackageRecheck(error);
+}

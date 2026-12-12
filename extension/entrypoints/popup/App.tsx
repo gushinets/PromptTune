@@ -34,7 +34,11 @@ import {
 } from "@shared/storage";
 import { FEATURES, BACKEND_MODE, DEFAULT_PROMPT_INPUT_MAX_CHARS } from "@shared/constants";
 import { apiClient, ApiError } from "@shared/api-client";
-import { requiresPackageRecheck, hasVerifiedPaidAbsence } from "@shared/api-error";
+import {
+  requiresPackageRecheck,
+  hasVerifiedPaidAbsence,
+  requiresAccountRecheck,
+} from "@shared/api-error";
 import { throwIfBackgroundFailed } from "@shared/background-error";
 import {
   describeUnexpectedBackgroundResponse,
@@ -400,6 +404,7 @@ function OptimizerApp({
   const [quotaInfo, setQuotaInfo] = useState<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const accountQuotaRecoveryNeeded = useRef(false);
+  const [accountStatusRefreshRequest, setAccountStatusRefreshRequest] = useState(0);
   const handleAccountStatusUnavailable = useCallback(() => {
     accountQuotaRecoveryNeeded.current = true;
     // Account checks invalidate paid authority, while installation quota stays usable.
@@ -412,6 +417,10 @@ function OptimizerApp({
       setPackageLookupUnavailable(true);
     }
   }, [markPackageLookupUnavailable]);
+  const recheckAccountStatus = useCallback(() => {
+    handleAccountStatusUnavailable();
+    setAccountStatusRefreshRequest((request) => request + 1);
+  }, [handleAccountStatusUnavailable]);
   const [showEmailBonus, setShowEmailBonus] = useState(
     () =>
       BACKEND_MODE === "fastapi" &&
@@ -578,11 +587,12 @@ function OptimizerApp({
       offer = false,
       source: "mutation" | "lookup" | "email" | "installation-result" = "mutation",
       producingIntent?: EmailSendIntent | null,
+      contextObservationCurrent = false,
     ) => {
       const installationOnly = source === "email" || source === "installation-result";
       if (installationOnly) {
-        // Installation counters do not observe current package authority. Keep
-        // the latest package snapshot while a result's earlier lookup is revalidated.
+        // Installation counters do not observe current package authority. A
+        // result can independently observe context without refreshing entitlement.
         const previous = quotaSnapshot.current;
         if (previous?.quota_source === "paid") return;
         info = {
@@ -590,7 +600,9 @@ function OptimizerApp({
           paid_access_status: previous?.paid_access_status ?? info.paid_access_status,
           paid_capability_absent: previous?.paid_capability_absent ?? info.paid_capability_absent,
           paid_context_ineligible:
-            previous?.paid_context_ineligible ?? info.paid_context_ineligible,
+            contextObservationCurrent && typeof info.paid_context_ineligible === "boolean"
+              ? info.paid_context_ineligible
+              : (previous?.paid_context_ineligible ?? info.paid_context_ineligible),
         };
       }
       if (source !== "lookup") quotaMutationVersion.current += 1;
@@ -1797,7 +1809,15 @@ function OptimizerApp({
           } else if (getResultQuotaSource(result) !== "paid") {
             const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
             const previousMutation = quotaMutationVersion.current;
-            applyQuota(result.rate_limit, true, "installation-result");
+            // The sender context sampled by this result can replace the context
+            // at submission, while a newer accepted package observation wins.
+            applyQuota(
+              result.rate_limit,
+              true,
+              "installation-result",
+              undefined,
+              packageObservationRevision.current === submittedPackageObservation,
+            );
             // Replace fenced reads without inventing failed package authority.
             // Pending gates signed-in checkout; healthy guests remain eligible.
             if (
@@ -1823,13 +1843,27 @@ function OptimizerApp({
         hasVerifiedPaidAbsence(err) &&
         quotaSnapshot.current?.quota_source === "paid" &&
         packageObservationRevision.current === submittedPackageObservation;
-      if (requiresPackageRecheck(err) || conflictingPaidAbsence) markPackageLookupUnavailable();
+      const accountRecheck = requiresAccountRecheck(err);
+      const markedPackageFailure = requiresPackageRecheck(err);
+      const newerPackageObservation =
+        submittedPackageObservation !== undefined &&
+        packageObservationRevision.current !== submittedPackageObservation;
+      if (accountRecheck) recheckAccountStatus();
+      else if ((markedPackageFailure && !newerPackageObservation) || conflictingPaidAbsence)
+        markPackageLookupUnavailable();
       const info = mapErrorToToast(err);
       setError(info);
-      if (info.type === "paid-access") recoverQuota();
-      else if (conflictingPaidAbsence && info.type !== "rate-limit")
+      if (!accountRecheck && info.type === "paid-access") recoverQuota();
+      else if (
+        !accountRecheck &&
+        info.type !== "rate-limit" &&
+        (conflictingPaidAbsence ||
+          (markedPackageFailure && newerPackageObservation && !accountQuotaRecoveryNeeded.current))
+      )
+        // A later accepted observation wins over this older flight's failure.
+        // Recheck without discarding its balance; a fresh failure still revokes it.
         recoverQuota(false, undefined, false);
-      if (info.type === "rate-limit") {
+      if (!accountRecheck && info.type === "rate-limit") {
         recoverQuota(
           err instanceof ApiError && err.status === 429 && err.quota_source === "paid",
           info,
@@ -1865,6 +1899,7 @@ function OptimizerApp({
     mapErrorToToast,
     applyQuota,
     recoverQuota,
+    recheckAccountStatus,
     original,
     improved,
     siteHostname,
@@ -2020,6 +2055,7 @@ function OptimizerApp({
         (latestErrorRef.current !== null && latestErrorRef.current !== submittedError)
       )
         return false;
+      if (requiresAccountRecheck(err)) recheckAccountStatus();
       const info: ErrorInfo =
         err instanceof LibraryStorageError
           ? { type: "generic", message: t.errorLibraryStorageMessage }
@@ -2041,6 +2077,7 @@ function OptimizerApp({
     refreshLibraryCount,
     mapErrorToToast,
     recoverQuota,
+    recheckAccountStatus,
     viewMode,
     accountEpoch,
     t,
@@ -2193,6 +2230,7 @@ function OptimizerApp({
         quota={quotaInfo}
         onStatusUnavailable={handleAccountStatusUnavailable}
         onStatusAvailable={handleAccountStatusAvailable}
+        statusRefreshRequest={accountStatusRefreshRequest}
         quotaUnavailable={packageLookupUnavailable}
         quotaLookupPending={quotaLookupPending}
         onRetryQuota={() => recoverQuota(false, undefined, false)}
