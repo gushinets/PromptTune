@@ -397,6 +397,8 @@ describe("App", () => {
   it("describes available paid improvements without free monthly renewal copy", async () => {
     const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+      if ((message as { type: string }).type === "AUTH_STATUS")
+        return { enabled: true, signedIn: true, pending: false, userId: "paid-owner" };
       if ((message as { type: string }).type === "GET_LIMITS")
         return {
           type: "LIMITS_RESULT",
@@ -435,6 +437,8 @@ describe("App", () => {
     async ({ pending, exhausted }) => {
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "AUTH_STATUS")
+          return { enabled: true, signedIn: true, pending: false, userId: "paid-owner" };
         if ((message as { type: string }).type === "GET_LIMITS")
           return {
             type: "LIMITS_RESULT",
@@ -894,6 +898,8 @@ describe("App", () => {
       });
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "AUTH_STATUS")
+          return { enabled: true, signedIn: true, pending: false, userId: "paid-owner" };
         const { type } = message as { type: string };
         if (type === "GET_LIMITS") {
           ++lookups;

@@ -1062,3 +1062,62 @@ it.each([false, true])(
     expect(retry).toHaveBeenCalledOnce();
   },
 );
+
+it.each([
+  { name: "expired retained session", value: { ...signedIn, signedIn: false } },
+  {
+    name: "session unavailable",
+    value: { ...signedIn, signedIn: false, sessionUnavailable: true },
+  },
+  { name: "config unavailable", value: { ...signedIn, enabled: null } },
+  { name: "malformed status", value: { signedIn: false } },
+])("publishes latest $name authority failure from the initial refresh", async ({ value }) => {
+  const unavailable = vi.fn();
+  await act(async () => root.render(<AccountControl onStatusUnavailable={unavailable} />));
+  await act(async () => requests[0]!.resolve(value));
+  expect(unavailable).toHaveBeenCalledTimes(1);
+});
+
+it("does not publish stale, replaced-epoch, or unmounted status failures", async () => {
+  const unavailable = vi.fn();
+  await act(async () =>
+    root.render(<AccountControl epoch="a" onStatusUnavailable={unavailable} />),
+  );
+  await focus();
+  await act(async () => requests[1]!.resolve(signedIn));
+  await act(async () => requests[0]!.reject(new Error("old failure")));
+  expect(unavailable).not.toHaveBeenCalled();
+  await focus();
+  await act(async () =>
+    root.render(<AccountControl epoch="b" onStatusUnavailable={unavailable} />),
+  );
+  await act(async () => requests[2]!.resolve({ ...signedIn, signedIn: false }));
+  expect(unavailable).not.toHaveBeenCalled();
+  await act(async () => root.render(null));
+  await act(async () => requests[3]!.reject(new Error("unmounted failure")));
+  expect(unavailable).not.toHaveBeenCalled();
+});
+
+it("does not report guest, pending publication, or disabled auth as a session failure", async () => {
+  const unavailable = vi.fn();
+  await act(async () => root.render(<AccountControl onStatusUnavailable={unavailable} />));
+  await act(async () => requests[0]!.resolve(guest));
+  await focus();
+  await act(async () => requests[1]!.resolve({ ...signedIn, signedIn: false, pending: true }));
+  await focus();
+  await act(async () => requests[2]!.resolve({ ...signedIn, enabled: false }));
+  expect(unavailable).not.toHaveBeenCalled();
+});
+
+it("publishes a current rejected refresh and uses the latest callback without restarting status", async () => {
+  const first = vi.fn();
+  const latest = vi.fn();
+  await act(async () => root.render(<AccountControl onStatusUnavailable={first} />));
+  await act(async () => requests[0]!.resolve(signedIn));
+  await act(async () => root.render(<AccountControl onStatusUnavailable={latest} />));
+  expect(requests).toHaveLength(1);
+  await focus();
+  await act(async () => requests[1]!.reject(new Error("current failure")));
+  expect(first).not.toHaveBeenCalled();
+  expect(latest).toHaveBeenCalledTimes(1);
+});

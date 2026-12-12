@@ -399,6 +399,16 @@ function OptimizerApp({
   }, []);
   const [quotaInfo, setQuotaInfo] = useState<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
+  const handleAccountStatusUnavailable = useCallback(() => {
+    // Account checks invalidate paid authority, while installation quota stays usable.
+    if (quotaSnapshot.current?.quota_source === "paid") markPackageLookupUnavailable();
+    else {
+      // Reject paid replies sampled before this check without discarding an
+      // independent installation observation still in flight.
+      packageObservationRevision.current++;
+      quotaStateRevision.current++;
+    }
+  }, [markPackageLookupUnavailable]);
   const [showEmailBonus, setShowEmailBonus] = useState(
     () =>
       BACKEND_MODE === "fastapi" &&
@@ -478,16 +488,13 @@ function OptimizerApp({
         !info.email_verified &&
         emailIdentity(info.email) === candidate.email &&
         (!candidate.observed || sameEmailChallenge(candidate.observed, info));
-      // Delivery replies contain a post-delivery limits snapshot. Keep exact
-      // attribution when it still describes the requested address; otherwise
-      // reconcile it as an observation of another send committed in the meantime.
-      const describesProducer =
-        producingIntent && emailIdentity(info.email) === producingIntent.email;
-      const intent = describesProducer
-        ? matchesIntent(producingIntent)
+      // A post-delivery snapshot can describe a later send, even to the same
+      // address. Prefer its producer only while the entire known challenge
+      // identity matches; otherwise use guarded observation matching.
+      const intent =
+        producingIntent && matchesIntent(producingIntent)
           ? producingIntent
-          : undefined
-        : [...unsettledEmailSends.current].find(matchesIntent);
+          : [...unsettledEmailSends.current].find(matchesIntent);
       // A lookup and a send reply publish the same challenge metadata. Keep all
       // unsettled owners, including dismissed editors, until delivery settles so
       // either publication can advance a newer draft's baseline without changing
@@ -640,10 +647,13 @@ function OptimizerApp({
       isActive?: () => boolean;
     } = {}): Promise<RateLimitInfo | null> => {
       const { isCurrent, finish } = startQuotaLookup();
+      const packageRevision = packageObservationRevision.current;
       try {
         const info = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
         if (!isActive() || !isCurrent()) return null;
         if (!info) throw new Error(t.tooltipUnavailable);
+        if (info.quota_source === "paid" && packageRevision !== packageObservationRevision.current)
+          return null;
         applyQuota(info, typeof offer === "function" ? offer() : offer, "lookup");
         return info;
       } catch (error) {
@@ -2171,6 +2181,7 @@ function OptimizerApp({
         disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
         quota={quotaInfo}
+        onStatusUnavailable={handleAccountStatusUnavailable}
         quotaUnavailable={packageLookupUnavailable}
         quotaLookupPending={quotaLookupPending}
         onRetryQuota={() => recoverQuota(false, undefined, false)}

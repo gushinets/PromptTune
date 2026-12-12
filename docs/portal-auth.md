@@ -1018,10 +1018,11 @@ scrolling at small sidepanel sizes, including 360×480 with a 50-row history.
 
 REQUEST_EMAIL_BONUS returns a limits snapshot read after delivery, so that
 snapshot can describe a different address accepted by a later request. Full-quota
-and metadata-only publication retain exact producer attribution when the snapshot
-still describes the requested address, preventing an earlier same-address send
-from taking ownership. A different-address snapshot is reconciled as an observation
-of guarded unsettled sends. Accepted-request ordering, observed deadlines and
+and metadata-only publication prefer exact producer attribution while the snapshot
+matches its canonical address and already observed challenge identity. If either
+the address or the known deadline excludes that producer, it is reconciled as an
+observation of other guarded unsettled sends. This includes a later resend to the
+same address without allowing an unobserved earlier send to steal its reply. Accepted-request ordering, observed deadlines and
 terminal priority remain in force.
 
 Failed sends retain cleanup-observation identities for the editor lifetime after
@@ -1047,3 +1048,19 @@ an editable email draft and its own newer outcome, at zero or positive capacity;
 recognition does not depend on first receiving503. A code form requires active
 verification and retires when the server reports it inactive, even during its own
 resend. This prevents carrying invalid code input into the cleanup state.
+
+
+Latest accepted account-status failures are also package-authority signals. A
+retained identity without a live, nonpending session, explicit session-unavailable
+state, configuration unavailability or invalid/rejected status hides a conflicting
+paid snapshot through the editor's common invalidation. The same shared refresh
+path covers initial, focus, retry and click-time checks; stale, unmounted or old
+epoch responses cannot revoke a newer accepted status. Normal guest, pending
+account publication and disabled login alone are not session-loss proof.
+
+When installation data or no quota is displayed, account loss advances package
+observation freshness without discarding independent installation counters. A
+paid limits response started before that signal cannot publish even during initial
+load; an installation response can still supply its counters. A new full lookup
+started afterward can confirm paid authority again. Paid result delivery likewise
+observes the existing quota revision overlap guard.

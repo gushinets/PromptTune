@@ -24,11 +24,13 @@ export function AccountControl({
   quotaUnavailable = false,
   quotaLookupPending = false,
   onRetryQuota,
+  onStatusUnavailable,
 }: {
   quota?: RateLimitInfo | null;
   quotaUnavailable?: boolean;
   quotaLookupPending?: boolean;
   onRetryQuota?: () => void;
+  onStatusUnavailable?: () => void;
   disabled?: boolean;
   epoch?: string;
   onOpenPaid?: (operation: PaidOperation) => void;
@@ -41,6 +43,8 @@ export function AccountControl({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<"AUTH_LOGIN" | "AUTH_LOGOUT" | null>(null);
   const statusRequest = useRef(0);
+  const onStatusUnavailableRef = useRef(onStatusUnavailable);
+  onStatusUnavailableRef.current = onStatusUnavailable;
   const mounted = useRef(false);
   const purchaseIntent = useRef<{ opening: boolean } | null>(null);
   const [purchaseValidation, setPurchaseValidation] = useState<{
@@ -74,6 +78,14 @@ export function AccountControl({
       }
       if (mounted.current && request === statusRequest.current) {
         setStatus(value as Status);
+        // A retained identity without a live session is not fresh paid authority.
+        // Pending account publication and disabled auth do not prove session loss.
+        if (
+          value.enabled === null ||
+          value.sessionUnavailable === true ||
+          (value.enabled === true && !value.pending && !value.signedIn && !!value.userId)
+        )
+          onStatusUnavailableRef.current?.();
         const intent = purchaseIntent.current;
         if (intent && !intent.opening)
           setPurchaseValidation({ request, intent, status: value as Status });
@@ -82,6 +94,7 @@ export function AccountControl({
       return null;
     } catch (error) {
       if (mounted.current && request === statusRequest.current) {
+        onStatusUnavailableRef.current?.();
         setStatus((current) => ({
           ...(current ?? { signedIn: false, pending: false }),
           enabled: null,

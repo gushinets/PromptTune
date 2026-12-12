@@ -1709,3 +1709,59 @@ it.each(
     expect(host.querySelector(".email-bonus-address")?.textContent).toBe("second@example.com");
   },
 );
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["older first", "newer first"] as const).flatMap((replyOrder) =>
+      [false, true].map((externalReplacement) => ({ viewMode, replyOrder, externalReplacement })),
+    ),
+  ),
+)(
+  "uses the known deadline to reconcile a same-address resend in $viewMode ($replyOrder, external=$externalReplacement)",
+  async ({ viewMode, replyOrder, externalReplacement }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-01T00:00:00Z"));
+    currentQuota = { ...exhausted, email: undefined, verification_pending: false };
+    const first = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("same@example.com");
+    await submitEmailForm();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    currentQuota = {
+      ...currentQuota,
+      email: "same@example.com",
+      verification_pending: true,
+      verification_resend_at: "2027-01-01T00:01:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => vi.advanceTimersByTimeAsync(60_001));
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => {
+      const field = host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "123");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const second = delayEmailSend();
+    await act(async () => button("Send a new code").click());
+    currentQuota = { ...currentQuota, verification_resend_at: "2027-01-01T00:02:00Z" };
+    await act(async () => (replyOrder === "older first" ? first.succeed() : second.succeed()));
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]'),
+    ).not.toBeNull();
+    if (externalReplacement) {
+      currentQuota = { ...currentQuota, verification_resend_at: "2027-01-01T00:03:00Z" };
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      await act(async () => (replyOrder === "older first" ? second.succeed() : first.succeed()));
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      return;
+    }
+    await act(async () => (replyOrder === "older first" ? second.succeed() : first.succeed()));
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]')?.value,
+    ).toBe("");
+    expect(host.querySelector(".email-bonus-address")?.textContent).toBe("same@example.com");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  },
+);
