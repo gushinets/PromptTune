@@ -1,4 +1,5 @@
 import browser from "webextension-polyfill";
+import { PortalSessionReplacedError } from "./api-error";
 
 export const AUTH_SESSION_KEY = "portal_auth_session";
 export const AUTH_OWNER_KEY = "portal_auth_owner";
@@ -45,8 +46,8 @@ export async function assertPortalAuthorizationCurrent(
   expectedEpoch?: string,
 ) {
   const current = await portalHeaders(expectedEpoch);
-  if (current.Authorization !== authorization)
-    throw new DOMException("Account session changed", "AbortError");
+  if (!current.Authorization) throw new DOMException("Account session changed", "AbortError");
+  if (current.Authorization !== authorization) throw new PortalSessionReplacedError();
 }
 
 export async function activeLibraryKey(): Promise<string> {

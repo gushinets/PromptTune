@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { App } from "../entrypoints/popup/App";
+import { AccountBoundary } from "../shared/account-boundary";
+import { AUTH_EPOCH_KEY } from "../shared/portal-session";
 
 const paid = {
   quota_source: "paid",
@@ -39,6 +41,16 @@ const limitsRefusal = (status: number, authenticated = true) => ({
     ...(authenticated ? { package_recheck_required: true } : {}),
   },
 });
+const sessionReplaced = { type: "LIMITS_ERROR", error: { kind: "session-replaced" } };
+const countersRefused = {
+  type: "LIMITS_ERROR",
+  error: {
+    kind: "api",
+    status: 429,
+    detail: "Too many requests",
+    verified_paid_absence: true,
+  },
+};
 let root: Root, host: HTMLDivElement;
 function button(label: string) {
   const result = [...host.querySelectorAll("button")].find((item) =>
@@ -84,6 +96,236 @@ afterEach(async () => {
   host.remove();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["replaced", "replaced twice", "aborted", "superseded"] as const).map((outcome) => ({
+      viewMode,
+      outcome,
+    })),
+  ),
+)(
+  "retries only the current replaced-token limits read in $viewMode ($outcome)",
+  async ({ viewMode, outcome }) => {
+    let first = true;
+    const reads: ((value: unknown) => void)[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") {
+        if (first) {
+          first = false;
+          return { rate_limit: paid };
+        }
+        return new Promise((resolve) => reads.push(resolve));
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    expect(badge()).toContain("12/15");
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    if (outcome === "superseded") {
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      await act(async () =>
+        reads[1]!({ rate_limit: { ...paid, remaining: 9, per_day_remaining: 9 } }),
+      );
+    }
+    await act(async () =>
+      reads[0]!(
+        outcome === "aborted"
+          ? { type: "LIMITS_ERROR", error: { kind: "aborted" } }
+          : sessionReplaced,
+      ),
+    );
+    if (outcome === "aborted") {
+      expect(reads).toHaveLength(1);
+      expect(badge()).toContain("12/15");
+    } else {
+      expect(reads).toHaveLength(2);
+      if (outcome !== "superseded") {
+        expect(badge()).toContain("12/15");
+        expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+        await act(async () =>
+          reads[1]!(
+            outcome === "replaced twice"
+              ? sessionReplaced
+              : { rate_limit: { ...paid, remaining: 9, per_day_remaining: 9 } },
+          ),
+        );
+        expect(reads).toHaveLength(2);
+      }
+      if (outcome === "replaced twice") {
+        expect(badge()).not.toContain("12/15");
+        expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+      } else {
+        expect(badge()).toContain("9/15");
+        expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+      }
+    }
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "offers an explicit retry of Improve after the same account receives a replacement token in %s",
+  async (viewMode) => {
+    let attempts = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") return { rate_limit: paid };
+      if (type === "IMPROVE_REQUEST")
+        return ++attempts === 1
+          ? { ...sessionReplaced, type: "IMPROVE_ERROR" }
+          : { request_id: "retry", improved_text: "Retried improvement", rate_limit: paid };
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await submitImprove();
+    expect(attempts).toBe(1);
+    expect(host.querySelector(".error-toast")?.textContent).toContain("Your session was refreshed");
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(badge()).toContain("12/15");
+    await act(async () => host.querySelector<HTMLButtonElement>(".error-toast-retry")!.click());
+    expect(attempts).toBe(2);
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Retried improvement",
+    );
+  },
+);
+
+it("does not retry a replaced-token response after the view's account changed", async () => {
+  let epoch = "first-account";
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
+    [AUTH_EPOCH_KEY]: epoch,
+    installation_id: "i",
+    audience_mode: "ai",
+    library: [],
+  }));
+  const reads: ((value: unknown) => void)[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type, account_epoch } = raw as { type: string; account_epoch?: string };
+    if (type === "AUTH_STATUS") return signedIn;
+    if (type === "GET_LIMITS") {
+      expect(account_epoch).toBe("first-account");
+      return new Promise((resolve) => reads.push(resolve));
+    }
+    return { ok: true };
+  });
+  await act(async () =>
+    root.render(
+      <AccountBoundary>
+        <App />
+      </AccountBoundary>,
+    ),
+  );
+  expect(reads).toHaveLength(1);
+  epoch = "second-account";
+  await act(async () => reads[0]!(sessionReplaced));
+  expect(reads).toHaveLength(1);
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+});
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (
+      [
+        "empty",
+        "previous paid",
+        "exhausted paid",
+        "previous ineligible",
+        "account became unavailable",
+      ] as const
+    ).map((initial) => ({ initial, viewMode })),
+  ),
+)(
+  "keeps the package observation separate from failed counters in $viewMode ($initial)",
+  async ({ initial, viewMode }) => {
+    let first = true;
+    let auth = signedIn;
+    let finish!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return auth;
+      if (type === "GET_LIMITS") {
+        if (first && initial !== "empty") {
+          first = false;
+          return {
+            rate_limit:
+              initial === "previous ineligible"
+                ? {
+                    ...installation,
+                    paid_capability_absent: false,
+                    paid_context_ineligible: true,
+                  }
+                : initial === "exhausted paid"
+                  ? { ...paid, remaining: 0, per_day_remaining: 0 }
+                  : paid,
+          };
+        }
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    if (initial !== "empty") {
+      if (initial === "account became unavailable")
+        auth = { ...signedIn, signedIn: false, sessionUnavailable: true } as typeof signedIn;
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    }
+    await act(async () => finish(countersRefused));
+    expect(badge()).not.toMatch(/12\/15|0\/50/);
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    if (initial === "account became unavailable") {
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+      expect(host.textContent).not.toContain("No purchased package");
+    } else {
+      expect(host.textContent).toContain("No purchased package");
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+      await act(async () => button("Buy Prompt Optimizer package").click());
+      expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: signedIn.purchaseUrl });
+    }
+  },
+);
+
+it("blocks checkout during a new paid check while an installation-only retry is pending", async () => {
+  let healthy = true;
+  let first = true;
+  const full: ((value: unknown) => void)[] = [];
+  const independent: ((value: unknown) => void)[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type, installation_only } = raw as { type: string; installation_only?: boolean };
+    if (type === "AUTH_STATUS")
+      return healthy ? signedIn : { ...signedIn, sessionUnavailable: true };
+    if (type === "GET_LIMITS") {
+      if (first) {
+        first = false;
+        return { rate_limit: paid };
+      }
+      return new Promise((resolve) => (installation_only ? independent : full).push(resolve));
+    }
+    return { ok: true };
+  });
+  await act(async () => root.render(<App />));
+  healthy = false;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  healthy = true;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(independent).toHaveLength(1);
+  expect(full).toHaveLength(2);
+  await act(async () => full[1]!(countersRefused));
+  expect(independent).toHaveLength(2);
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(full).toHaveLength(3);
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+  await act(async () => independent[1]!({ rate_limit: installation }));
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+  await act(async () => full[2]!({ rate_limit: paid }));
+  expect(badge()).toContain("12/15");
+  expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
 });
 
 it.each(

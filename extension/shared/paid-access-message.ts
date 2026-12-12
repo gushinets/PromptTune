@@ -6,12 +6,25 @@ export const paidAccessMessages: Record<"en" | "ru", string> = {
   ru: "Оплаченный пакет закончился или недоступен. Повторите запрос, чтобы использовать доступные сейчас улучшения.",
 };
 
-export function getPaidAccessMessage(): string {
+export const sessionReplacedMessages: Record<"en" | "ru", string> = {
+  en: "Your session was refreshed. Try again.",
+  ru: "Ваша сессия обновилась. Повторите попытку.",
+};
+
+function getLanguage(): "en" | "ru" {
   let language = navigator.language ?? "en";
   try {
     language = browser.i18n.getUILanguage() || language;
   } catch {
     // Fall back to the document locale when the browser API is unavailable.
   }
-  return paidAccessMessages[language.startsWith("ru") ? "ru" : "en"];
+  return language.startsWith("ru") ? "ru" : "en";
+}
+
+export function getPaidAccessMessage(): string {
+  return paidAccessMessages[getLanguage()];
+}
+
+export function getSessionReplacedMessage(): string {
+  return sessionReplacedMessages[getLanguage()];
 }

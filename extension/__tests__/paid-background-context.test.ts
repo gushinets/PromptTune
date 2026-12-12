@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { apiClient } from "@shared/api-client";
+import { ApiError, markVerifiedPaidAbsence } from "@shared/api-error";
 import { assertAccountEpoch } from "@shared/portal-session";
 import { preparePortalView } from "@shared/portal-auth";
 import { paidImprovements } from "@shared/paid-improvements";
@@ -90,6 +91,36 @@ it.each(["PAID_HISTORY", "PAID_REOPEN"])(
     expect(paidImprovements.history).not.toHaveBeenCalled();
     expect(paidImprovements.reopen).not.toHaveBeenCalled();
     expect(preparePortalView).not.toHaveBeenCalled();
+  },
+);
+
+it.each([false, true])(
+  "returns partial package authority only while the GET_LIMITS account still matches (changed=%s)",
+  async (changed) => {
+    const limits = vi.spyOn(apiClient, "limits").mockImplementation(async () => {
+      if (changed)
+        vi.mocked(assertAccountEpoch).mockRejectedValueOnce(new Error("Account changed"));
+      throw markVerifiedPaidAbsence(new ApiError(429, "Installation limits unavailable"));
+    });
+    const result = await handle(
+      { type: "GET_LIMITS", account_epoch: "epoch-a", source_window_id: 21 },
+      sender,
+    );
+    expect(limits).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      expect.objectContaining({ allowPaid: true, accountEpoch: "epoch-a" }),
+    );
+    expect(assertAccountEpoch).toHaveBeenCalledTimes(2);
+    if (changed)
+      expect(result).toMatchObject({
+        type: "LIMITS_ERROR",
+        error: { kind: "error", message: "Account changed" },
+      });
+    else
+      expect(result).toMatchObject({
+        type: "LIMITS_ERROR",
+        error: { kind: "api", status: 429, verified_paid_absence: true },
+      });
   },
 );
 it.each(["PAID_HISTORY", "PAID_REOPEN"])(

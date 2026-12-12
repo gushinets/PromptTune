@@ -1,5 +1,6 @@
 import {
   ApiError,
+  PortalSessionReplacedError,
   requiresPackageRecheck,
   markPackageRecheckRequired,
   hasVerifiedPaidAbsence,
@@ -20,6 +21,7 @@ export type BackgroundErrorResponse = {
         verified_paid_absence?: true;
       }
     | { kind: "aborted" }
+    | { kind: "session-replaced" }
     | {
         kind: "error";
         name: string;
@@ -34,6 +36,8 @@ export function serializeBackgroundError(
   error: unknown,
   type: BackgroundErrorResponse["type"] = "IMPROVE_ERROR",
 ): BackgroundErrorResponse {
+  if (error instanceof PortalSessionReplacedError)
+    return { type, error: { kind: "session-replaced" } };
   if (error instanceof ApiError) {
     return {
       type,
@@ -78,6 +82,7 @@ export function throwIfBackgroundFailed(response: unknown): void {
     throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
   }
   if (error.kind === "aborted") throw new DOMException("Aborted", "AbortError");
+  if (error.kind === "session-replaced") throw new PortalSessionReplacedError();
   const restored = new Error(error.message);
   restored.name = error.name;
   if (error.verified_paid_absence === true) markVerifiedPaidAbsence(restored);

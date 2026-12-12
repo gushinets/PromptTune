@@ -284,7 +284,11 @@ export const apiClient = {
 
   async limits(
     installation_id: string,
-    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
+    options: {
+      allowPaid?: boolean;
+      accountEpoch?: string;
+      beforeInstallation?: () => Promise<void>;
+    } = {},
   ): Promise<RateLimitInfo> {
     if (BACKEND_MODE !== "fastapi") {
       return Promise.resolve({
@@ -299,15 +303,19 @@ export const apiClient = {
     const paid =
       options.allowPaid === false
         ? null
-        : await paidImprovements.limits(undefined, (status) => {
+        : await paidImprovements.limits(options.accountEpoch, (status) => {
             paidStatus = status;
           });
     if (paid) return paid;
-    await options.beforeInstallation?.();
-    return withPaidFallback(
-      await get<RateLimitInfo>("/v1/limits", { installation_id }),
-      paidStatus,
-    );
+    try {
+      await options.beforeInstallation?.();
+      return withPaidFallback(
+        await get<RateLimitInfo>("/v1/limits", { installation_id }),
+        paidStatus,
+      );
+    } catch (error) {
+      throw paidStatus === "absent" ? markVerifiedPaidAbsence(error) : error;
+    }
   },
 
   requestEmailBonus(installation_id: string, email: string): Promise<{ sent: boolean }> {

@@ -38,7 +38,9 @@ import {
   requiresPackageRecheck,
   hasVerifiedPaidAbsence,
   requiresAccountRecheck,
+  PortalSessionReplacedError,
 } from "@shared/api-error";
+import { assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import { throwIfBackgroundFailed } from "@shared/background-error";
 import {
   canOfferInstallationEmailBonus,
@@ -140,6 +142,7 @@ export type ViewMode = "popup" | "sidepanel";
 export interface ErrorInfo {
   type: "rate-limit" | "network" | "auth" | "paid-access" | "generic";
   message: string;
+  retryImprove?: true;
 }
 
 const APP_ICON_SRC = browser.runtime.getURL("icon-32.png");
@@ -375,8 +378,12 @@ function OptimizerApp({
   }));
   const [limitsLoaded, setLimitsLoaded] = useState(Boolean(initialQuotaSnapshot));
   const [limitsUnavailable, setLimitsUnavailable] = useState(false);
-  const [packageLookupUnavailable, setPackageLookupUnavailable] = useState(false);
-  const [quotaLookupPending, setQuotaLookupPending] = useState(false);
+  const [packageLookup, setPackageLookup] = useState<"checked" | "unavailable" | "absence-only">(
+    "checked",
+  );
+  const packageLookupUnavailable = packageLookup === "unavailable";
+  const [pendingQuotaLookup, setPendingQuotaLookup] = useState<LimitsLookupMode | null>(null);
+  const quotaLookupPending = pendingQuotaLookup !== null;
   const [installationQuotaAdvisory, setInstallationQuotaAdvisory] = useState(false);
   const quotaStateRevision = useRef(0);
   const paidQuotaRevision = useRef({ quota: 0, package: 0 });
@@ -393,7 +400,7 @@ function OptimizerApp({
     if (activeQuotaLookup.current?.mode !== "installation") quotaMutationVersion.current++;
     quotaStateRevision.current++;
     packageObservationRevision.current++;
-    setPackageLookupUnavailable(true);
+    setPackageLookup("unavailable");
   }, []);
   const [libraryCount, setLibraryCount] = useState(0);
   const [showTooltip, setShowTooltip] = useState(false);
@@ -405,7 +412,7 @@ function OptimizerApp({
       mode === "installation" ? (offer ?? previousOffer ?? (() => false)) : previousOffer;
     activeQuotaLookup.current = { mode, installationOffer };
     const isLatest = () => request === quotaRefreshRequest.current;
-    setQuotaLookupPending(true);
+    setPendingQuotaLookup(mode);
     return {
       isLatest,
       isCurrent: () => isLatest() && version === quotaMutationVersion.current,
@@ -413,7 +420,7 @@ function OptimizerApp({
       finish: () => {
         if (isLatest()) {
           activeQuotaLookup.current = null;
-          setQuotaLookupPending(false);
+          setPendingQuotaLookup(null);
         }
       },
     };
@@ -429,7 +436,7 @@ function OptimizerApp({
     // Fence paid proof without discarding an independent installation read in flight.
     packageObservationRevision.current++;
     quotaStateRevision.current++;
-    setPackageLookupUnavailable(true);
+    setPackageLookup("unavailable");
     const current = quotaSnapshot.current;
     if (knownAccount || current?.quota_source === "paid" || current?.paid_access_status)
       setInstallationQuotaAdvisory(true);
@@ -705,7 +712,7 @@ function OptimizerApp({
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
       setQuotaInfo(info);
       setLimitsUnavailable(false);
-      if (!installationOnly) setPackageLookupUnavailable(false);
+      if (!installationOnly) setPackageLookup("checked");
       if (!installationOnly || replacesUnavailablePaid)
         setInstallationQuotaAdvisory(replacesUnavailablePaid);
       setLimitsLoaded(true);
@@ -739,21 +746,52 @@ function OptimizerApp({
         shouldOffer,
       );
       const packageRevision = packageObservationRevision.current;
-      let accepted = false;
-      try {
-        const reply = await sendViewMessage({
-          type: "GET_LIMITS",
-          ...(accountEpoch === undefined ? {} : { account_epoch: accountEpoch }),
-          ...(mode === "installation" ? { installation_only: true } : {}),
-        });
-        if (!isActive() || !isCurrent()) return null;
-        quotaObservedRequest.current = quotaRefreshRequest.current;
+      const currentRead = () => isActive() && isCurrent();
+      const samePackageObservation = () => packageRevision === packageObservationRevision.current;
+      const readQuota = async (beforeDispatch?: () => boolean) => {
+        const reply = await sendViewMessage(
+          {
+            type: "GET_LIMITS",
+            ...(accountEpoch === undefined ? {} : { account_epoch: accountEpoch }),
+            ...(mode === "installation" ? { installation_only: true } : {}),
+          },
+          beforeDispatch,
+        );
+        if (!currentRead()) return null;
         const info = extractRateLimitResponse(reply);
         if (!info) throw new Error(t.tooltipUnavailable);
+        return info;
+      };
+      let accepted = false;
+      try {
+        let info: RateLimitInfo | null;
+        try {
+          info = await readQuota();
+        } catch (error) {
+          if (!(error instanceof PortalSessionReplacedError)) throw error;
+          const canRetry = () =>
+            mode !== "installation" &&
+            currentRead() &&
+            samePackageObservation() &&
+            !accountQuotaRecoveryNeeded.current;
+          if (!canRetry()) return null;
+          if (accountEpoch !== undefined) {
+            try {
+              await withPortalAccountLock(() => assertAccountEpoch(accountEpoch));
+            } catch {
+              return null;
+            }
+          }
+          if (!canRetry()) return null;
+          // Keep the original request's ownership and any carried installation read.
+          info = await readQuota(canRetry);
+        }
+        if (!info || !currentRead()) return null;
+        quotaObservedRequest.current = quotaRefreshRequest.current;
         if (
           info.quota_source === "paid" &&
           (mode === "installation" ||
-            packageRevision !== packageObservationRevision.current ||
+            !samePackageObservation() ||
             accountQuotaRecoveryNeeded.current)
         ) {
           if (mode !== "installation" && accountQuotaRecoveryNeeded.current)
@@ -771,12 +809,32 @@ function OptimizerApp({
         accepted = true;
         return info;
       } catch (error) {
-        if (!isActive() || !isCurrent()) return null;
+        if (!currentRead() || (error instanceof DOMException && error.name === "AbortError"))
+          return null;
+        if (error instanceof PortalSessionReplacedError && !samePackageObservation()) return null;
         quotaObservedRequest.current = quotaRefreshRequest.current;
         const current = quotaSnapshot.current;
         if (mode === "installation") {
           if (!preserveInstallation || !current || current.quota_source === "paid")
             setLimitsUnavailable(true);
+        } else if (hasVerifiedPaidAbsence(error)) {
+          if (!samePackageObservation() || accountQuotaRecoveryNeeded.current) return null;
+          packageObservationRevision.current++;
+          quotaStateRevision.current++;
+          setPackageLookup("absence-only");
+          setInstallationQuotaAdvisory(false);
+          if (current?.quota_source === "paid") {
+            quotaSnapshot.current = null;
+            setQuotaInfo(null);
+            setLimitsLoaded(false);
+          }
+          if (!preserveInstallation || !current || current.quota_source === "paid")
+            setLimitsUnavailable(true);
+          const refusal = pendingPaidRefusal.current;
+          if (refusal) {
+            pendingPaidRefusal.current = null;
+            setError((currentError) => (currentError === refusal ? null : currentError));
+          }
         } else if (requiresAccountRecheck(error)) {
           // A healthy auth reply earns one full retry. A second 401 stops the
           // automatic chain and leaves explicit recovery available.
@@ -1610,7 +1668,11 @@ function OptimizerApp({
   ]);
 
   // ── Derived state ────────────────────────────────────────────────────────────
-  const isExhausted = BACKEND_MODE === "fastapi" && limitsLoaded ? rateLimit.remaining <= 0 : false;
+  const isExhausted =
+    BACKEND_MODE === "fastapi" &&
+    limitsLoaded &&
+    !(packageLookup === "absence-only" && limitsUnavailable) &&
+    rateLimit.remaining <= 0;
   const recoveryInputKey = JSON.stringify([original.trim(), audienceMode, goal]);
   const [recoverablePaidInput, setRecoverablePaidInput] = useState<string | null>(null);
   const canRecoverPaid = recoverablePaidInput === recoveryInputKey;
@@ -1709,6 +1771,8 @@ function OptimizerApp({
   // ── Error mapping ────────────────────────────────────────────────────────────
   const mapErrorToToast = useCallback(
     (err: unknown): ErrorInfo => {
+      if (err instanceof PortalSessionReplacedError)
+        return { type: "generic", message: t.errorSessionReplaced };
       if (err instanceof ApiError && err.status >= 500 && err.status < 600) {
         return { type: "generic", message: t.errorServiceUnavailable };
       }
@@ -1992,6 +2056,12 @@ function OptimizerApp({
       if (activeRequestRef.current !== requestKey) return;
       if ((err instanceof Error || err instanceof DOMException) && err.name === "AbortError")
         return;
+      if (err instanceof PortalSessionReplacedError) {
+        setError({ ...mapErrorToToast(err), retryImprove: true });
+        if (submitted && submittedPackageObservation === packageObservationRevision.current)
+          recoverQuota();
+        return;
+      }
       const conflictingPaidAbsence =
         hasVerifiedPaidAbsence(err) &&
         quotaSnapshot.current?.quota_source === "paid" &&
@@ -2399,7 +2469,11 @@ function OptimizerApp({
         onStatusAvailable={handleAccountStatusAvailable}
         sessionRecheckPending={accountQuotaRecoveryNeeded.current}
         quotaUnavailable={packageLookupUnavailable}
-        quotaLookupPending={quotaLookupPending}
+        verifiedPackageAbsence={packageLookup === "absence-only"}
+        quotaLookupPending={
+          quotaLookupPending &&
+          (packageLookup !== "absence-only" || pendingQuotaLookup !== "installation")
+        }
         onRetryQuota={() => recoverQuota()}
         onOpenPaidIntent={() => {
           pendingLaunchEmailOffer.current = false;
@@ -2518,7 +2592,8 @@ function OptimizerApp({
             error={error}
             onDismiss={handleDismissError}
             onRetry={
-              activeTab === "improve" && (error.type === "network" || error.type === "paid-access")
+              activeTab === "improve" &&
+              (error.retryImprove || error.type === "network" || error.type === "paid-access")
                 ? handleImprove
                 : undefined
             }

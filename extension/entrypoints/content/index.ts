@@ -5,7 +5,8 @@ import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
 import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response-utils";
 import { ApiError } from "@shared/api-client";
-import { getPaidAccessMessage } from "@shared/paid-access-message";
+import { PortalSessionReplacedError } from "@shared/api-error";
+import { getPaidAccessMessage, getSessionReplacedMessage } from "@shared/paid-access-message";
 import { acknowledgePaidResult } from "@shared/paid-result";
 import { getResultQuotaSource } from "@shared/result-quota-source";
 import { throwIfBackgroundFailed, backgroundAccountEpoch } from "@shared/background-error";
@@ -153,6 +154,15 @@ export default defineContentScript({
             });
             throwIfBackgroundFailed(response);
           } catch (error) {
+            if (error instanceof PortalSessionReplacedError) {
+              try {
+                await assertContentAccountEpoch(submittedEpoch);
+              } catch {
+                return;
+              }
+              if (canInsertIntoField(field)) alert(getSessionReplacedMessage());
+              return;
+            }
             if (
               error instanceof ApiError &&
               error.status === 403 &&

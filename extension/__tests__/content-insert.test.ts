@@ -166,6 +166,33 @@ it("shows a quota outcome for paid exhaustion instead of silently abandoning the
   });
 });
 
+it.each([false, true])(
+  "a refreshed hotkey session keeps the prompt and avoids replay (changed account=%s)",
+  async (changed) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "original prompt";
+    document.body.append(field);
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => undefined);
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return { type: "IMPROVE_ERROR", error: { kind: "session-replaced" } };
+      if (msg.type === "ASSERT_ACCOUNT_EPOCH") return { ok: !changed };
+      return { ok: true };
+    });
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    const messages = vi
+      .mocked(browser.runtime.sendMessage)
+      .mock.calls.map(([raw]) => (raw as Message).type);
+    expect(messages).toEqual(["GET_ACCOUNT_EPOCH", "IMPROVE_REQUEST", "ASSERT_ACCOUNT_EPOCH"]);
+    expect(field.value).toBe("original prompt");
+    if (changed) expect(alert).not.toHaveBeenCalled();
+    else expect(alert).toHaveBeenCalledExactlyOnceWith(en.errorSessionReplaced);
+  },
+);
+
 it.each(["textarea", "input"])(
   "updates a React-controlled %s and survives re-render",
   async (tag) => {

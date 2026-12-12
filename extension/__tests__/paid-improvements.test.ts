@@ -2,7 +2,13 @@ import { beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { AUTH_EPOCH_KEY, AUTH_OWNER_KEY, AUTH_SESSION_KEY } from "@shared/portal-session";
 import { apiClient } from "@shared/api-client";
-import { ApiError, requiresAccountRecheck, requiresPackageRecheck } from "@shared/api-error";
+import {
+  ApiError,
+  hasVerifiedPaidAbsence,
+  PortalSessionReplacedError,
+  requiresAccountRecheck,
+  requiresPackageRecheck,
+} from "@shared/api-error";
 import { paidImprovements } from "@shared/paid-improvements";
 import { createPortPair } from "./port-mock";
 import { serializeBackgroundError, throwIfBackgroundFailed } from "@shared/background-error";
@@ -856,7 +862,7 @@ it.each(["new token", "new account"] as const)(
     );
     const error = await paidImprovements.history("epoch-a").catch((error: unknown) => error);
     expect(serializeBackgroundError(error).error.kind).toBe(
-      change === "new token" ? "aborted" : "error",
+      change === "new token" ? "session-replaced" : "error",
     );
     expect(requiresAccountRecheck(error)).toBe(false);
   },
@@ -889,8 +895,61 @@ it.each([false, true])(
         "epoch-a",
       )
       .catch((error: unknown) => error);
-    expect(serializeBackgroundError(error).error.kind).toBe(replaced ? "aborted" : "api");
+    expect(serializeBackgroundError(error).error.kind).toBe(replaced ? "session-replaced" : "api");
     expect(requiresAccountRecheck(error)).toBe(!replaced);
+  },
+);
+
+it.each(["access check", "paid submission"])(
+  "returns a retryable session outcome from a rejected %s and keeps any original recovery key",
+  async (stage) => {
+    let replaced = false;
+    const submissions: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+        if (path === "/v1/paid-limits")
+          return reply({
+            quota_source: "paid",
+            per_minute_remaining: 1,
+            per_minute_total: 1,
+            per_day_remaining: 0,
+            per_day_total: 1,
+          });
+        if (path === "/v1/paid-improvements")
+          submissions.push(JSON.parse(init?.body as string).idempotency_key);
+        const failingPath = stage === "access check" ? "/v1/paid-access" : "/v1/paid-improvements";
+        if (path === failingPath && !replaced) {
+          expect(init?.headers).toMatchObject({ Authorization: "Bearer token-a" });
+          replaced = true;
+          session[AUTH_SESSION_KEY] = {
+            ...(session[AUTH_SESSION_KEY] as object),
+            session_token: "replacement",
+          };
+          return reply({ detail: "Old session expired" }, 401);
+        }
+        expect(init?.headers).toMatchObject({
+          Authorization: replaced ? "Bearer replacement" : "Bearer token-a",
+        });
+        if (path === "/v1/paid-access") return reply({ allowance_id: "package-one" });
+        if (path === "/v1/paid-improvements") return reply(operation(submissions.at(-1)!));
+        throw new Error(`Unexpected call ${path}`);
+      }),
+    );
+    const error = await apiClient
+      .improve(req, undefined, "epoch-a")
+      .catch((error: unknown) => error);
+    const wire = serializeBackgroundError(error);
+    expect(wire.error.kind).toBe("session-replaced");
+    expect(() => throwIfBackgroundFailed(wire)).toThrow(PortalSessionReplacedError);
+    expect(requiresPackageRecheck(error)).toBe(false);
+    expect(submissions).toHaveLength(stage === "access check" ? 0 : 1);
+    const recovered = await apiClient.improve(req, undefined, "epoch-a");
+    expect(recovered.improved_text).toBe("paid result");
+    expect(submissions).toHaveLength(stage === "access check" ? 1 : 2);
+    expect(new Set(submissions).size).toBe(1);
   },
 );
 
@@ -2074,6 +2133,43 @@ it("does not claim package absence when paid lookup is bypassed", async () => {
     "/v1/paid-limits",
   );
 });
+
+it.each([
+  { outcome: "rate limited", marker: "paid_access_denied", expected: true },
+  { outcome: "offline", marker: "paid_access_denied", expected: true },
+  { outcome: "registration failed", marker: "paid_access_denied", expected: true },
+  { outcome: "disabled paid lookup", marker: "paid_access_disabled", expected: false },
+  { outcome: "canceled", marker: "paid_access_denied", expected: false },
+])(
+  "separates package authority from installation counters when $outcome",
+  async ({ outcome, marker, expected }) => {
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (new URL(url).pathname === "/v1/paid-limits") {
+        expect(init?.headers).toMatchObject({ Authorization: "Bearer token-a" });
+        return reply({ detail: { code: marker } }, marker === "paid_access_denied" ? 403 : 503);
+      }
+      if (outcome === "offline") throw new TypeError("Failed to fetch");
+      if (outcome === "canceled") throw new DOMException("Aborted", "AbortError");
+      return reply({ detail: "Too many requests" }, 429);
+    });
+    vi.stubGlobal("fetch", fetch);
+    const beforeInstallation = vi.fn(async () => {
+      if (outcome === "registration failed") throw new Error("Saving installation failed");
+    });
+    const error = await apiClient
+      .limits("device", { accountEpoch: "epoch-a", beforeInstallation })
+      .catch((error: unknown) => error);
+    expect(hasVerifiedPaidAbsence(error)).toBe(expected);
+    const serialized = serializeBackgroundError(error, "LIMITS_ERROR");
+    try {
+      throwIfBackgroundFailed(serialized);
+    } catch (restored) {
+      expect(hasVerifiedPaidAbsence(restored)).toBe(expected);
+    }
+    expect(beforeInstallation).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledTimes(outcome === "registration failed" ? 1 : 2);
+  },
+);
 
 it.each([502, 429])(
   "attributes a proven terminal paid failure to paid analytics without marking a quota refusal (%s)",

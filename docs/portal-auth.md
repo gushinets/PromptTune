@@ -1129,6 +1129,15 @@ independent limits request or its response is discarded, the editor tries the
 independent read again. Package failures leave standalone installation reads
 running and do not clear their counters.
 
+A 401 for a replaced token in the same account earns one immediate limits
+retry while the request is current. For Improve, the extension offers a manual
+retry and keeps any saved operation key. Account changes and explicit
+cancellation end the original request.
+
+Confirmed package absence survives an installation limits or registration
+failure. Checkout still requires a valid account and purchase context. Free
+counters remain unavailable until an installation read succeeds.
+
 An authenticated 401 from paid history or reopening a result also invalidates
 the current account check and cancels pending checkout in that view. It still
 applies when the history list was closed after dispatch. The extension requires

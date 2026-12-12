@@ -18,12 +18,27 @@ export class ApiError extends Error {
   }
 }
 
+export class PortalSessionReplacedError extends Error {
+  constructor() {
+    super("Account session changed");
+    this.name = "PortalSessionReplacedError";
+  }
+}
+
 const packageRecheckFailures = new WeakSet<object>();
+
+function canObservePackage(error: unknown): error is object {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    !(error instanceof PortalSessionReplacedError) &&
+    !("name" in error && error.name === "AbortError")
+  );
+}
 
 /** Require fresh package proof without changing the failure's class or HTTP classification. */
 export function markPackageRecheckRequired<T>(error: T): T {
-  if (error && typeof error === "object" && !("name" in error && error.name === "AbortError"))
-    packageRecheckFailures.add(error);
+  if (canObservePackage(error)) packageRecheckFailures.add(error);
   return error;
 }
 
@@ -35,8 +50,7 @@ const verifiedPaidAbsenceFailures = new WeakSet<object>();
 
 /** Retain the successful authority observation without reclassifying the installation failure. */
 export function markVerifiedPaidAbsence<T>(error: T): T {
-  if (error && typeof error === "object" && !("name" in error && error.name === "AbortError"))
-    verifiedPaidAbsenceFailures.add(error);
+  if (canObservePackage(error)) verifiedPaidAbsenceFailures.add(error);
   return error;
 }
 

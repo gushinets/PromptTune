@@ -1042,9 +1042,9 @@ export default defineBackground(() => {
         return apiClient.confirmEmailBonus(installationId, msg.code);
       }
       case "GET_LIMITS": {
+        const epoch = msg.account_epoch;
         try {
           await preparePortalView();
-          const epoch = msg.account_epoch;
           if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
           const allowPaid =
             msg.installation_only !== true && (await allowsPaidWork(sender, msg.source_window_id));
@@ -1052,6 +1052,7 @@ export default defineBackground(() => {
           const installationId = await getInstallationId();
           const rate_limit = await apiClient.limits(installationId, {
             allowPaid,
+            ...(epoch === undefined ? {} : { accountEpoch: epoch }),
             ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
           });
           if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
@@ -1065,6 +1066,15 @@ export default defineBackground(() => {
             },
           };
         } catch (error) {
+          // Failed installation counters can carry paid proof, so errors must
+          // pass the same account boundary as successful replies.
+          if (epoch !== undefined) {
+            try {
+              await withPortalAccountLock(() => assertAccountEpoch(epoch));
+            } catch (accountError) {
+              return serializeBackgroundError(accountError, "LIMITS_ERROR");
+            }
+          }
           return serializeBackgroundError(error, "LIMITS_ERROR");
         }
       }
