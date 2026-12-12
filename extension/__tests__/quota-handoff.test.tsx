@@ -6,6 +6,7 @@ import { AccountBoundary } from "@shared/account-boundary";
 import { App } from "../entrypoints/popup/App";
 import { openQuotaWindow } from "../shared/quota-window";
 import { loadSelectionSession } from "../shared/selection";
+import { AUTH_EPOCH_KEY } from "../shared/portal-session";
 import { setPopupSessionDraft } from "../shared/storage";
 import { SidepanelApp } from "../entrypoints/sidepanel/SidepanelApp";
 import {
@@ -57,6 +58,191 @@ afterEach(async () => {
   host.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+async function loadHotkeyQuotaWindow(incognito = false) {
+  await openQuotaWindow("Rejected hotkey prompt", undefined, { id: 42, incognito } as never);
+  const options = vi.mocked(browser.windows.create).mock.calls.at(-1)![0]!;
+  const search = new URL(String(options.url), "https://extension.test").search;
+  window.history.replaceState({}, "", `/popup.html${search}`);
+  return loadSelectionSession(search);
+}
+
+function deferLimits() {
+  const replies: ((value: unknown) => void)[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type } = raw as { type: string };
+    if (type === "AUTH_STATUS") return { enabled: true, signedIn: false, pending: false };
+    if (type === "GET_LIMITS") return new Promise((resolve) => replies.push(resolve));
+    return { ok: true };
+  });
+  return replies;
+}
+
+const exhaustedInstallation = { ...quota, quota_source: "installation" };
+
+it.each(["new draft", "restored guest result", "restored paid result", "private"] as const)(
+  "opens the guest offer after a delayed hotkey refusal lookup with %s",
+  async (launch) => {
+    const restoresResult = launch === "restored guest result" || launch === "restored paid result";
+    if (restoresResult) {
+      await setPopupSessionDraft({
+        draftSessionId: "previous",
+        draftCreatedAt: Date.now(),
+        audienceMode: "ai",
+        optimizer_screen: "result",
+        activeTab: "improve",
+        original: "Previous prompt",
+        improved: "Previous result",
+        changes: [],
+        goal: "general",
+        resultQuotaSource: launch === "restored paid result" ? "paid" : "installation",
+        lastRequestId: "previous",
+        lastRequestContextKey: "ai|general|Previous prompt",
+        lastModel: null,
+        lastLatencyMs: null,
+        attemptN: 1,
+        resultCompletedAt: Date.now(),
+      });
+    }
+    const replies = deferLimits();
+    const session = await loadHotkeyQuotaWindow(launch === "private");
+    expect(session.initialQuota).toBeUndefined();
+    expect(session.initialDraft?.improved).toBe(
+      restoresResult ? "Previous result" : launch === "new draft" ? "" : undefined,
+    );
+    await act(async () => root.render(<App {...session} />));
+    if (restoresResult)
+      expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "Previous result",
+      );
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => replies[0]!({ rate_limit: exhaustedInstallation }));
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain(
+      "Get 50 more improvements?",
+    );
+  },
+);
+
+it.each([false, true])("keeps the launch offer through an auth retry (focus=%s)", async (focus) => {
+  const replies = deferLimits();
+  const session = await loadHotkeyQuotaWindow();
+  await act(async () => root.render(<App {...session} />));
+  await act(async () =>
+    replies[0]!({
+      type: "LIMITS_ERROR",
+      error: { kind: "api", status: 401, detail: "Unauthorized", package_recheck_required: true },
+    }),
+  );
+  expect(replies).toHaveLength(2);
+  if (focus) {
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(replies).toHaveLength(3);
+    await act(async () => replies[1]!({ rate_limit: exhaustedInstallation }));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  }
+  await act(async () => replies.at(-1)!({ rate_limit: exhaustedInstallation }));
+  expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  await act(async () => replies.at(-1)!({ rate_limit: exhaustedInstallation }));
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("keeps the offer on an explicit retry after the launch lookup fails", async () => {
+  const replies = deferLimits();
+  const session = await loadHotkeyQuotaWindow();
+  await act(async () => root.render(<App {...session} />));
+  await act(async () =>
+    replies[0]!({ type: "LIMITS_ERROR", error: { kind: "api", status: 503, detail: "Offline" } }),
+  );
+  const retry = [...host.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Retry limits"),
+  );
+  expect(retry).toBeDefined();
+  await act(async () => retry!.click());
+  expect(replies).toHaveLength(2);
+  await act(async () => replies[1]!({ rate_limit: exhaustedInstallation }));
+  expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+});
+
+it("does not revive a regular hotkey offer when the launch draft belongs to the old account", async () => {
+  const replies = deferLimits();
+  await loadHotkeyQuotaWindow();
+  state[AUTH_EPOCH_KEY] = "new-account";
+  const load = async () => <App {...await loadSelectionSession(window.location.search)} />;
+  await act(async () => root.render(<AccountBoundary load={load} />));
+  await act(async () => replies[0]!({ rate_limit: exhaustedInstallation }));
+  expect(host.textContent).not.toContain("Rejected hotkey prompt");
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it.each(
+  [
+    { outcome: "available", first: { remaining: 1, per_day_remaining: 1 } },
+    { outcome: "reserved", first: { pending_improvements: 1, exhausted: false } },
+    { outcome: "temporarily unavailable capacity", first: { exhausted: false } },
+    { outcome: "claimed bonus", first: { bonus_claimed: true } },
+    { outcome: "paid exhaustion", first: { quota_source: "paid" } },
+  ].flatMap((entry) => [false, true].map((incognito) => ({ ...entry, incognito }))),
+)(
+  "does not open a launch offer after first observing $outcome (private=$incognito)",
+  async ({ first, incognito }) => {
+    const replies = deferLimits();
+    const session = await loadHotkeyQuotaWindow(incognito);
+    await act(async () => root.render(<App {...session} />));
+    await act(async () => replies[0]!({ rate_limit: { ...exhaustedInstallation, ...first } }));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => replies[1]!({ rate_limit: exhaustedInstallation }));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  },
+);
+
+it("retires the launch offer once the user edits the restored prompt", async () => {
+  const replies = deferLimits();
+  const session = await loadHotkeyQuotaWindow();
+  await act(async () => root.render(<App {...session} />));
+  await act(async () => {
+    const prompt = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+      prompt,
+      "New user prompt",
+    );
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => replies[0]!({ rate_limit: exhaustedInstallation }));
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(host.querySelector(".btn-upgrade")).not.toBeNull();
+});
+
+it("keeps a late launch snapshot silent after a new paid Improve starts", async () => {
+  const replies = deferLimits();
+  const respond = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    if ((raw as { type: string }).type === "IMPROVE_REQUEST")
+      return {
+        request_id: "new-paid-result",
+        improved_text: "New paid result",
+        paid_receipt: {
+          journal_key: "journal",
+          idempotency_key: "key",
+          operation_id: "new-paid-result",
+        },
+      };
+    return respond(raw);
+  });
+  const session = await loadHotkeyQuotaWindow();
+  await act(async () => root.render(<App {...session} />));
+  await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+  expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+    "New paid result",
+  );
+  expect(replies).toHaveLength(2);
+  await act(async () => replies[0]!({ rate_limit: exhaustedInstallation }));
+  await act(async () => replies[1]!({ rate_limit: exhaustedInstallation }));
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(host.querySelector(".btn-upgrade")).not.toBeNull();
 });
 
 it.each(
@@ -447,12 +633,19 @@ it.each(
   },
 );
 
-it.each(["account-a", "account-b"])(
-  "keeps quota handoff custody when opened by %s",
-  async (currentEpoch) => {
+it.each(
+  ["account-a", "account-b"].flatMap((currentEpoch) =>
+    [false, true].map((online) => ({ currentEpoch, online })),
+  ),
+)(
+  "keeps quota handoff custody when opened by $currentEpoch (online=$online)",
+  async ({ currentEpoch, online }) => {
     state.portal_auth_epoch = "account-a";
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
-      if ((message as { type?: string }).type === "GET_LIMITS") throw new Error("offline");
+      if ((message as { type?: string }).type === "GET_LIMITS") {
+        if (online) return { rate_limit: exhaustedInstallation };
+        throw new Error("offline");
+      }
       return { ok: true };
     });
     await openQuotaWindow(
@@ -481,7 +674,14 @@ it.each(["account-a", "account-b"])(
       );
     } else {
       expect(host.querySelector('[role="dialog"]')).toBeNull();
-      expect(host.textContent).not.toContain("Get 50 more improvements?");
+      const manualOffer = host.querySelector<HTMLButtonElement>(".btn-upgrade");
+      if (online) {
+        expect(manualOffer).not.toBeNull();
+        await act(async () => manualOffer!.click());
+        expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+      } else {
+        expect(manualOffer).toBeNull();
+      }
     }
   },
 );

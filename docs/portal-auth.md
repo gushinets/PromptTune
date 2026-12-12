@@ -1140,3 +1140,9 @@ Refreshes triggered by paid results and refusals do not open the email dialog.
 The same applies when a paid hotkey action opens the quota window. A guest offer
 from an interrupted lookup can resume if its original installation action is
 still current.
+
+An unseeded guest hotkey window waits for the first usable limits response,
+including on retry. Restoring a draft leaves the launch offer pending. Editing
+the prompt, starting a new action, or engaging the bonus form retires it. A
+quota handoff rejected after an account switch cannot trigger an automatic
+offer.

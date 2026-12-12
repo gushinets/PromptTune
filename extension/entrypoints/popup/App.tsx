@@ -41,6 +41,7 @@ import {
 } from "@shared/api-error";
 import { throwIfBackgroundFailed } from "@shared/background-error";
 import {
+  canOfferInstallationEmailBonus,
   describeUnexpectedBackgroundResponse,
   extractImproveResponse,
   extractRateLimitResponse,
@@ -183,6 +184,8 @@ interface AppProps {
 export function App(props: AppProps) {
   const epoch = useAccountEpoch();
   const paidQuotaLaunch = new URLSearchParams(window.location.search).get("paidQuota") === "1";
+  const staleQuotaHandoff =
+    epoch !== undefined && props.initialQuota && (props.initialQuotaAccountEpoch ?? "") !== epoch;
   if (
     epoch !== undefined &&
     ((props.initialDraft && (props.initialDraft.accountEpoch ?? "") !== epoch) ||
@@ -195,11 +198,7 @@ export function App(props: AppProps) {
       initialQuota: undefined,
     };
   }
-  if (
-    epoch !== undefined &&
-    props.initialQuota &&
-    (props.initialQuotaAccountEpoch ?? "") !== epoch
-  ) {
+  if (staleQuotaHandoff) {
     props = { ...props, initialQuota: undefined, initialQuotaAccountEpoch: undefined };
   }
   if (props.quotaOnly)
@@ -207,7 +206,7 @@ export function App(props: AppProps) {
       <QuotaOnlyWindow
         initialQuota={props.initialQuota}
         returnTarget={props.quotaReturnTarget}
-        offerOnLaunch={!paidQuotaLaunch}
+        offerOnLaunch={!paidQuotaLaunch && !staleQuotaHandoff}
       />
     );
   return <OptimizerApp {...props} paidQuotaLaunch={paidQuotaLaunch} />;
@@ -440,16 +439,18 @@ function OptimizerApp({
     handleAccountStatusUnavailable(true);
     requestAccountStatusRefresh();
   }, [handleAccountStatusUnavailable, requestAccountStatusRefresh]);
+  // An unseeded hotkey offer belongs to this launch, independently of draft restoration.
+  const pendingLaunchEmailOffer = useRef(
+    !paidQuotaLaunch &&
+      !selectionLaunchFailed &&
+      !initialQuotaSnapshot &&
+      new URLSearchParams(window.location.search).get("quota") === "1",
+  );
   const [showEmailBonus, setShowEmailBonus] = useState(
     () =>
       BACKEND_MODE === "fastapi" &&
       !paidQuotaLaunch &&
-      Boolean(
-        initialQuotaSnapshot &&
-        initialQuotaSnapshot.quota_source !== "paid" &&
-        isPeriodQuotaExhausted(initialQuotaSnapshot) &&
-        !initialQuotaSnapshot.bonus_claimed,
-      ),
+      Boolean(initialQuotaSnapshot && canOfferInstallationEmailBonus(initialQuotaSnapshot)),
   );
   const automaticEmailChallenge = useRef(showEmailBonus ? (initialQuotaSnapshot ?? null) : null);
   // Resumed or engaged challenges survive routine allowance refreshes. An
@@ -477,6 +478,7 @@ function OptimizerApp({
       if (request <= acceptedRequest) failedEmailSends.current.delete(request);
   }, []);
   const engageEmailBonus = (stage?: "email" | "code") => {
+    pendingLaunchEmailOffer.current = false;
     automaticEmailChallenge.current = null;
     const editor = (explicitEmailBonus.current ??= {
       challenge: quotaSnapshot.current,
@@ -493,6 +495,7 @@ function OptimizerApp({
     setShowEmailBonus(true);
   };
   const closeEmailBonus = useCallback(() => {
+    pendingLaunchEmailOffer.current = false;
     explicitEmailBonus.current = null;
     automaticEmailChallenge.current = null;
     setShowEmailBonus(false);
@@ -712,9 +715,7 @@ function OptimizerApp({
         BACKEND_MODE === "fastapi" &&
         offer &&
         !retiredEmailForm &&
-        info.quota_source !== "paid" &&
-        isPeriodQuotaExhausted(info) &&
-        !info.bonus_claimed
+        canOfferInstallationEmailBonus(info)
       ) {
         if (!explicitEmailBonus.current) automaticEmailChallenge.current = info;
         setShowEmailBonus(true);
@@ -761,9 +762,12 @@ function OptimizerApp({
             setInstallationQuotaAdvisory(true);
           return null;
         }
+        // Consume the launch offer on the first accepted lookup, including retries.
+        const offerOnLaunch = pendingLaunchEmailOffer.current;
+        pendingLaunchEmailOffer.current = false;
         applyQuota(
           info,
-          (shouldOffer ?? installationOffer)?.() === true,
+          offerOnLaunch || (shouldOffer ?? installationOffer)?.() === true,
           mode === "installation" ? "installation-lookup" : "lookup",
         );
         accepted = true;
@@ -1501,22 +1505,11 @@ function OptimizerApp({
   useEffect(() => {
     if (BACKEND_MODE !== "fastapi") return;
     let active = true;
-    let initial = !initialQuotaSnapshot;
-    const launchResultRevision = resultRevision.current;
-    const isQuotaOfferLaunch =
-      !paidQuotaLaunch && new URLSearchParams(window.location.search).get("quota") === "1";
-    const canOfferOnLaunch = () =>
-      isQuotaOfferLaunch && initial && resultRevision.current === launchResultRevision;
     const refresh = () => {
       void runLimitsLookup({
         isActive: () => active,
-        offer: canOfferOnLaunch() ? canOfferOnLaunch : false,
         mode: accountQuotaRecoveryNeeded.current ? "installation" : "full",
-      })
-        .then((info) => {
-          if (info) initial = false;
-        })
-        .catch(() => undefined);
+      }).catch(() => undefined);
     };
     refresh();
     window.addEventListener("focus", refresh);
@@ -1527,7 +1520,7 @@ function OptimizerApp({
       clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [runLimitsLookup, initialQuotaSnapshot, paidQuotaLaunch]);
+  }, [runLimitsLookup]);
 
   useEffect(() => {
     const className = viewMode === "sidepanel" ? "sidepanel-body" : "popup-body";
@@ -1802,6 +1795,7 @@ function OptimizerApp({
 
     draftRevision.current++;
     resultRevision.current++;
+    pendingLaunchEmailOffer.current = false;
     const requestKey = crypto.randomUUID();
     activeRequestRef.current = requestKey;
     setProcessingContext({ mode: audienceMode, goal });
@@ -2150,6 +2144,7 @@ function OptimizerApp({
     if (layoutTransitionRef.current) return;
     draftRevision.current++;
     resultRevision.current++;
+    pendingLaunchEmailOffer.current = false;
     setSaveOnEditOnly(false);
     // New in the side panel follows the active tab; a standalone window keeps its launch target.
     setSourceTabId(undefined);
@@ -2261,6 +2256,7 @@ function OptimizerApp({
     if (layoutTransitionRef.current) return;
     setSaveOnEditOnly(false);
     draftRevision.current++;
+    pendingLaunchEmailOffer.current = false;
     setGoalIsUserSelected(true);
     setGoal(nextGoal);
   }, []);
@@ -2270,6 +2266,7 @@ function OptimizerApp({
       if (layoutTransitionRef.current || mode === audienceMode) return;
       draftRevision.current++;
       resultRevision.current++;
+      pendingLaunchEmailOffer.current = false;
       setSaveOnEditOnly(false);
       setGoalIsUserSelected(false);
       setAudienceModeState(mode);
@@ -2407,6 +2404,7 @@ function OptimizerApp({
         quotaLookupPending={quotaLookupPending}
         onRetryQuota={() => recoverQuota()}
         onOpenPaidIntent={() => {
+          pendingLaunchEmailOffer.current = false;
           const revision = ++draftRevision.current;
           return () => revision === draftRevision.current;
         }}
@@ -2586,6 +2584,7 @@ function OptimizerApp({
                     if (layoutTransitionRef.current) return;
                     setSaveOnEditOnly(false);
                     draftRevision.current++;
+                    pendingLaunchEmailOffer.current = false;
                     setOriginal(text);
                     setEditingOriginal(true);
                     if (error?.message === t.errorInputTooLong(promptInputMaxChars)) setError(null);
