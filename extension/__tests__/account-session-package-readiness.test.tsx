@@ -60,6 +60,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 it.each(
@@ -182,5 +183,163 @@ it.each(
     await act(async () => window.dispatchEvent(new Event("focus")));
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
     expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [false, true].flatMap((hasInstallation) =>
+      (["paid", "installation"] as const).flatMap((staleSource) =>
+        [false, true].map((recheckFails) => ({
+          viewMode,
+          hasInstallation,
+          staleSource,
+          recheckFails,
+        })),
+      ),
+    ),
+  ),
+)(
+  "rechecks package after auth recovery in $viewMode (saved=$hasInstallation, stale=$staleSource, failure=$recheckFails)",
+  async ({ viewMode, hasInstallation, staleSource, recheckFails }) => {
+    vi.useFakeTimers();
+    const guestQuota = { ...installation, remaining: 47, per_day_remaining: 47 };
+    const purchased = {
+      ...paid,
+      remaining: 100,
+      total: 100,
+      per_day_remaining: 100,
+      per_day_total: 100,
+    };
+    let failStatus = !hasInstallation;
+    let holdLimits = !hasInstallation;
+    const limits: ((value: unknown) => void)[] = [];
+    let limitReads = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        if (failStatus) {
+          failStatus = false;
+          throw new Error("API 503: Account temporarily unavailable");
+        }
+        return signedIn;
+      }
+      if (type === "GET_LIMITS") {
+        limitReads++;
+        if (!holdLimits) return { rate_limit: guestQuota };
+        return new Promise((resolve) => limits.push(resolve));
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    if (hasInstallation) {
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("47/50");
+      expect(host.textContent).toContain("No purchased package");
+      failStatus = true;
+      holdLimits = true;
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    }
+    expect(limits).toHaveLength(1);
+    await act(async () =>
+      limits[0]!({ rate_limit: staleSource === "paid" ? purchased : guestQuota }),
+    );
+    if (hasInstallation || staleSource === "installation")
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("47/50");
+    const readsBeforeRecovery = limitReads;
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(limitReads).toBe(readsBeforeRecovery + 1);
+    expect(limits).toHaveLength(2);
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () => limits[1]!(recheckFails ? { ok: false } : { rate_limit: purchased }));
+    if (recheckFails) {
+      expect(host.textContent).toContain("Package data unavailable");
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+      const readsBeforeRetry = limitReads;
+      await act(async () => button("Retry").click());
+      expect(limitReads).toBe(readsBeforeRetry + 1);
+      await act(async () => limits[2]!({ rate_limit: purchased }));
+    }
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("100/100");
+    expect(host.textContent).toContain("Available: 100 · Purchased: 100");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    const settledReads = limitReads;
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(limitReads).toBe(settledReads);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "waits for pending account publication before recovering package in %s",
+  async (viewMode) => {
+    vi.useFakeTimers();
+    let statusReads = 0;
+    let limitReads = 0;
+    let finishLimits!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        if (++statusReads === 1) throw new Error("Account unavailable");
+        if (statusReads === 2) return { ...signedIn, signedIn: false, pending: true };
+        return signedIn;
+      }
+      if (type === "GET_LIMITS") {
+        if (++limitReads === 1) return { rate_limit: installation };
+        return new Promise((resolve) => {
+          finishLimits = resolve;
+        });
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(limitReads).toBe(1);
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(limitReads).toBe(2);
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () => finishLimits({ rate_limit: paid }));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "rechecks package after explicit reauthentication without focus in %s",
+  async (viewMode) => {
+    let status = signedIn;
+    let limitReads = 0;
+    let finishLimits!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") return status;
+      if (type === "AUTH_LOGIN") {
+        status = signedIn;
+        return { ok: true };
+      }
+      if (type === "GET_LIMITS") {
+        if (++limitReads === 1) return { rate_limit: paid };
+        return new Promise((resolve) => {
+          finishLimits = resolve;
+        });
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    status = { ...signedIn, signedIn: false };
+    await act(async () => button("Buy Prompt Optimizer package").click());
+    expect(host.querySelector(".rate-limit-badge")?.textContent).not.toContain("12/15");
+    await act(async () => button("Sign in again").click());
+    expect(limitReads).toBe(2);
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () =>
+      finishLimits({ rate_limit: { ...paid, remaining: 9, per_day_remaining: 9 } }),
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("9/15");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
   },
 );

@@ -1061,6 +1061,12 @@ account publication and disabled login alone are not session-loss proof.
 When installation data or no quota is displayed, account loss advances package
 observation freshness without discarding independent installation counters. A
 paid limits response started before that signal cannot publish even during initial
-load; an installation response can still supply its counters. A new full lookup
-started afterward can confirm paid authority again. Paid result delivery likewise
+load; an installation response can still supply its counters. Loss also revokes
+package freshness when the saved snapshot shows verified absence, without hiding
+independent installation counters. The next settled, available account status
+starts one full lookup for that recovery episode. Signed-in Buy waits for the
+fresh response rather than reusing old absence, and bootstrap cannot remain on
+Loading limits after authorization recovers. Failed rechecks retain unavailable
+state and manual retry; pending account publication does not consume recovery.
+The recovery read does not repeat an email offer. Paid result delivery likewise
 observes the existing quota revision overlap guard.

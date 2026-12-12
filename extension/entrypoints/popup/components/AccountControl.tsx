@@ -25,12 +25,14 @@ export function AccountControl({
   quotaLookupPending = false,
   onRetryQuota,
   onStatusUnavailable,
+  onStatusAvailable,
 }: {
   quota?: RateLimitInfo | null;
   quotaUnavailable?: boolean;
   quotaLookupPending?: boolean;
   onRetryQuota?: () => void;
   onStatusUnavailable?: () => void;
+  onStatusAvailable?: () => void;
   disabled?: boolean;
   epoch?: string;
   onOpenPaid?: (operation: PaidOperation) => void;
@@ -45,6 +47,8 @@ export function AccountControl({
   const statusRequest = useRef(0);
   const onStatusUnavailableRef = useRef(onStatusUnavailable);
   onStatusUnavailableRef.current = onStatusUnavailable;
+  const onStatusAvailableRef = useRef(onStatusAvailable);
+  onStatusAvailableRef.current = onStatusAvailable;
   const mounted = useRef(false);
   const purchaseIntent = useRef<{ opening: boolean } | null>(null);
   const [purchaseValidation, setPurchaseValidation] = useState<{
@@ -86,6 +90,7 @@ export function AccountControl({
           (value.enabled === true && !value.pending && !value.signedIn && !!value.userId)
         )
           onStatusUnavailableRef.current?.();
+        else if (!value.pending) onStatusAvailableRef.current?.();
         const intent = purchaseIntent.current;
         if (intent && !intent.opening)
           setPurchaseValidation({ request, intent, status: value as Status });

@@ -399,7 +399,9 @@ function OptimizerApp({
   }, []);
   const [quotaInfo, setQuotaInfo] = useState<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
+  const accountQuotaRecoveryNeeded = useRef(false);
   const handleAccountStatusUnavailable = useCallback(() => {
+    accountQuotaRecoveryNeeded.current = true;
     // Account checks invalidate paid authority, while installation quota stays usable.
     if (quotaSnapshot.current?.quota_source === "paid") markPackageLookupUnavailable();
     else {
@@ -407,6 +409,7 @@ function OptimizerApp({
       // independent installation observation still in flight.
       packageObservationRevision.current++;
       quotaStateRevision.current++;
+      setPackageLookupUnavailable(true);
     }
   }, [markPackageLookupUnavailable]);
   const [showEmailBonus, setShowEmailBonus] = useState(
@@ -673,6 +676,13 @@ function OptimizerApp({
     },
     [runLimitsLookup],
   );
+  const handleAccountStatusAvailable = useCallback(() => {
+    if (!accountQuotaRecoveryNeeded.current) return;
+    // One new read per recovery episode. Old absence or an ignored paid reply
+    // is not fresh package proof; keep checkout gated until this read settles.
+    accountQuotaRecoveryNeeded.current = false;
+    recoverQuota(false, undefined, false);
+  }, [recoverQuota]);
   const revalidatePackageQuota = useCallback(() => {
     // Partial publication already fences older reads. A healthy replacement is
     // pending, not failed authority; retain any independently recorded outage.
@@ -2182,6 +2192,7 @@ function OptimizerApp({
         epoch={accountEpoch}
         quota={quotaInfo}
         onStatusUnavailable={handleAccountStatusUnavailable}
+        onStatusAvailable={handleAccountStatusAvailable}
         quotaUnavailable={packageLookupUnavailable}
         quotaLookupPending={quotaLookupPending}
         onRetryQuota={() => recoverQuota(false, undefined, false)}
