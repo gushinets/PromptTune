@@ -205,9 +205,13 @@ it("ignores a save failure after restoring a replacement result in the same edit
   expect(host.textContent).not.toContain("Old save failed");
 });
 
-it.each(["popup", "sidepanel"] as const)(
-  "refreshes account state for an owned authenticated save401 in %s",
-  async (viewMode) => {
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [false, true].map((replaceResult) => ({ viewMode, replaceResult })),
+  ),
+)(
+  "refreshes account state for an authenticated save 401 in $viewMode (new result=$replaceResult)",
+  async ({ viewMode, replaceResult }) => {
     let signedIn = true;
     let statuses = 0;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
@@ -243,13 +247,14 @@ it.each(["popup", "sidepanel"] as const)(
       root.render(<App key="authenticated-save" viewMode={viewMode} initialDraft={draft} />),
     );
     await startSave();
+    if (replaceResult) await click(".btn-new");
     signedIn = false;
     await act(async () =>
       rejectSave(markPackageRecheckRequired(new ApiError(401, "Session expired"))),
     );
     expect(statuses).toBe(2);
     expect(host.textContent).toContain("Sign in required");
-    expect(host.querySelector(".error-toast")).not.toBeNull();
+    expect(host.querySelector(".error-toast") !== null).toBe(!replaceResult);
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("5/50");
   },
 );

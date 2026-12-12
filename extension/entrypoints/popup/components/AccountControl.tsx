@@ -1,5 +1,5 @@
 import browser from "webextension-polyfill";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { useT } from "@shared/i18n";
 import { BACKEND_MODE } from "@shared/constants";
 import { sendViewMessage } from "@shared/paid-context";
@@ -28,30 +28,37 @@ function getCheckoutUrl(status: Status | null): string | undefined {
   return status.purchaseUrl;
 }
 
+export interface AccountControlHandle {
+  refreshStatus: () => void;
+  recheckSession: () => void;
+}
+
 export function AccountControl({
+  ref,
   disabled = false,
   epoch,
   onOpenPaid,
   onOpenPaidIntent,
+  sessionRecheckPending = false,
   quota,
   quotaUnavailable = false,
   quotaLookupPending = false,
   onRetryQuota,
   onStatusUnavailable,
   onStatusAvailable,
-  statusRefreshRequest = 0,
 }: {
+  ref?: Ref<AccountControlHandle>;
   quota?: RateLimitInfo | null;
   quotaUnavailable?: boolean;
   quotaLookupPending?: boolean;
   onRetryQuota?: () => void;
   onStatusUnavailable?: (knownAccount: boolean) => void;
   onStatusAvailable?: (purchaseContextRecovered: boolean) => void;
-  statusRefreshRequest?: number;
   disabled?: boolean;
   epoch?: string;
   onOpenPaid?: (operation: PaidOperation) => void;
   onOpenPaidIntent?: () => () => boolean;
+  sessionRecheckPending?: boolean;
 }) {
   const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
@@ -154,6 +161,21 @@ export function AccountControl({
       throw error;
     }
   }, [clearPurchase]);
+  const refreshStatus = useCallback(() => {
+    if (mounted.current) void refresh().catch(() => undefined);
+  }, [refresh]);
+  const recheckSession = useCallback(() => {
+    // Fence older status replies and purchase validation before React commits.
+    invalidateStatus();
+    onStatusUnavailableRef.current?.(true);
+    if (!mounted.current) return;
+    setStatus((current) => current && { ...current, signedIn: false, sessionUnavailable: true });
+    refreshStatus();
+  }, [invalidateStatus, refreshStatus]);
+  useImperativeHandle(ref, () => ({ refreshStatus, recheckSession }), [
+    refreshStatus,
+    recheckSession,
+  ]);
   useEffect(() => {
     if (BACKEND_MODE !== "fastapi" || import.meta.env.FIREFOX) return;
     mounted.current = true;
@@ -168,10 +190,6 @@ export function AccountControl({
       window.removeEventListener("focus", refreshQuietly);
     };
   }, [refresh, invalidateStatus, epoch]);
-  useEffect(() => {
-    if (!statusRefreshRequest || BACKEND_MODE !== "fastapi" || import.meta.env.FIREFOX) return;
-    void refresh().catch(() => undefined);
-  }, [statusRefreshRequest, refresh]);
   useEffect(() => {
     const previous = contextObservation.current;
     const ineligible = quota?.paid_context_ineligible;
@@ -421,15 +439,20 @@ export function AccountControl({
             : ""}
         </p>
       )}
-      {status?.signedIn && epoch !== undefined && onOpenPaid && (
-        <PaidHistory
-          key={`${epoch}:${status.userId}`}
-          epoch={epoch}
-          disabled={disabled || busy || status.pending}
-          onOpen={onOpenPaid}
-          onOpenIntent={onOpenPaidIntent}
-        />
-      )}
+      {status?.signedIn &&
+        !unavailable &&
+        !sessionRecheckPending &&
+        epoch !== undefined &&
+        onOpenPaid && (
+          <PaidHistory
+            key={`${epoch}:${status.userId}`}
+            epoch={epoch}
+            disabled={disabled || busy || status.pending}
+            onOpen={onOpenPaid}
+            onOpenIntent={onOpenPaidIntent}
+            onSessionRejected={recheckSession}
+          />
+        )}
     </div>
   );
 }

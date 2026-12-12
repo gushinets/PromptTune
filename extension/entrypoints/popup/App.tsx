@@ -9,7 +9,7 @@ import { ProcessingScreen } from "./components/ProcessingScreen";
 import { OptimizerResult } from "./components/OptimizerResult";
 import { ActionBar } from "./components/ActionBar";
 import { SiteIcons } from "./components/SiteIcons";
-import { AccountControl } from "./components/AccountControl";
+import { AccountControl, type AccountControlHandle } from "./components/AccountControl";
 import { sendViewMessage } from "@shared/paid-context";
 import { acknowledgePaidResult, acknowledgePaidHistory } from "@shared/paid-result";
 import { getResultQuotaSource } from "@shared/result-quota-source";
@@ -421,12 +421,11 @@ function OptimizerApp({
   const [quotaInfo, setQuotaInfo] = useState<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const accountQuotaRecoveryNeeded = useRef(false);
-  const [accountStatusRefreshRequest, setAccountStatusRefreshRequest] = useState(0);
-  const requestAccountStatusRefresh = useCallback(() => {
-    setAccountStatusRefreshRequest((request) => request + 1);
-  }, []);
+  const accountControl = useRef<AccountControlHandle>(null);
+  const accountSessionRevision = useRef(0);
   const handleAccountStatusUnavailable = useCallback((knownAccount: boolean) => {
     accountQuotaRecoveryNeeded.current = true;
+    accountSessionRevision.current++;
     // Fence paid proof without discarding an independent installation read in flight.
     packageObservationRevision.current++;
     quotaStateRevision.current++;
@@ -436,9 +435,8 @@ function OptimizerApp({
       setInstallationQuotaAdvisory(true);
   }, []);
   const recheckAccountStatus = useCallback(() => {
-    handleAccountStatusUnavailable(true);
-    requestAccountStatusRefresh();
-  }, [handleAccountStatusUnavailable, requestAccountStatusRefresh]);
+    accountControl.current?.recheckSession();
+  }, []);
   // An unseeded hotkey offer belongs to this launch, independently of draft restoration.
   const pendingLaunchEmailOffer = useRef(
     !paidQuotaLaunch &&
@@ -2214,15 +2212,14 @@ function OptimizerApp({
       return true;
     } catch (err: unknown) {
       // Saving may finish after New, another Improve, or editor replacement.
-      // Its storage work completes independently of the current editor's errors.
+      if (!editorOwner.mounted || editorOwner.lifetime !== submittedLifetime) return false;
+      if (requiresAccountRecheck(err)) recheckAccountStatus();
+      // Session rejection is independent of the current result's error toast.
       if (
-        !editorOwner.mounted ||
-        editorOwner.lifetime !== submittedLifetime ||
         resultRevision.current !== submittedResultRevision ||
         (latestErrorRef.current !== null && latestErrorRef.current !== submittedError)
       )
         return false;
-      if (requiresAccountRecheck(err)) recheckAccountStatus();
       const info: ErrorInfo =
         err instanceof LibraryStorageError
           ? { type: "generic", message: t.errorLibraryStorageMessage }
@@ -2394,24 +2391,30 @@ function OptimizerApp({
         </div>
       </header>
       <AccountControl
+        ref={accountControl}
         disabled={!sessionDraftLoaded || loading || saving || layoutTransition}
         epoch={accountEpoch}
         quota={quotaInfo}
         onStatusUnavailable={handleAccountStatusUnavailable}
         onStatusAvailable={handleAccountStatusAvailable}
-        statusRefreshRequest={accountStatusRefreshRequest}
+        sessionRecheckPending={accountQuotaRecoveryNeeded.current}
         quotaUnavailable={packageLookupUnavailable}
         quotaLookupPending={quotaLookupPending}
         onRetryQuota={() => recoverQuota()}
         onOpenPaidIntent={() => {
           pendingLaunchEmailOffer.current = false;
           const revision = ++draftRevision.current;
-          return () => revision === draftRevision.current;
+          const session = accountSessionRevision.current;
+          return () =>
+            revision === draftRevision.current &&
+            session === accountSessionRevision.current &&
+            !accountQuotaRecoveryNeeded.current;
         }}
         onOpenPaid={async (operation) => {
           if (
             !sessionDraftLoaded ||
             !operation.result ||
+            accountQuotaRecoveryNeeded.current ||
             activeRequestRef.current ||
             saveInFlightRef.current ||
             layoutTransitionRef.current
@@ -2419,6 +2422,7 @@ function OptimizerApp({
             return;
           const result = operation.result;
           const revision = draftRevision.current;
+          const session = accountSessionRevision.current;
           const history: PaidHistoryReceipt = {
             operation_id: operation.operation_id,
             idempotency_key: operation.idempotency_key,
@@ -2444,6 +2448,7 @@ function OptimizerApp({
           if (
             !compactHistory ||
             revision !== draftRevision.current ||
+            session !== accountSessionRevision.current ||
             activeRequestRef.current ||
             saveInFlightRef.current ||
             layoutTransitionRef.current
@@ -2524,7 +2529,7 @@ function OptimizerApp({
             type="button"
             className="btn-secondary"
             onClick={() => {
-              if (accountQuotaRecoveryNeeded.current) requestAccountStatusRefresh();
+              if (accountQuotaRecoveryNeeded.current) accountControl.current?.refreshStatus();
               if (!limitsLoaded || displayedQuotaUnavailable || !accountQuotaRecoveryNeeded.current)
                 recoverQuota();
             }}

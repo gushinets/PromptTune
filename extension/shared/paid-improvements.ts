@@ -5,6 +5,7 @@ import {
   AUTH_OWNER_KEY,
   assertAccountEpoch,
   assertAccountReady,
+  assertPortalAuthorizationCurrent,
   getPortalSession,
   withPortalAccountLock,
 } from "./portal-session";
@@ -188,7 +189,12 @@ async function paidRequest(
       if (response.status === 403 && code === "paid_access_denied") return VERIFIED_PAID_ABSENCE;
       if (response.status === 503 && code === "paid_access_disabled") return PAID_LOOKUP_DISABLED;
     }
-    throw new ApiError(response.status, detail);
+    const error = new ApiError(response.status, detail);
+    if (response.status === 401) {
+      await assertPortalAuthorizationCurrent(auth.headers.Authorization, epoch);
+      throw markPackageRecheckRequired(error);
+    }
+    throw error;
   }
   const value: unknown = await response.json();
   await credentials(epoch, owner);

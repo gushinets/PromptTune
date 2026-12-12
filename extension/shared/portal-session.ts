@@ -39,6 +39,16 @@ export async function portalHeaders(expectedEpoch?: string): Promise<Record<stri
   });
 }
 
+/** A rejection of older credentials must not revoke a replacement session. */
+export async function assertPortalAuthorizationCurrent(
+  authorization: string,
+  expectedEpoch?: string,
+) {
+  const current = await portalHeaders(expectedEpoch);
+  if (current.Authorization !== authorization)
+    throw new DOMException("Account session changed", "AbortError");
+}
+
 export async function activeLibraryKey(): Promise<string> {
   return withPortalAccountLock(activeLibraryKeyUnlocked);
 }

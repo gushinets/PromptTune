@@ -1129,6 +1129,12 @@ independent limits request or its response is discarded, the editor tries the
 independent read again. Package failures leave standalone installation reads
 running and do not clear their counters.
 
+An authenticated 401 from paid history or reopening a result also invalidates
+the current account check and cancels pending checkout in that view. It still
+applies when the history list was closed after dispatch. The extension requires
+a fresh account check and package lookup before restoring the paid balance and
+allowing a new purchase click.
+
 A successful installation Improve can replace a prior paid snapshot when its
 response confirms package absence, disabled paid access, or an installation-only
 browser context. A newer valid paid observation takes precedence. If that

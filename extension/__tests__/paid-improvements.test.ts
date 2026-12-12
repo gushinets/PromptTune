@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { AUTH_EPOCH_KEY, AUTH_OWNER_KEY, AUTH_SESSION_KEY } from "@shared/portal-session";
 import { apiClient } from "@shared/api-client";
-import { ApiError, requiresPackageRecheck } from "@shared/api-error";
+import { ApiError, requiresAccountRecheck, requiresPackageRecheck } from "@shared/api-error";
 import { paidImprovements } from "@shared/paid-improvements";
 import { createPortPair } from "./port-mock";
 import { serializeBackgroundError, throwIfBackgroundFailed } from "@shared/background-error";
@@ -799,6 +799,100 @@ it("acknowledges history delivery by owner and key even when the POST reply was 
   expect(keys).toHaveLength(2);
   expect(keys[1]).not.toBe(key);
 });
+
+it.each([
+  { action: "list", status: 401 },
+  { action: "older page", status: 401 },
+  { action: "reopen", status: 401 },
+  { action: "list", status: 503 },
+  { action: "reopen", status: 404 },
+])(
+  "preserves authenticated $action $status through the background transport",
+  async ({ action, status }) => {
+    const fetch = vi.fn(async () => reply({ detail: "Paid history request failed" }, status));
+    vi.stubGlobal("fetch", fetch);
+    const request =
+      action === "reopen"
+        ? paidImprovements.reopen("op-one", "epoch-a")
+        : paidImprovements.history(
+            "epoch-a",
+            action === "older page"
+              ? { created_at: "2026-12-01T10:00:00Z", operation_id: "latest" }
+              : undefined,
+          );
+    const error = await request.catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(fetch).toHaveBeenCalledWith(
+      expect.stringContaining("/v1/paid-improvements"),
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: expect.any(String) }),
+      }),
+    );
+    expect(() => throwIfBackgroundFailed(serializeBackgroundError(error))).toThrow(
+      expect.objectContaining({ status }),
+    );
+    try {
+      throwIfBackgroundFailed(serializeBackgroundError(error));
+    } catch (restored) {
+      expect(requiresAccountRecheck(restored)).toBe(status === 401);
+    }
+  },
+);
+
+it.each(["new token", "new account"] as const)(
+  "does not report session rejection for a paid history 401 superseded by %s",
+  async (change) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        if (change === "new token")
+          session[AUTH_SESSION_KEY] = {
+            ...(session[AUTH_SESSION_KEY] as object),
+            session_token: "replacement",
+          };
+        else local[AUTH_EPOCH_KEY] = "epoch-b";
+        return reply({ detail: "Previous session rejected" }, 401);
+      }),
+    );
+    const error = await paidImprovements.history("epoch-a").catch((error: unknown) => error);
+    expect(serializeBackgroundError(error).error.kind).toBe(
+      change === "new token" ? "aborted" : "error",
+    );
+    expect(requiresAccountRecheck(error)).toBe(false);
+  },
+);
+
+it.each([false, true])(
+  "only reports a Save 401 for a current token (replaced=%s)",
+  async (replaced) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (new URL(url).pathname === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+        expect(init?.headers).toMatchObject({ Authorization: "Bearer token-a" });
+        if (replaced)
+          session[AUTH_SESSION_KEY] = {
+            ...(session[AUTH_SESSION_KEY] as object),
+            session_token: "replacement",
+          };
+        return reply({ detail: "Save session rejected" }, 401);
+      }),
+    );
+    const error = await apiClient
+      .savePrompt(
+        {
+          installation_id: "device",
+          client: "extension",
+          original_text: "Saved prompt",
+          improved_text: "Saved result",
+        },
+        "epoch-a",
+      )
+      .catch((error: unknown) => error);
+    expect(serializeBackgroundError(error).error.kind).toBe(replaced ? "aborted" : "api");
+    expect(requiresAccountRecheck(error)).toBe(!replaced);
+  },
+);
 
 it.each(["failed", "cancelled", "expired", "compact cancellation"])(
   "reconciles an abandoned journal with a confirmed %s history entry",

@@ -1,4 +1,4 @@
-import { portalHeaders } from "./portal-session";
+import { assertPortalAuthorizationCurrent, portalHeaders } from "./portal-session";
 import { paidImprovements } from "./paid-improvements";
 import { ApiError, markPackageRecheckRequired, markVerifiedPaidAbsence } from "./api-error";
 export { ApiError } from "./api-error";
@@ -68,11 +68,11 @@ async function post<TReq, TRes>(
       undefined,
       path === "/v1/improve" ? "installation" : undefined,
     );
-    // Only a rejection of credentials actually sent proves this session must
-    // be checked again; an unrelated guest401 carries no such observation.
-    throw res.status === 401 && typeof authHeaders.Authorization === "string"
-      ? markPackageRecheckRequired(error)
-      : error;
+    if (res.status === 401 && typeof authHeaders.Authorization === "string") {
+      await assertPortalAuthorizationCurrent(authHeaders.Authorization, expectedEpoch);
+      throw markPackageRecheckRequired(error);
+    }
+    throw error;
   }
 
   return res.json();

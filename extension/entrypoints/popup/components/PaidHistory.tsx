@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { requiresAccountRecheck } from "@shared/api-error";
+import { throwIfBackgroundFailed } from "@shared/background-error";
 import { sendViewMessage } from "@shared/paid-context";
 import { useT } from "@shared/i18n";
 import type { PaidOperation } from "@shared/types";
@@ -8,11 +10,13 @@ export function PaidHistory({
   disabled = false,
   onOpen,
   onOpenIntent,
+  onSessionRejected,
 }: {
   epoch: string;
   disabled?: boolean;
   onOpen: (operation: PaidOperation) => void;
   onOpenIntent?: () => () => boolean;
+  onSessionRejected?: () => void;
 }) {
   const t = useT();
   const contentId = useId();
@@ -22,9 +26,17 @@ export function PaidHistory({
   const [failed, setFailed] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const revision = useRef(0);
+  const accountLifetime = useRef(0);
   const invalidate = useCallback(() => {
     revision.current++;
   }, []);
+  useLayoutEffect(
+    () => () => {
+      accountLifetime.current++;
+      invalidate();
+    },
+    [epoch, invalidate],
+  );
   useEffect(() => {
     invalidate();
     setOperations(null);
@@ -32,9 +44,6 @@ export function PaidHistory({
     setFailed(false);
     setBusy(false);
     setExpanded(false);
-    return () => {
-      invalidate();
-    };
   }, [epoch, invalidate]);
   useEffect(() => {
     if (disabled) {
@@ -46,6 +55,7 @@ export function PaidHistory({
   const load = async (operationId?: string, more = false) => {
     const isOpenCurrent = operationId ? onOpenIntent?.() : undefined;
     const ticket = ++revision.current;
+    const lifetime = accountLifetime.current;
     setBusy(true);
     setFailed(false);
     try {
@@ -64,6 +74,7 @@ export function PaidHistory({
                   }
                 : {}),
             },
+        () => ticket === revision.current,
       )) as
         | {
             account_epoch?: string;
@@ -71,6 +82,7 @@ export function PaidHistory({
             operation?: PaidOperation;
           }
         | undefined;
+      throwIfBackgroundFailed(response);
       if (ticket !== revision.current) return;
       if (!response || response.account_epoch !== epoch) throw new Error("History unavailable");
       if (operationId) {
@@ -85,8 +97,21 @@ export function PaidHistory({
         setHasMore(response.operations.length === 50);
         setOperations(more ? [...(operations ?? []), ...response.operations] : response.operations);
       }
-    } catch {
-      if (ticket === revision.current) setFailed(true);
+    } catch (error) {
+      // Closing the list retires its UI update. The dispatched request can
+      // still report that this view's session has been rejected.
+      if (
+        lifetime === accountLifetime.current &&
+        onSessionRejected &&
+        requiresAccountRecheck(error)
+      ) {
+        invalidate();
+        setBusy(false);
+        setOperations(null);
+        setHasMore(false);
+        setExpanded(false);
+        onSessionRejected();
+      } else if (ticket === revision.current) setFailed(true);
     } finally {
       if (ticket === revision.current) setBusy(false);
     }
