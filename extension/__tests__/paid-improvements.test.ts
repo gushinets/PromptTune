@@ -2,6 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { AUTH_EPOCH_KEY, AUTH_OWNER_KEY, AUTH_SESSION_KEY } from "@shared/portal-session";
 import { apiClient } from "@shared/api-client";
+import { ApiError, requiresPackageRecheck } from "@shared/api-error";
 import { paidImprovements } from "@shared/paid-improvements";
 import { createPortPair } from "./port-mock";
 import { serializeBackgroundError, throwIfBackgroundFailed } from "@shared/background-error";
@@ -1887,3 +1888,512 @@ it("keeps storage available after many confirmed failures with large CJK prompts
       ?.improved_text,
   ).toBe("paid result");
 });
+
+it.each([
+  [403, "paid_access_denied"],
+  [503, "paid_access_disabled"],
+] as const)(
+  "keeps verified package absence in successful installation quota (%s)",
+  async (status, code) => {
+    const quota = {
+      quota_source: "installation",
+      remaining: 6,
+      total: 50,
+      per_minute_remaining: 6,
+      per_minute_total: 50,
+      per_day_remaining: 6,
+      per_day_total: 50,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        switch (new URL(url).pathname) {
+          case "/v1/config":
+            return reply({ prompt_input_max_chars: 10000 });
+          case "/v1/paid-access":
+            return reply({ detail: { code } }, status);
+          case "/v1/improve":
+            return reply({
+              request_id: "installation-result",
+              improved_text: "Result",
+              rate_limit: quota,
+            });
+          default:
+            throw new Error("Unexpected route");
+        }
+      }),
+    );
+    const result = await apiClient.improve(req, undefined, "epoch-a");
+    expect(result.rate_limit).toEqual({
+      ...quota,
+      paid_capability_absent: status === 403,
+      paid_access_status: status === 403 ? "absent" : "disabled",
+    });
+    const improveFetch = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (new URL(url).pathname === "/v1/paid-limits") return reply({ detail: { code } }, status);
+        if (new URL(url).pathname === "/v1/limits") return reply(quota);
+        return improveFetch(url, init);
+      }),
+    );
+    expect(await apiClient.limits("device")).toEqual({
+      ...quota,
+      paid_capability_absent: status === 403,
+      paid_access_status: status === 403 ? "absent" : "disabled",
+    });
+    expect(keys).toHaveLength(0);
+  },
+);
+
+it("does not claim package absence when paid lookup is bypassed", async () => {
+  const quota = {
+    quota_source: "installation",
+    remaining: 6,
+    total: 50,
+    per_minute_remaining: 6,
+    per_minute_total: 50,
+    per_day_remaining: 6,
+    per_day_total: 50,
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+      if (path === "/v1/limits") return reply(quota);
+      if (path === "/v1/improve")
+        return reply({
+          request_id: "installation-result",
+          improved_text: "Result",
+          rate_limit: quota,
+        });
+      throw new Error(`Unexpected route ${path}`);
+    }),
+  );
+  const result = await apiClient.improve(req, undefined, "epoch-a", { allowPaid: false });
+  expect(result.rate_limit).toEqual(quota);
+  expect(result.rate_limit).not.toHaveProperty("paid_capability_absent");
+  expect(await apiClient.limits("device", { allowPaid: false })).toEqual(quota);
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain(
+    "/v1/paid-limits",
+  );
+});
+
+it.each([502, 429])(
+  "attributes a proven terminal paid failure to paid analytics without marking a quota refusal (%s)",
+  async (status) => {
+    vi.stubEnv("FIREFOX", "true");
+    network(async (key) =>
+      reply(
+        {
+          detail: {
+            code: "paid_operation_terminal",
+            idempotency_key: key,
+            operation_id: "op-one",
+            status: "failed",
+            message: "Provider failed",
+          },
+        },
+        status,
+      ),
+    );
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, {
+      permissions: { onRemoved: { addListener: vi.fn() }, contains: vi.fn(async () => true) },
+    });
+    Object.assign(browser.runtime, {
+      onInstalled: { addListener: vi.fn() },
+      getBrowserInfo: vi.fn(async () => ({ name: "Firefox" })),
+      getPlatformInfo: vi.fn(async () => ({ os: "mac", arch: "arm" })),
+    });
+    Object.assign(browser.windows, { get: vi.fn(async () => ({ id: 21, incognito: false })) });
+    const liveApiClient = (await import("@shared/api-client")).apiClient;
+    const events = vi
+      .spyOn(liveApiClient, "events")
+      .mockResolvedValue({ accepted: 1, deduplicated: 0, rejected: [] });
+    try {
+      const { default: main } = await import("../entrypoints/background/index");
+      (main as unknown as () => void)();
+      const handle = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+      const result = await handle(
+        {
+          type: "IMPROVE_REQUEST",
+          source_window_id: 21,
+          payload: {
+            text: req.text,
+            audience_mode: "ai",
+            goal: "general",
+            account_epoch: "epoch-a",
+          },
+        },
+        { url: "popup.html" },
+        vi.fn(),
+      );
+      expect(result).toMatchObject({
+        type: "IMPROVE_ERROR",
+        error: { status, code: "paid_operation_terminal" },
+      });
+      expect((result as { error: { quota_source?: string } }).error.quota_source).toBeUndefined();
+      await vi.waitFor(() => {
+        const sent = events.mock.calls.flatMap(([batch]) => batch);
+        expect(sent.find((event) => event.name === "api_error")).toMatchObject({
+          user_plan: "paid",
+          properties: { quota_source: "paid", status },
+        });
+      });
+      expect(paths).not.toContain("/v1/improve");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it.each([
+  ["poll", "failed"],
+  ["poll", "expired"],
+  ["replay", "failed"],
+  ["replay", "expired"],
+] as const)(
+  "attributes a terminal paid operation observed by %s to paid analytics (%s)",
+  async (mode, terminalStatus) => {
+    vi.stubEnv("FIREFOX", "true");
+    const liveApiClient = (await import("@shared/api-client")).apiClient;
+    if (mode === "replay") {
+      network(async () => {
+        throw new TypeError("lost response");
+      });
+      await expect(liveApiClient.improve(req, undefined, "epoch-a")).rejects.toThrow(
+        "lost response",
+      );
+    }
+    network(async (key) =>
+      reply(
+        operation(key, mode === "poll" ? "pending" : terminalStatus),
+        mode === "poll" ? 202 : 200,
+      ),
+    );
+    if (mode === "poll") {
+      const previous = global.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          const path = new URL(url).pathname;
+          if (path === "/v1/paid-improvements/op-one") {
+            paths.push(path);
+            return reply(operation(keys.at(-1)!, terminalStatus));
+          }
+          return previous(url, init);
+        }),
+      );
+    }
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, {
+      permissions: { onRemoved: { addListener: vi.fn() }, contains: vi.fn(async () => true) },
+    });
+    Object.assign(browser.runtime, {
+      onInstalled: { addListener: vi.fn() },
+      getBrowserInfo: vi.fn(async () => ({ name: "Firefox" })),
+      getPlatformInfo: vi.fn(async () => ({ os: "mac", arch: "arm" })),
+    });
+    Object.assign(browser.windows, { get: vi.fn(async () => ({ id: 21, incognito: false })) });
+    const events = vi
+      .spyOn(liveApiClient, "events")
+      .mockResolvedValue({ accepted: 1, deduplicated: 0, rejected: [] });
+    try {
+      const { default: main } = await import("../entrypoints/background/index");
+      (main as unknown as () => void)();
+      const handle = vi.mocked(browser.runtime.onMessage.addListener).mock.calls.at(-1)![0];
+      const result = await handle(
+        {
+          type: "IMPROVE_REQUEST",
+          source_window_id: 21,
+          payload: {
+            text: req.text,
+            audience_mode: "ai",
+            goal: "general",
+            account_epoch: "epoch-a",
+          },
+        },
+        { url: "popup.html" },
+        vi.fn(),
+      );
+      expect(result).toMatchObject({ type: "IMPROVE_ERROR", error: { status: 409 } });
+      expect((result as { error: { quota_source?: string } }).error.quota_source).toBeUndefined();
+      await vi.waitFor(() => {
+        const sent = events.mock.calls.flatMap(([batch]) => batch);
+        expect(sent.find((event) => event.name === "api_error")).toMatchObject({
+          user_plan: "paid",
+          properties: { quota_source: "paid", status: 409 },
+        });
+      });
+      if (mode === "replay") expect(keys[1]).toBe(keys[0]);
+      expect(paths).not.toContain("/v1/improve");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it.each(["access", "limits"] as const)(
+  "preserves paid %s lookup origin through background messaging for HTTP, transport and malformed responses",
+  async (lookup) => {
+    for (const failure of ["http", "transport", "json", "dto"] as const) {
+      const transportError = new TypeError("Network unavailable");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          if (failure === "transport") throw transportError;
+          if (failure === "http") return reply({ detail: "Portal unavailable" }, 503);
+          if (failure === "json") return new Response("not json");
+          return reply({});
+        }),
+      );
+      const error = await (
+        lookup === "access"
+          ? paidImprovements.improve({ ...req, text: `lookup ${failure}` }, undefined, "epoch-a")
+          : paidImprovements.limits("epoch-a")
+      ).catch((error: unknown) => error);
+      expect(requiresPackageRecheck(error)).toBe(true);
+      if (failure === "http" || failure === "dto") {
+        expect(error).toBeInstanceOf(ApiError);
+        expect(error).toMatchObject({ status: failure === "http" ? 503 : 502 });
+        expect((error as ApiError).quota_source).toBeUndefined();
+      }
+      if (failure === "transport") expect(error).toBe(transportError);
+      if (failure === "json") expect(error).toBeInstanceOf(SyntaxError);
+      const wire = JSON.parse(
+        JSON.stringify(
+          serializeBackgroundError(error, lookup === "access" ? "IMPROVE_ERROR" : "LIMITS_ERROR"),
+        ),
+      );
+      expect(wire.error.package_recheck_required).toBe(true);
+      try {
+        throwIfBackgroundFailed(wire);
+        throw new Error("Expected background failure");
+      } catch (restored) {
+        expect(requiresPackageRecheck(restored)).toBe(true);
+        if (error instanceof ApiError) expect(restored).toMatchObject({ status: error.status });
+        else
+          expect(restored).toMatchObject({
+            name: (error as Error).name,
+            message: (error as Error).message,
+          });
+      }
+    }
+  },
+);
+
+it("does not require package rechecks for aborts or unrelated background errors", async () => {
+  const aborted = new DOMException("Aborted", "AbortError");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      throw aborted;
+    }),
+  );
+  const abortError = await paidImprovements.limits("epoch-a").catch((error: unknown) => error);
+  expect(abortError).toBe(aborted);
+  expect(requiresPackageRecheck(abortError)).toBe(false);
+  for (const error of [
+    abortError,
+    new ApiError(503, "Unknown origin"),
+    new Error("Unknown origin"),
+  ]) {
+    expect(requiresPackageRecheck(error)).toBe(false);
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error).not.toHaveProperty("package_recheck_required");
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(requiresPackageRecheck(restored)).toBe(false);
+    }
+  }
+});
+
+it.each(["admission", "terminal", "provider", "network"] as const)(
+  "requires fresh package proof after a verified paid route %s failure",
+  async (kind) => {
+    network(async (key) => {
+      if (kind === "network") throw new TypeError("Paid provider disconnected");
+      if (kind === "terminal") return reply(operation(key, "failed"));
+      if (kind === "provider") return reply({ detail: "Provider unavailable" }, 503);
+      return reply(
+        {
+          detail: {
+            code: "paid_admission_refused",
+            key_retired: true,
+            idempotency_key: key,
+            message: "Package expired",
+          },
+        },
+        503,
+      );
+    });
+    const error = await paidImprovements
+      .improve(req, undefined, "epoch-a")
+      .catch((error: unknown) => error);
+    expect(requiresPackageRecheck(error)).toBe(true);
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error.package_recheck_required).toBe(true);
+    expect(wire.error.quota_source).toBeUndefined();
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(requiresPackageRecheck(restored)).toBe(true);
+    }
+  },
+);
+
+it.each(
+  (["disabled", "absent", "guest"] as const).flatMap((lookup) =>
+    (["api", "network", "abort"] as const).map((kind) => ({ lookup, kind })),
+  ),
+)(
+  "preserves package observations on an installation $kind failure after $lookup lookup",
+  async ({ lookup, kind }) => {
+    if (lookup === "guest") {
+      local = {};
+      session = {};
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/config") return reply({ prompt_input_max_chars: 10000 });
+        if (path === "/v1/paid-access")
+          return reply(
+            {
+              detail: {
+                code: lookup === "disabled" ? "paid_access_disabled" : "paid_access_denied",
+              },
+            },
+            lookup === "disabled" ? 503 : 403,
+          );
+        if (path === "/v1/improve") {
+          if (kind === "network") throw new TypeError("Failed to fetch");
+          if (kind === "abort") throw new DOMException("Aborted", "AbortError");
+          return reply({ detail: "Provider unavailable" }, 503);
+        }
+        throw new Error(`Unexpected route ${path}`);
+      }),
+    );
+    const error = await apiClient
+      .improve(req, undefined, lookup === "guest" ? undefined : "epoch-a")
+      .catch((error: unknown) => error);
+    if (kind === "api") expect(error).toMatchObject({ status: 503 });
+    else expect(error).toMatchObject({ name: kind === "abort" ? "AbortError" : "TypeError" });
+    expect(requiresPackageRecheck(error)).toBe(lookup === "disabled" && kind !== "abort");
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error.verified_paid_absence === true).toBe(lookup === "absent" && kind !== "abort");
+    if (kind === "api")
+      expect(wire.error).toMatchObject({
+        kind: "api",
+        status: 503,
+        detail: "Provider unavailable",
+      });
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(serializeBackgroundError(restored)).toEqual(wire);
+    }
+  },
+);
+
+it("does not mark concurrent local input validation failures as needing package proof", async () => {
+  const entered = checkpoint();
+  const release = checkpoint();
+  let inputHashes = 0;
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (algorithm, data) => {
+    const result = await digest(algorithm, data);
+    if (new TextDecoder().decode(data as ArrayBuffer).includes("original")) {
+      if (++inputHashes === 2) entered.resolve();
+      await release.promise;
+    }
+    return result;
+  });
+  const validationError = new ApiError(422, "Input exceeds local limit");
+  const validate = () => {
+    throw validationError;
+  };
+  // Every subscriber supplies the same production validation contract. Either
+  // may create the flight; crypto completion order must not alter the outcome.
+  const first = paidImprovements
+    .improve(req, undefined, "epoch-a", validate)
+    .catch((error: unknown) => error);
+  const second = paidImprovements
+    .improve(req, undefined, "epoch-a", validate)
+    .catch((error: unknown) => error);
+  await entered.promise;
+  release.resolve();
+  const errors = await Promise.all([first, second]);
+  expect(errors).toEqual([validationError, validationError]);
+  for (const error of errors) expect(requiresPackageRecheck(error)).toBe(false);
+});
+
+it.each(["recovery", "improve"] as const)(
+  "requires fresh package proof when %s credentials fail before entering a flight",
+  async (route) => {
+    for (const failure of ["missing-session", "session-storage"] as const) {
+      session = {};
+      if (failure === "session-storage") {
+        vi.mocked(browser.storage.session.get).mockRejectedValueOnce(
+          new Error("Session storage unavailable"),
+        );
+      }
+      const error = await (
+        route === "recovery"
+          ? paidImprovements.bindRecoveryCancellation(req, "epoch-a")
+          : paidImprovements.improve(req, undefined, "epoch-a")
+      ).catch((error: unknown) => error);
+      if (failure === "missing-session") expect(error).toMatchObject({ status: 401 });
+      else expect(error).toMatchObject({ message: "Session storage unavailable" });
+      expect(requiresPackageRecheck(error)).toBe(true);
+      const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+      expect(wire.error.package_recheck_required).toBe(true);
+      try {
+        throwIfBackgroundFailed(wire);
+      } catch (restored) {
+        expect(requiresPackageRecheck(restored)).toBe(true);
+      }
+    }
+  },
+);
+
+it.each([
+  ["recovery", "journal-read"],
+  ["recovery", "hash"],
+  ["improve", "hash"],
+] as const)(
+  "requires fresh package proof when authenticated %s preparation fails at %s",
+  async (route, failure) => {
+    const preparationError = new Error("Paid preparation unavailable");
+    if (failure === "hash") {
+      vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(preparationError);
+    } else {
+      const get = vi.mocked(browser.storage.local.get).getMockImplementation()!;
+      vi.mocked(browser.storage.local.get).mockImplementation(async (key) => {
+        if (typeof key === "string" && key.startsWith("paid_operation_")) throw preparationError;
+        return get(key);
+      });
+    }
+    const error = await (
+      route === "recovery"
+        ? paidImprovements.bindRecoveryCancellation(req, "epoch-a")
+        : paidImprovements.improve(req, undefined, "epoch-a")
+    ).catch((error: unknown) => error);
+    expect(error).toBe(preparationError);
+    expect(requiresPackageRecheck(error)).toBe(true);
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error.package_recheck_required).toBe(true);
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(requiresPackageRecheck(restored)).toBe(true);
+    }
+  },
+);

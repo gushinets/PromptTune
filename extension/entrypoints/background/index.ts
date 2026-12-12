@@ -11,7 +11,12 @@ import {
   preparePortalView,
   preparePortalSelection,
 } from "@shared/portal-auth";
-import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
+import {
+  AUTH_EPOCH_KEY,
+  getPortalSession,
+  assertAccountEpoch,
+  withPortalAccountLock,
+} from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
@@ -476,7 +481,14 @@ export default defineBackground(() => {
       extension_version: clientVersion,
       os: mapPlatformOs(platform.os),
       chrome_version: detectChromeMajor(),
-      user_plan: "free",
+      user_plan:
+        properties.quota_source === "paid"
+          ? "paid"
+          : properties.quota_source === "installation"
+            ? "free"
+            : (await getPortalSession())
+              ? "signed_in"
+              : "free",
       source,
       properties: eventProperties,
     };
@@ -494,9 +506,12 @@ export default defineBackground(() => {
       if (first.isFirst) {
         const firstEvent = await buildEvent(
           "first_result_copied",
-          first.timeSinceInstallMin !== undefined
-            ? { time_since_install_min: first.timeSinceInstallMin }
-            : {},
+          {
+            ...(first.timeSinceInstallMin !== undefined
+              ? { time_since_install_min: first.timeSinceInstallMin }
+              : {}),
+            quota_source: payload.properties?.quota_source,
+          },
           source,
         );
         await enqueueEvent(firstEvent);
@@ -597,7 +612,10 @@ export default defineBackground(() => {
             await preparePortalView();
             return { ok: true };
           }
-          if (msg.type === "AUTH_STATUS") return await portalStatus();
+          if (msg.type === "AUTH_STATUS")
+            return await portalStatus({
+              allowPurchase: await allowsPaidWork(sender, msg.source_window_id),
+            });
           if (msg.type === "AUTH_LOGIN") {
             await loginToPortal();
             await withPortalAccountLock(async () => {
@@ -912,6 +930,9 @@ export default defineBackground(() => {
             controller.signal.throwIfAborted();
             await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
             controller.signal.throwIfAborted();
+            if (result.rate_limit) {
+              result.rate_limit.paid_context_ineligible = !allowPaid;
+            }
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at ??= Date.now();
             if (typeof result.latency_ms !== "number") {
@@ -926,6 +947,14 @@ export default defineBackground(() => {
                   "api_error",
                   {
                     endpoint: "/v1/improve",
+                    quota_source:
+                      error.quota_source ??
+                      error.request_quota_source ??
+                      (["paid_operation_terminal", "paid_admission_refused"].includes(
+                        error.code ?? "",
+                      )
+                        ? "paid"
+                        : undefined),
                     status: error.status,
                     error_code: error.detail,
                     error_type:
@@ -1021,7 +1050,7 @@ export default defineBackground(() => {
             payload: {
               rate_limit: {
                 ...rate_limit,
-                paid_capability_absent: allowPaid && rate_limit.quota_source === "installation",
+                paid_context_ineligible: msg.installation_only !== true && !allowPaid,
               },
             },
           };

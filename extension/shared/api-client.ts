@@ -1,6 +1,6 @@
 import { portalHeaders } from "./portal-session";
 import { paidImprovements } from "./paid-improvements";
-import { ApiError } from "./api-error";
+import { ApiError, markPackageRecheckRequired, markVerifiedPaidAbsence } from "./api-error";
 export { ApiError } from "./api-error";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
@@ -18,6 +18,15 @@ import type {
   SavePromptResponse,
 } from "./types";
 import type { AnalyticsEventOut } from "./analytics-types";
+
+function withPaidFallback(
+  info: RateLimitInfo,
+  status: RateLimitInfo["paid_access_status"],
+): RateLimitInfo {
+  return status && info.quota_source === "installation"
+    ? { ...info, paid_access_status: status, paid_capability_absent: status === "absent" }
+    : info;
+}
 
 function extractErrorDetail(raw: string, fallback: string): string {
   const text = raw.trim();
@@ -52,7 +61,13 @@ async function post<TReq, TRes>(
 
   if (!res.ok) {
     const rawDetail = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, extractErrorDetail(rawDetail, res.statusText));
+    throw new ApiError(
+      res.status,
+      extractErrorDetail(rawDetail, res.statusText),
+      undefined,
+      undefined,
+      path === "/v1/improve" ? "installation" : undefined,
+    );
   }
 
   return res.json();
@@ -197,26 +212,39 @@ export const apiClient = {
       if (value !== undefined && (typeof value !== "string" || Array.from(value).length > limit))
         delete request[field];
     }
+    let paidStatus: RateLimitInfo["paid_access_status"];
     try {
       const paid =
         options.allowPaid === false
           ? null
-          : await paidImprovements.improve(request, signal, expectedEpoch, () =>
-              apiClient.validateImproveInput(req.text),
+          : await paidImprovements.improve(
+              request,
+              signal,
+              expectedEpoch,
+              () => apiClient.validateImproveInput(req.text),
+              (status) => {
+                paidStatus = status;
+              },
             );
       if (paid) return paid;
       apiClient.validateImproveInput(req.text);
       await options.beforeInstallation?.();
       signal?.throwIfAborted();
-      return await post<ImproveRequest, ImproveResponse>(
+      const result = await post<ImproveRequest, ImproveResponse>(
         "/v1/improve",
         request,
         signal,
         expectedEpoch,
       );
+      if (result.rate_limit) result.rate_limit = withPaidFallback(result.rate_limit, paidStatus);
+      return result;
     } catch (error) {
       rememberInputLengthError(error);
-      throw error;
+      throw paidStatus === "disabled"
+        ? markPackageRecheckRequired(error)
+        : paidStatus === "absent"
+          ? markVerifiedPaidAbsence(error)
+          : error;
     }
   },
 
@@ -262,10 +290,19 @@ export const apiClient = {
       });
     }
 
-    const paid = options.allowPaid === false ? null : await paidImprovements.limits();
+    let paidStatus: RateLimitInfo["paid_access_status"];
+    const paid =
+      options.allowPaid === false
+        ? null
+        : await paidImprovements.limits(undefined, (status) => {
+            paidStatus = status;
+          });
     if (paid) return paid;
     await options.beforeInstallation?.();
-    return get("/v1/limits", { installation_id });
+    return withPaidFallback(
+      await get<RateLimitInfo>("/v1/limits", { installation_id }),
+      paidStatus,
+    );
   },
 
   requestEmailBonus(installation_id: string, email: string): Promise<{ sent: boolean }> {

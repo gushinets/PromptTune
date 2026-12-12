@@ -25,3 +25,23 @@ export function isPortalAuthorizeUrlAllowed(
     return false;
   }
 }
+
+/** Public product card; never carries credentials or grants local authority. */
+export function isPortalPurchaseUrlAllowed(
+  raw: unknown,
+  apiBaseUrl: string,
+  allowLoopbackHttp: boolean,
+): raw is string {
+  if (typeof raw !== "string") return false;
+  try {
+    const url = new URL(raw);
+    return (
+      isPortalAuthorizeUrlAllowed(raw, apiBaseUrl, allowLoopbackHttp) &&
+      /^\/[^/]+\/products\/prompt_optimizer$/.test(url.pathname) &&
+      !raw.includes("?") &&
+      !raw.includes("#")
+    );
+  } catch {
+    return false;
+  }
+}

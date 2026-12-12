@@ -1,6 +1,6 @@
 import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
-import { ApiError } from "./api-error";
+import { ApiError, markPackageRecheckRequired } from "./api-error";
 import {
   AUTH_OWNER_KEY,
   assertAccountEpoch,
@@ -61,17 +61,21 @@ function identityKey(identity: {
 }
 
 async function credentialsUnlocked(epoch?: string, owner?: string) {
-  await assertAccountReady();
-  if (epoch !== undefined) await assertAccountEpoch(epoch);
-  const session = await getPortalSession();
-  if (!session) {
-    if (owner || (await browser.storage.local.get(AUTH_OWNER_KEY))[AUTH_OWNER_KEY])
-      throw new ApiError(401, "Sign in again to recover paid improvements");
-    return null;
+  try {
+    await assertAccountReady();
+    if (epoch !== undefined) await assertAccountEpoch(epoch);
+    const session = await getPortalSession();
+    if (!session) {
+      if (owner || (await browser.storage.local.get(AUTH_OWNER_KEY))[AUTH_OWNER_KEY])
+        throw new ApiError(401, "Sign in again to recover paid improvements");
+      return null;
+    }
+    const current = identityKey(session.identity);
+    if (owner !== undefined && owner !== current) throw new Error("Account changed");
+    return { owner: current, headers: { Authorization: `Bearer ${session.session_token}` } };
+  } catch (error) {
+    throw markPackageRecheckRequired(error);
   }
-  const current = identityKey(session.identity);
-  if (owner !== undefined && owner !== current) throw new Error("Account changed");
-  return { owner: current, headers: { Authorization: `Bearer ${session.session_token}` } };
 }
 
 async function credentials(epoch?: string, owner?: string) {
@@ -84,6 +88,13 @@ async function digest(value: string): Promise<string> {
 }
 
 const VERIFIED_PAID_ABSENCE = Symbol("verified paid absence");
+const PAID_LOOKUP_DISABLED = Symbol("paid lookup disabled");
+type PaidFallbackStatus = NonNullable<RateLimitInfo["paid_access_status"]>;
+type PaidAttemptOutcome =
+  | ImproveResponse
+  | typeof VERIFIED_PAID_ABSENCE
+  | typeof PAID_LOOKUP_DISABLED
+  | null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -100,6 +111,22 @@ function isRateLimitInfo(value: unknown): value is RateLimitInfo {
 }
 
 async function call(
+  path: string,
+  owner: string,
+  epoch?: string,
+  signal?: AbortSignal,
+  body?: unknown,
+) {
+  try {
+    return await paidRequest(path, owner, epoch, signal, body);
+  } catch (error) {
+    if (path === "/v1/paid-access" || path === "/v1/paid-limits")
+      throw markPackageRecheckRequired(error);
+    throw error;
+  }
+}
+
+async function paidRequest(
   path: string,
   owner: string,
   epoch?: string,
@@ -156,13 +183,11 @@ async function call(
         throw error;
       /* A non-JSON outage is still an outage. */
     }
-    // Only the explicit verified-absence code permits legacy installation quota.
-    if (
-      ["/v1/paid-access", "/v1/paid-limits"].includes(path) &&
-      ((response.status === 403 && code === "paid_access_denied") ||
-        (response.status === 503 && code === "paid_access_disabled"))
-    )
-      return VERIFIED_PAID_ABSENCE;
+    // Both permit installation execution, but only denial verifies package absence.
+    if (["/v1/paid-access", "/v1/paid-limits"].includes(path)) {
+      if (response.status === 403 && code === "paid_access_denied") return VERIFIED_PAID_ABSENCE;
+      if (response.status === 503 && code === "paid_access_disabled") return PAID_LOOKUP_DISABLED;
+    }
     throw new ApiError(response.status, detail);
   }
   const value: unknown = await response.json();
@@ -212,16 +237,21 @@ function pause(signal?: AbortSignal): Promise<void> {
 type LogicalInput = Pick<ImproveRequest, "text" | "audience_mode" | "goal">;
 
 async function journalKey(owner: string, req: LogicalInput): Promise<string> {
-  const input = JSON.stringify([req.text, req.audience_mode ?? "ai", req.goal ?? "general"]);
-  return `paid_operation_${await digest(owner)}_${await digest(input)}`;
+  try {
+    const input = JSON.stringify([req.text, req.audience_mode ?? "ai", req.goal ?? "general"]);
+    return `paid_operation_${await digest(owner)}_${await digest(input)}`;
+  } catch (error) {
+    throw markPackageRecheckRequired(error);
+  }
 }
 
 interface Flight {
   controller: AbortController;
   waiters: number;
-  promise: Promise<ImproveResponse | null>;
+  promise: Promise<PaidAttemptOutcome>;
   journal?: Journal;
   cancelAttempted?: boolean;
+  packageRecheckOnFailure?: boolean;
 }
 const flights = new Map<string, Flight>();
 const cancellationFences = new Map<string, Map<string | Flight, Promise<void>>>();
@@ -351,7 +381,7 @@ function subscribe(
   flight: Flight,
   signal: AbortSignal | undefined,
   onExplicit: () => Promise<void>,
-): Promise<ImproveResponse | null> {
+): Promise<PaidAttemptOutcome> {
   flight.waiters++;
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -397,7 +427,8 @@ async function runPaid(
   epoch: string | undefined,
   validateNew: () => void,
   flight: Flight,
-): Promise<ImproveResponse | null> {
+): Promise<PaidAttemptOutcome> {
+  flight.packageRecheckOnFailure = true;
   let journal = await withPortalAccountLock(async () => {
     await assertAccountReady();
     if (epoch !== undefined) await assertAccountEpoch(epoch);
@@ -405,9 +436,14 @@ async function runPaid(
     return saved;
   });
   if (!journal) {
-    validateNew();
+    try {
+      validateNew();
+    } catch (error) {
+      flight.packageRecheckOnFailure = false;
+      throw error;
+    }
     const authority = await call("/v1/paid-access", auth.owner, epoch, signal);
-    if (authority === VERIFIED_PAID_ABSENCE) return null;
+    if (authority === VERIFIED_PAID_ABSENCE || authority === PAID_LOOKUP_DISABLED) return authority;
     journal = await withPortalAccountLock(async () => {
       await assertAccountReady();
       if (epoch !== undefined) await assertAccountEpoch(epoch);
@@ -480,6 +516,8 @@ async function runPaid(
       throw new ApiError(
         409,
         `Paid improvement ${operation.status}; retry to start a new operation`,
+        undefined,
+        "paid_operation_terminal",
       );
     signal?.throwIfAborted();
     const result = { ...operation.result };
@@ -538,6 +576,8 @@ export const paidImprovements = {
       const key = await journalKey(auth.owner, req);
       const journal = (await browser.storage.local.get(key))[key] as Journal | undefined;
       return { auth, key, journal };
+    }).catch((error: unknown) => {
+      throw markPackageRecheckRequired(error);
     });
     if (!captured) return async () => {};
     const { auth, key, journal } = captured;
@@ -580,11 +620,18 @@ export const paidImprovements = {
         await browser.storage.local.remove(key);
     });
   },
-  async limits(epoch?: string): Promise<RateLimitInfo | null> {
+  async limits(
+    epoch?: string,
+    onFallback?: (status: PaidFallbackStatus) => void,
+  ): Promise<RateLimitInfo | null> {
     const auth = await credentials(epoch);
     if (!auth) return null;
     const limits = await call("/v1/paid-limits", auth.owner, epoch);
-    return limits === VERIFIED_PAID_ABSENCE ? null : (limits as RateLimitInfo);
+    if (limits === VERIFIED_PAID_ABSENCE || limits === PAID_LOOKUP_DISABLED) {
+      onFallback?.(limits === VERIFIED_PAID_ABSENCE ? "absent" : "disabled");
+      return null;
+    }
+    return limits as RateLimitInfo;
   },
   async hasRecovery(req: LogicalInput, epoch?: string): Promise<boolean> {
     const auth = await credentials(epoch);
@@ -630,6 +677,7 @@ export const paidImprovements = {
     signal?: AbortSignal,
     epoch?: string,
     validateNew: () => void = () => {},
+    onFallback?: (status: PaidFallbackStatus) => void,
   ): Promise<ImproveResponse | null> {
     signal?.throwIfAborted();
     const auth = await credentials(epoch);
@@ -663,6 +711,9 @@ export const paidImprovements = {
       const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };
       created.promise = Promise.resolve()
         .then(() => runPaid(req, auth, key, controller.signal, epoch, validateNew, created))
+        .catch((error: unknown) => {
+          throw created.packageRecheckOnFailure ? markPackageRecheckRequired(error) : error;
+        })
         .finally(() => {
           if (flights.get(key) === created) flights.delete(key);
         });
@@ -674,6 +725,10 @@ export const paidImprovements = {
     );
     signal?.throwIfAborted();
     await credentials(epoch, auth.owner);
+    if (result === VERIFIED_PAID_ABSENCE || result === PAID_LOOKUP_DISABLED) {
+      onFallback?.(result === VERIFIED_PAID_ABSENCE ? "absent" : "disabled");
+      return null;
+    }
     return result ? { ...result } : null;
   },
 

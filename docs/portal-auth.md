@@ -696,3 +696,341 @@ Canceled/failed native sign-in attempts become terminal independently of deletio
 Library deletion and local save resolve the active key inside the mutation lock. Remote saves bind their reservation there and refuse to commit after the active account changes.
 
 Callback progress/recovery instructions and account-state changes use persistent polite, atomic status regions. The account region exists empty before the first status response, so asynchronous guest/sign-in/reauthentication/outage transitions update an existing accessible node.
+
+## Extension purchase and balance (DEV-959)
+
+`GET /v1/auth/config` now also returns `purchase_url` (null when login is
+unconfigured or `PORTAL_PAID_ACCESS_ENABLED=false`). Login's `enabled` flag remains
+independent, so a login-only rollout keeps sign-in and installation execution
+without advertising a package this backend cannot currently honor. It uses the configured Portal authorization origin and region,
+with `/{region}/products/prompt_optimizer`, matching the product-card handoff
+in DEV-962 and the Portal route at revision `bfabca05e8078932237f4fb22373d072bfc4f05f`.
+The commercial product ID is `prompt_optimizer`; `prompt-optimizer` is the technical
+consumer/source ID. The retired `/ru/auth-checkout` route returns 404. No credentials, account identifiers, price or assumed quantity
+are put in this URL. Existing clients can ignore the additive field. Chrome
+validates the public URL; local HTTP uses the same explicit loopback-only opt-in
+as login. An older backend without this field keeps login and guest execution,
+but does not expose a purchase button. Mounted editors disable the cached offer
+when paid lookup is disabled or account/package status becomes unavailable.
+Each click refreshes account/purchase readiness before opening the Portal, using
+the fresh URL only. A newer disabled/outage signal during that validation blocks
+navigation, and a failed account refresh clears the cached URL. Navigation is
+authorized after React commits the validated status together with current quota
+readiness, so same-turn pending/unavailable signals revoke a queued purchase too.
+
+The shared account control used by popup, sidepanel and standalone editors shows
+the verified account ID (delegated identity contains no email/display name),
+server-reported purchased/available units and temporary reservations. Verified
+paid absence, confirmed exhaustion, temporary reservations and lookup failure
+have separate messages. `paid_access_status=absent` records a verified empty
+entitlement, while `disabled` records that the paid lookup was not performed;
+both permit the existing installation execution fallback, but only `absent` sets
+`paid_capability_absent=true`. Disabled lookup never claims that no package was
+purchased. Email request/confirmation updates installation counters while preserving
+the latest package observation; a late email reply cannot replace a newer paid
+snapshot or clear a paid lookup outage. A successful installation result likewise
+cannot replace an already observed paid package with its earlier access lookup.
+The editor revalidates the account balance after such a fallback result while
+retaining installation provenance for its display/copy analytics. The fresh read
+can confirm either current capacity or that the package is no longer available.
+Paid-result quota is likewise separate from result delivery: if a quota read or
+accepted state/outage observation overlaps the improvement, the editor preserves
+that observation and revalidates after delivering the result. This includes a
+lookup already outstanding at submission, so bundled quota cannot overwrite a
+newer balance, disabled lookup or unavailable state. A failed refresh hides stale available
+capacity and zero-balance banners/styling in the account control and header, and
+Retry requests server data again. The healthy account panel labels its manual
+lookup action Refresh; Retry is reserved for unavailable data. An active package
+read announces Checking package and disables its refresh control instead of
+reporting a failure or starting a duplicate lookup. Installation availability and package-lookup
+availability are tracked separately: a successful email reply can restore the
+fresh installation counter while a signed-in account still sees its package
+lookup outage. An email reply cannot restore an unavailable paid snapshot.
+Guest quota warnings and the email-verification entry point depend on installation
+availability, so a successful code request keeps verification reachable even if
+the separate package lookup is unavailable. A pending email challenge also has a
+separate resume action outside quota-status banners. Later focus or periodic
+lookup failures hide stale quota, but cannot remove the code-entry action. An explicit limits Retry is also available
+without login or a pending challenge, including when a guest's cached zero quota
+keeps new improvement disabled.
+The editor owns code-request publication independently of the modal lifecycle.
+A successful reply after dismissal still publishes its challenge; replies from
+an unmounted editor cannot publish. Accepted replies are ordered by request order:
+a reply older than the latest successful request cannot replace that challenge,
+but a later rejected send (including cooldown 429) does not discard an earlier
+successful challenge.
+Once the installation bonus is confirmed, a delayed pending-challenge reply
+cannot replace that confirmation or its credited quota. Guest
+email-bonus copy explicitly distinguishes free installation quota from purchase.
+
+Purchase opens an ordinary Portal tab. Its opening, closing, cancellation and
+return never create local authority or change balance. On focus, reopening, the
+existing periodic refresh, or manual Retry, the editor reads current limits from
+the backend. The existing session/owner guards and account boundary retain
+cross-device server authority and clear old account data on account changes or
+logout. An expired/revoked retained session requires reauthentication; it cannot
+silently become a guest improvement.
+
+`result_displayed`, regeneration and copy/insert events carry `quota_source`
+from the server result (`paid_receipt` also establishes paid provenance). That
+source persists with result drafts, survives delivery acknowledgment and is set
+to paid when reopening paid history. The analytics envelope uses `user_plan=paid`
+for paid results and `free` for explicit installation execution. Events without
+known execution provenance use `signed_in` for a retained account and `free` for
+a guest; a submission does not claim that a debit succeeded. First-copy events
+retain the result source. API-error events also retain a known paid quota source,
+so reserved/exhausted paid refusals are classified as paid. Matching-key,
+server-confirmed terminal paid-operation failures also retain paid analytics
+attribution, including terminal operation DTOs reached through polling or replay
+after a lost response. Their UI quota-refusal field stays unchanged, so provider 429 errors
+are not relabeled as reservation/exhaustion refusals. Display/copy events never debit usage: only committed
+backend execution does that.
+
+The manual limits retry stays available while either execution limits or package
+availability remain unavailable. Confirming an email bonus can restore guest
+execution without clearing the failed package lookup; retrying that lookup also
+restores eligible checkout after it succeeds.
+
+A successful email-code reply after closing its dialog preserves the pending
+verification. If publishing its installation counters invalidates a package lookup
+already in flight (for example after returning from checkout), the editor starts a
+replacement lookup so the new paid balance becomes available without another
+focus or poll. If a newer installation snapshot was accepted while the email
+request was pending, only its verification details are published unless the
+email response carries a strictly later, valid reset date. That later period's
+allowance is applied; otherwise the observed counters, reset date and availability
+state remain intact. Publishing those
+verification details also fences older in-flight reads and replaces them, so a
+pre-challenge response cannot erase the accepted code.
+
+Local verification on 2026-12-09 includes mocked server-confirmation/cancellation
+paths for popup and sidepanel, balance outage/retry, account clearing and restored
+paid-copy analytics. Full backend tests ran with separate disposable PostgreSQL,
+Redis, actual Caddy log encoding and the actual Portal consumer at revision
+`bfabca05e8078932237f4fb22373d072bfc4f05f`. These automated tests are separate
+from the [Chrome acceptance run recorded in DEV-959](https://linear.app/paveldik/issue/DEV-959).
+On 2026-12-10, extension revision `4f3b694` and local Portal revision `112a51c7`
+completed a purchase through test billing (LBX 043). The extension opened the
+100-improvement, 10 ₽ non-expiring offer and showed a confirmed **100/100** balance
+for the buyer after payment in one Chrome profile. The ticket contains the
+protocol, screenshot and billing/Portal reconciliation attachment. That run did
+not execute a paid improvement and does not establish acceptance of later commits.
+
+Second-installation acceptance remains open: sign into the same account on a
+second installation and verify that it shows the current package and balance
+without reinstalling or repurchasing. The recorded single-profile purchase does
+not cover that check.
+
+Checkout validation follows the latest accepted account-status refresh when focus
+supersedes the request started by a Buy click. The click remains pending until
+that refresh succeeds or fails; account changes and unmounting cancel it. A
+successful result's background balance revalidation does not repeat an email
+bonus offer already shown for that result.
+
+Email requests may return a bonus confirmed in another editor while delivery was
+pending. Confirmed current-period quota is applied with its credited allowance.
+An older-period confirmation preserves newer counters, closes the form and
+revalidates the current allowance. Installation API failures retain their known
+request quota source in analytics independently of paid admission error metadata.
+
+The extension background supplies a product-card URL only for a verified editor
+context allowed to execute paid work. AUTH_STATUS uses the same sender/window check as GET_LIMITS
+and IMPROVE_REQUEST, including initial status and click-time validation. Private
+or unresolved toolbar contexts retain installation execution without checkout.
+Signed-in checkout also waits for a verified paid/absent package observation;
+guest checkout remains available in an eligible normal context.
+
+Email confirmation also replaces a package lookup invalidated by publishing its
+installation counters. Until that replacement settles, the signed-in package
+panel hides its pending observation and disables Buy, while confirmed installation
+quota remains usable. A healthy guest retains checkout; replacement alone does
+not represent failed authority. Previously recorded lookup failures remain until
+a successful full check, and failure leaves manual retry available. This balance
+recheck does not show another email bonus offer.
+
+Email-code replies use the same package revalidation gate as confirmation when
+their publication replaces an outstanding read. This includes metadata-only
+challenge publication after another quota observation. Signed-in Buy stays
+disabled and pending absence messaging stays hidden until the replacement settles;
+healthy guest checkout, verification and fresh installation counters remain available.
+
+A matching-key, retired paid admission refusal retains paid analytics provenance
+for service failures as well as quota refusals. Its UI quota metadata remains
+unchanged: a verified 503 service refusal is not presented as paid exhaustion.
+Unverified refusals and unknown paid-service outages do not gain that provenance.
+
+A late installation result that invalidates an outstanding package read uses the
+same pending-read gate: retain the improvement and replace the fenced read.
+Signed-in checkout waits; healthy guest checkout stays available. If newer paid
+state already superseded the installation result, preserve it while refreshing.
+An actual recorded failure remains separate, and the balance recheck does not
+reopen a dismissed bonus form.
+
+The Improve preflight check for reserved installation quota uses the same lookup
+failure handling as other quota reads. An active/current HTTP, transport or
+invalid-response failure hides stale package data and disables Buy until a
+successful retry. A superseded or canceled check cannot invalidate a newer quota
+observation or publish a stale error.
+
+Quota reads share one lifecycle for initial load, focus, periodic refresh, manual
+retry, recovery and Improve preflight. Starting a read marks package readiness
+pending; only the newest read can end that pending state. Every path settles it
+in finally, including ignored responses and canceled Improve actions. Signed-in
+checkout waits for the current package read; normal guest checkout does not.
+Cached execution counters remain separate from package readiness. Canceling
+Improve prevents execution but does not discard an otherwise-current quota read.
+
+Email confirmation is owned by the editor, like code requests. Closing its dialog
+does not discard a confirmed bonus; replacing/unmounting the editor does. A late
+confirmation preserves newer-period or already-confirmed spending counters and
+revalidates when required. Terminal server confirmation takes precedence over a
+newer pending challenge, without allowing an older challenge to demote a bonus.
+
+Async completion owns only its original error. Email confirmation records the
+quota refusal present at submission and may clear that exact instance only once
+accepted quota has positive capacity, including after deferred revalidation. It
+cannot clear a later Improve failure or an unrelated service error. A save that
+finishes after the draft/editor changes completes its storage work without
+publishing an old error or starting quota recovery for the new editor.
+
+Installation results retain their delivered text and provenance but cannot undo
+an already-confirmed bonus or replace a newer accepted allowance period. Their
+bundled stale quota is discarded and refreshed after delivery so the server's
+actual debit remains authoritative. Ordinary current-period result debits still
+apply normally.
+Overlapping confirmations retain each captured quota-error owner, so reverse
+completion order cannot strand a resolved error or clear a newer unrelated one.
+A bundled installation balance that would restore spending already observed in
+the same period and entitlement is also revalidated. This is not a permanent cap:
+a fresh backend lookup can publish legitimately refunded capacity.
+
+Package authority invalidation is an explicit error contract rather than a toast
+or HTTP-status inference. Paid credential proof, entitlement reads, and paid
+execution failures carry `package_recheck_required` through the background DTO;
+a disabled paid lookup followed by a failed installation execution carries it
+too. This preserves the original error class/status and quota attribution. Abort,
+pre-routing input validation, ordinary guest execution and installation failures
+after verified package absence do not acquire the marker.
+
+The editor's common package invalidation advances the quota mutation fence and
+marks package readiness unavailable. An earlier in-flight GET_LIMITS therefore
+cannot restore stale absence or enable Buy after the failure. A new successful
+package check is required; installation counters remain separate from package
+readiness. Full limits failures use the same invalidation fence.
+Authenticated recovery snapshot and journal-key preparation failures use that
+same contract, including failures before Improve reaches the paid HTTP request.
+
+The header uses freshness of the quota source it displays: a paid-source counter,
+accessible label, title and tooltip become unavailable when package authority is
+invalidated, while an independently healthy installation counter stays visible.
+
+Save ownership follows the displayed result and editor lifetime, separately from
+draft navigation. Opening Library, editing the draft or changing its goal does
+not discard a failure for that saved result; New, a new Improve attempt, restored
+replacement results and owner changes end that ownership. Later errors retain
+their own ownership.
+
+A resumed pending email challenge stays open, including its partially entered
+code, during focus/poll refreshes for the same challenge. Interaction with an
+automatic offer also establishes explicit form ownership. Untouched automatic
+offers may close when quota returns; terminal confirmation, dismissal or a
+superseding challenge still close the form.
+
+Installation-only sender contexts carry `paid_context_ineligible` through limits
+and improvement results. The account panel explains that only installation quota
+is available in that context rather than reporting a package outage or offering
+a package retry. Authentication controls remain available; private/unresolved
+contexts still cannot expose checkout.
+
+Email form ownership records this editor's send intent before awaiting delivery.
+The server commits a challenge first, so focus/poll can observe that same send
+while its reply is still pending. Matching canonical email and the first accepted
+challenge deadline preserve the busy draft; a later different challenge retires
+it. Matching inactive cleanup during a failed delivery preserves the form long
+enough to show the delivery error, without reviving an expired successful send.
+
+Request replies cannot overwrite a later observed challenge or revive a challenge
+already observed inactive. A terminal bonus confirmation returned by a request
+reply outranks pending request order. Form reconciliation is separate from quota
+publication, so metadata-only replies preserve counter freshness and package
+availability. Address comparison normalizes the original domain through IDNA before applying
+mailbox lowercase/NFC identity. This preserves Unicode domain mappings such as
+uppercase Greek sigma. Equivalent ISO timestamps identify the same deadline.
+Shared timestamp comparison explicitly distinguishes unknown timestamps; callers
+retain raw equality only where legacy challenge identity requires it. The protocol has no request ID: an
+external same-address challenge observed before any accepted local deadline
+cannot be attributed uniquely; subsequent changed deadlines remain distinguishable.
+
+
+An installation result bundles counters and email metadata sampled together on
+its earlier server execution. If a newer accepted observation has changed the
+email challenge (address, resend deadline or pending state), the editor keeps
+that observation and revalidates limits after delivering the text, even when the
+bundled balance is equal or lower. Guest results use the same refresh. This
+prevents replacing a new code or reviving an inactive one; proven terminal bonus
+credit still takes precedence. The fresh lookup observes the actual debit
+without allowing the older bundle to reconcile the email form.
+
+When publishing any installation result invalidates a still-pending limits read,
+the editor starts a replacement read. This applies to guests and legacy responses
+without a quota-source field, as well as signed-in installation fallback. Only
+the replacement may publish; an old read cannot clear its pending ownership.
+
+
+A verified package absence followed by an installation execution failure carries
+`verified_paid_absence` through the error DTO without changing the original error
+class or analytics provenance. If the editor still shows the conflicting paid
+snapshot from submission, it retires that balance and rechecks once. A separate
+package-observation revision protects newer accepted package checks or outages;
+email metadata and installation-only updates do not count as newer package proof.
+Already verified installation quota and aborts retain their existing handling.
+
+Dismissing an old Save error while retrying the same result does not hide a new
+failure. Only a newer visible error, replaced result or changed editor lifetime
+suppresses that completion. Account Refresh reads balance without repeating a
+dismissed email offer. An accepted code sent by a dismissed form remains resumable
+while a newer form keeps its own address, send outcome and cooldown error; real
+external replacement and terminal confirmation still supersede the form.
+
+
+Email reconciliation tracks all unsettled sends for the editor lifetime, including
+sends whose form was dismissed. Either a limits read or the request reply can
+observe their committed challenge. This observation can preserve a newer
+unfinished draft and its own delivery/cooldown error, but cannot take ownership
+from a newer form that already received or resumed an accepted code. Ownership
+records the actual email/code phase: Change email creates an editable draft,
+while code entry and resends retain code ownership, regardless of send status.
+The first changed
+identity is retained even while no form is open, so a later external replacement
+is distinguishable. Settled sends leave the in-memory set; editor cleanup clears it.
+
+A form retired by replacement or expiry cannot be reopened by an automatic bonus
+offer in the same quota publication. Untouched automatic code forms retain a
+challenge baseline too and retire on expiry, rather than keeping an invalid code
+stage mounted. Explicit verification can still be opened with current metadata.
+
+The account area is limited to 35% of the shared editor container and scrolls
+internally. Paid history can be expanded/collapsed with keyboard-accessible state;
+each expansion refreshes the list, and collapse invalidates pending completions.
+This preserves access to the draft and Improve through the editor's existing
+scrolling at small sidepanel sizes, including 360×480 with a 50-row history.
+
+
+Successful REQUEST_EMAIL_BONUS publication carries its producing send intent into
+reconciliation in both full-quota and metadata-only paths. It is not attributed
+by the first matching address in the unsettled set: overlapping same-address
+requests can acquire the server lock in either order. The exact reply still
+respects accepted-request ordering, observed deadlines and terminal priority.
+
+A failed email-address draft retains a bounded cleanup-observation identity after
+its request settles. The first matching inactive observation for the attempted
+address can arrive after the delivery error, without losing a corrected input or
+the error. Repeated observations of that identity are harmless; a new identity,
+other address, active replacement or terminal confirmation still supersedes it.
+Starting a new send clears this failure observation. This state belongs to the
+editable form and does not keep a settled request in the unsettled-send set.
+
+A first GET_LIMITS observation for concurrent same-address sends still lacks a
+server request identifier and cannot be uniquely attributed. Exact request replies
+carry their local producer; the existing first-observation protocol limitation
+applies to uncorrelated limits reads.

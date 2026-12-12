@@ -10,13 +10,19 @@ export function EmailBonusModal({
   onConfirmed,
   initialQuota,
   onPending,
+  requestEmail,
+  confirmEmail,
   closeLabel,
+  onInteract,
 }: {
   onClose: () => void;
-  onConfirmed: (info: RateLimitInfo) => void;
+  onConfirmed?: (info: RateLimitInfo) => void;
   initialQuota?: RateLimitInfo | null;
   onPending?: (info: RateLimitInfo) => void;
+  requestEmail?: (email: string) => Promise<void>;
+  confirmEmail?: (code: string) => Promise<void>;
   closeLabel?: string;
+  onInteract?: (stage: "email" | "code") => void;
 }) {
   const t = useT();
   const dialog = useRef<HTMLDivElement>(null);
@@ -63,6 +69,10 @@ export function EmailBonusModal({
   const [clock, setClock] = useState(Date.now());
   const inFlight = useRef(false);
   const interacted = useRef(false);
+  const markInteracted = (nextStage = stage) => {
+    interacted.current = true;
+    onInteract?.(nextStage);
+  };
   useEffect(() => {
     if (interacted.current || !initialQuota?.verification_pending || !initialQuota.email) return;
     setEmail(initialQuota.email);
@@ -87,10 +97,16 @@ export function EmailBonusModal({
     return () => clearInterval(timer);
   }, [stage]);
   const send = async () => {
-    const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
+    if (requestEmail) {
+      await requestEmail(email);
+    } else {
+      const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
+      if (!active.current) return;
+      const pending = extractRateLimitResponse(response);
+      if (pending) onPending?.(pending);
+    }
     if (!active.current) return;
-    const pending = extractRateLimitResponse(response);
-    if (pending) onPending?.(pending);
+    markInteracted("code");
     setStage("code");
     setCode("");
     setResendAt(Date.now() + 60_000);
@@ -102,7 +118,7 @@ export function EmailBonusModal({
       setError(t.emailBonusConsentRequired);
       return;
     }
-    interacted.current = true;
+    markInteracted();
     inFlight.current = true;
     setBusy(true);
     setError("");
@@ -120,12 +136,13 @@ export function EmailBonusModal({
     event.preventDefault();
     void run(async () => {
       if (stage === "email") return send();
+      if (confirmEmail) return confirmEmail(code);
       const response = await browser.runtime.sendMessage({ type: "CONFIRM_EMAIL_BONUS", code });
       if (!active.current) return;
       const info = extractRateLimitResponse(response);
       if (!info || !info.email_verified || !info.bonus_claimed)
         throw new Error(t.errorGenericFallback);
-      onConfirmed(info);
+      onConfirmed?.(info);
     });
   };
   const keyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -188,7 +205,7 @@ export function EmailBonusModal({
               placeholder="your@email.com"
               value={email}
               onChange={(e) => {
-                interacted.current = true;
+                markInteracted();
                 setEmail(e.target.value);
               }}
               readOnly={busy}
@@ -207,7 +224,7 @@ export function EmailBonusModal({
                 placeholder="000000"
                 value={code}
                 onChange={(e) => {
-                  interacted.current = true;
+                  markInteracted();
                   setCode(e.target.value);
                 }}
                 readOnly={busy}
@@ -270,7 +287,7 @@ export function EmailBonusModal({
               aria-disabled={busy}
               onClick={() => {
                 if (inFlight.current) return;
-                interacted.current = true;
+                markInteracted("email");
                 setStage("email");
                 setError("");
               }}

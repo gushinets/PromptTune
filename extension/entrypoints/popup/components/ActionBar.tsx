@@ -4,6 +4,7 @@ import { useT } from "@shared/i18n";
 import { resolveBrowserTarget, SourceSessionEndedError } from "@shared/browser-target";
 import { trackEvent } from "@shared/analytics";
 import type { AnalyticsSource } from "@shared/analytics-types";
+import type { RateLimitInfo } from "@shared/types";
 
 interface ActionBarProps {
   improved: string;
@@ -14,6 +15,7 @@ interface ActionBarProps {
   saveDisabled?: boolean;
   onSave: () => Promise<boolean>;
   requestId: string | null;
+  quotaSource?: RateLimitInfo["quota_source"];
   source: AnalyticsSource;
   model?: string | null;
   latencyMs?: number | null;
@@ -96,6 +98,7 @@ export function ActionBar({
   saveDisabled = false,
   onSave,
   requestId,
+  quotaSource,
   source,
   model,
   latencyMs,
@@ -126,6 +129,7 @@ export function ActionBar({
           "result_copied",
           {
             request_id: requestId,
+            quota_source: quotaSource,
             copy_method: "copy_button",
             model,
             latency_ms: latencyMs,
@@ -172,6 +176,7 @@ export function ActionBar({
           "result_copied",
           {
             request_id: requestId,
+            quota_source: quotaSource,
             copy_method: "insert_button",
             model,
             latency_ms: latencyMs,
