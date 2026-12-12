@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { sendViewMessage } from "@shared/paid-context";
 import { useT } from "@shared/i18n";
 import type { PaidOperation } from "@shared/types";
@@ -15,6 +15,8 @@ export function PaidHistory({
   onOpenIntent?: () => () => boolean;
 }) {
   const t = useT();
+  const contentId = useId();
+  const [expanded, setExpanded] = useState(false);
   const [operations, setOperations] = useState<PaidOperation[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -29,6 +31,7 @@ export function PaidHistory({
     setHasMore(false);
     setFailed(false);
     setBusy(false);
+    setExpanded(false);
     return () => {
       invalidate();
     };
@@ -76,6 +79,7 @@ export function PaidHistory({
         if (isOpenCurrent && !isOpenCurrent()) return;
         onOpen(response.operation);
         setOperations(null);
+        setExpanded(false);
       } else {
         if (!Array.isArray(response.operations)) throw new Error("History unavailable");
         setHasMore(response.operations.length === 50);
@@ -90,41 +94,58 @@ export function PaidHistory({
 
   return (
     <div className="paid-history">
-      <button type="button" disabled={disabled || busy} onClick={() => void load()}>
+      <button
+        type="button"
+        disabled={disabled}
+        aria-expanded={expanded}
+        aria-controls={contentId}
+        onClick={() => {
+          if (expanded) {
+            invalidate();
+            setBusy(false);
+            setExpanded(false);
+          } else {
+            setExpanded(true);
+            void load();
+          }
+        }}
+      >
         {t.paidHistory}
       </button>
-      {operations && (
-        <div>
-          {!hasMore && operations.filter((op) => op.status === "succeeded").length === 0 && (
-            <p role="status">{t.paidHistoryEmpty}</p>
-          )}
-          <ul>
-            {operations
-              .filter((op) => op.status === "succeeded")
-              .map((op) => (
-                <li key={op.operation_id}>
-                  <button
-                    type="button"
-                    disabled={disabled || busy}
-                    onClick={() => void load(op.operation_id)}
-                  >
-                    {op.original_text.slice(0, 100)}
-                  </button>
-                </li>
-              ))}
-          </ul>
-          {hasMore && (
-            <button
-              type="button"
-              disabled={disabled || busy}
-              onClick={() => void load(undefined, true)}
-            >
-              {t.paidHistoryOlder}
-            </button>
-          )}
-        </div>
-      )}
-      {failed && <p role="status">{t.paidHistoryError}</p>}
+      <div id={contentId} hidden={!expanded}>
+        {operations && (
+          <div>
+            {!hasMore && operations.filter((op) => op.status === "succeeded").length === 0 && (
+              <p role="status">{t.paidHistoryEmpty}</p>
+            )}
+            <ul>
+              {operations
+                .filter((op) => op.status === "succeeded")
+                .map((op) => (
+                  <li key={op.operation_id}>
+                    <button
+                      type="button"
+                      disabled={disabled || busy}
+                      onClick={() => void load(op.operation_id)}
+                    >
+                      {op.original_text.slice(0, 100)}
+                    </button>
+                  </li>
+                ))}
+            </ul>
+            {hasMore && (
+              <button
+                type="button"
+                disabled={disabled || busy}
+                onClick={() => void load(undefined, true)}
+              >
+                {t.paidHistoryOlder}
+              </button>
+            )}
+          </div>
+        )}
+        {failed && <p role="status">{t.paidHistoryError}</p>}
+      </div>
     </div>
   );
 }

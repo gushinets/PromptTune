@@ -26,6 +26,7 @@ vi.mock("@shared/i18n", () => ({
     packagePurchaseError: "Could not open purchase",
     packageNoPackage: "No purchased package",
     packageUnavailable: "Package unavailable",
+    packageChecking: "Checking package…",
     packageContextIneligible:
       "Only installation quota is available in this context. Open a regular browser window to use a paid package.",
     packageNotChecked: "Paid package cannot be checked right now",
@@ -477,7 +478,7 @@ it.each([
   async (_label, quota) => {
     await mountPackage(quota);
     await act(async () => root.render(<AccountControl quota={quota} quotaLookupPending />));
-    expect(host.textContent).toContain("Package unavailable");
+    expect(host.textContent).toContain("Checking package…");
     expect(host.textContent).not.toContain("No purchased package");
     expect(host.textContent).not.toContain("Available 7");
     expect(buyButton()!.disabled).toBe(true);
@@ -956,7 +957,6 @@ it.each([
 });
 
 it.each([
-  ["pending", paidQuota, true],
   ["unverified", { ...paidQuota, quota_source: "installation" as const }, false],
   ["disabled", { ...paidQuota, paid_access_status: "disabled" as const }, false],
 ])("offers Retry when package authority is %s", async (_label, quota, quotaLookupPending) => {
@@ -1018,5 +1018,47 @@ it.each(["logout", "epoch", "unmount", "newer-focus"] as const)(
       expect(browser.tabs.create).not.toHaveBeenCalled();
       expect(buyButton()!.disabled).toBe(false);
     }
+  },
+);
+
+it.each([false, true])(
+  "shows a checking state without a duplicate package retry (priorFailure=%s)",
+  async (priorFailure) => {
+    const retry = vi.fn();
+    await mountPackage(paidQuota, priorFailure, retry);
+    await act(async () =>
+      root.render(
+        <AccountControl
+          quota={paidQuota}
+          quotaUnavailable={priorFailure}
+          quotaLookupPending
+          onRetryQuota={retry}
+        />,
+      ),
+    );
+    expect(host.querySelector(".package-status")?.textContent).toBe("Checking package…");
+    expect(host.querySelector(".package-status")?.textContent).not.toContain("unavailable");
+    const checking = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Checking package…",
+    );
+    expect(checking?.disabled).toBe(true);
+    expect(
+      [...host.querySelectorAll("button")].some((button) => button.textContent === "Retry"),
+    ).toBe(false);
+    const statusReads = requests.length;
+    await act(async () => checking!.click());
+    expect(retry).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(statusReads);
+    expect(buyButton()!.disabled).toBe(true);
+    await act(async () =>
+      root.render(<AccountControl quota={paidQuota} quotaUnavailable onRetryQuota={retry} />),
+    );
+    expect(host.querySelector(".package-status")?.textContent).toBe("Package unavailable");
+    const failedRetry = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Retry",
+    )!;
+    expect(failedRetry.disabled).toBe(false);
+    await act(async () => failedRetry.click());
+    expect(retry).toHaveBeenCalledOnce();
   },
 );

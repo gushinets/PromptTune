@@ -408,11 +408,14 @@ function OptimizerApp({
         !initialQuotaSnapshot.bonus_claimed,
       ),
   );
+  const automaticEmailChallenge = useRef(showEmailBonus ? (initialQuotaSnapshot ?? null) : null);
   // Resumed or engaged challenges survive routine allowance refreshes. An
   // untouched automatic exhaustion offer disappears when capacity returns.
   const explicitEmailBonus = useRef<{
     challenge: RateLimitInfo | null;
     sendState: "idle" | "sending" | "sent" | "failed";
+    requestedEmail?: string;
+    stage: "email" | "code";
   } | null>(null);
   const emailSendIntent = useRef<{
     editor: NonNullable<typeof explicitEmailBonus.current>;
@@ -420,8 +423,18 @@ function OptimizerApp({
     submitted: RateLimitInfo | null;
     observed: RateLimitInfo | null;
   } | null>(null);
-  const engageEmailBonus = () => {
-    explicitEmailBonus.current ??= { challenge: quotaSnapshot.current, sendState: "idle" };
+  const unsettledEmailSends = useRef(new Set<NonNullable<typeof emailSendIntent.current>>());
+  const engageEmailBonus = (stage?: "email" | "code") => {
+    automaticEmailChallenge.current = null;
+    const editor = (explicitEmailBonus.current ??= {
+      challenge: quotaSnapshot.current,
+      sendState: "idle",
+      stage: stage ?? (quotaSnapshot.current?.verification_pending ? "code" : "email"),
+    });
+    if (stage) {
+      if (stage === "email" && editor.stage !== stage) editor.sendState = "idle";
+      editor.stage = stage;
+    }
   };
   const openEmailBonus = () => {
     engageEmailBonus();
@@ -429,6 +442,7 @@ function OptimizerApp({
   };
   const closeEmailBonus = useCallback(() => {
     explicitEmailBonus.current = null;
+    automaticEmailChallenge.current = null;
     setShowEmailBonus(false);
   }, []);
   const [emailBonusNotice, setEmailBonusNotice] = useState(false);
@@ -448,20 +462,24 @@ function OptimizerApp({
   const reconcileEmailForm = useCallback(
     (info: RateLimitInfo) => {
       const editor = explicitEmailBonus.current;
-      const intent = emailSendIntent.current;
-      const ownObservedChallenge =
-        editor !== null &&
-        intent?.editor === editor &&
-        (info.verification_pending === true || editor.sendState === "sending") &&
-        info.quota_source !== "paid" &&
-        !info.bonus_claimed &&
-        !info.email_verified &&
-        emailIdentity(info.email) === intent.email &&
-        (!intent.observed || sameEmailChallenge(intent.observed, info));
-      // The server commits before delivery finishes. A lookup can observe our
-      // send before its reply; transfer the editor's ownership to that challenge.
-      if (ownObservedChallenge) {
-        editor.challenge = info;
+      const intent = [...unsettledEmailSends.current].find(
+        (candidate) =>
+          (info.verification_pending === true ||
+            (candidate.editor === editor && editor?.sendState === "sending")) &&
+          info.quota_source !== "paid" &&
+          !info.bonus_claimed &&
+          !info.email_verified &&
+          emailIdentity(info.email) === candidate.email &&
+          (!candidate.observed || sameEmailChallenge(candidate.observed, info)),
+      );
+      // A lookup and a send reply publish the same challenge metadata. Keep all
+      // unsettled owners, including dismissed editors, until delivery settles so
+      // either publication can advance a newer draft's baseline without changing
+      // that draft's address, busy state or delivery error. An accepted code form
+      // already owns its challenge and must retire when another send replaces it.
+      if (intent) {
+        if (editor && (intent.editor === editor || editor.stage === "email"))
+          editor.challenge = info;
         if (!sameEmailChallenge(intent.submitted, info)) intent.observed ??= info;
       }
       const explicitChallenge = editor?.challenge;
@@ -469,11 +487,18 @@ function OptimizerApp({
         explicitChallenge != null &&
         ((explicitChallenge.verification_pending === true && info.verification_pending === true) ||
           editor?.sendState === "sending" ||
-          editor?.sendState === "failed") &&
+          (editor?.sendState === "failed" &&
+            (explicitChallenge.verification_pending === info.verification_pending ||
+              emailIdentity(info.email) === editor.requestedEmail))) &&
         info.quota_source !== "paid" &&
         !info.bonus_claimed &&
         !info.email_verified &&
         sameEmailChallenge(explicitChallenge, info);
+      const automaticChallengeRetired =
+        !editor &&
+        automaticEmailChallenge.current?.verification_pending === true &&
+        (info.verification_pending !== true ||
+          !sameEmailChallenge(automaticEmailChallenge.current, info));
       if (
         !sameOwnedChallenge &&
         ((info.remaining ?? info.per_day_remaining) > 0 ||
@@ -482,9 +507,14 @@ function OptimizerApp({
           info.quota_source === "paid" ||
           !isPeriodQuotaExhausted(info) ||
           explicitChallenge?.verification_pending ||
-          (editor && editor.sendState !== "idle"))
-      )
+          (editor && editor.sendState !== "idle") ||
+          automaticChallengeRetired)
+      ) {
         closeEmailBonus();
+        return editor !== null || automaticChallengeRetired;
+      }
+      if (automaticEmailChallenge.current) automaticEmailChallenge.current = info;
+      return false;
     },
     [closeEmailBonus],
   );
@@ -537,7 +567,7 @@ function OptimizerApp({
         pendingPaidRefusal.current = next;
         setError((current) => (current === refusal ? next : current));
       }
-      reconcileEmailForm(info);
+      const retiredEmailForm = reconcileEmailForm(info);
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
       setQuotaInfo(info);
       setLimitsUnavailable(false);
@@ -546,10 +576,13 @@ function OptimizerApp({
       if (
         BACKEND_MODE === "fastapi" &&
         offer &&
+        !retiredEmailForm &&
         isPeriodQuotaExhausted(info) &&
         !info.bonus_claimed
-      )
+      ) {
+        if (!explicitEmailBonus.current) automaticEmailChallenge.current = info;
         setShowEmailBonus(true);
+      }
     },
     [t, resolveEmailQuotaError, reconcileEmailForm],
   );
@@ -627,10 +660,13 @@ function OptimizerApp({
   });
   useEffect(() => {
     const owner = emailRequestOwner.current;
+    const unsettledSends = unsettledEmailSends.current;
     owner.mounted = true;
     return () => {
       owner.mounted = false;
       owner.lifetime++;
+      unsettledSends.clear();
+      emailSendIntent.current = null;
     };
   }, []);
   const requestEmailBonus = useCallback(
@@ -644,10 +680,17 @@ function OptimizerApp({
         ? { editor, email: emailIdentity(email)!, submitted: submittedQuota, observed: null }
         : null;
       emailSendIntent.current = intent;
-      if (editor) editor.sendState = "sending";
+      if (intent) unsettledEmailSends.current.add(intent);
+      if (editor) {
+        editor.sendState = "sending";
+        editor.requestedEmail = emailIdentity(email)!;
+      }
       try {
         const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
-        if (editor && explicitEmailBonus.current === editor) editor.sendState = "sent";
+        if (editor && explicitEmailBonus.current === editor) {
+          editor.sendState = "sent";
+          editor.stage = "code";
+        }
         if (!owner.mounted || lifetime !== owner.lifetime || quotaSnapshot.current?.bonus_claimed)
           return;
         const pending = extractRateLimitResponse(response);
@@ -676,22 +719,6 @@ function OptimizerApp({
             // challenge rather than letting an older success revive it.
             if (editor && explicitEmailBonus.current === editor) reconcileEmailForm(current);
             return;
-          }
-          const activeEditor = explicitEmailBonus.current;
-          if (
-            intent &&
-            activeEditor &&
-            activeEditor !== editor &&
-            !pendingConfirmsBonus &&
-            pending.verification_pending === true &&
-            pending.quota_source !== "paid" &&
-            emailIdentity(pending.email) === intent.email
-          ) {
-            // A dismissed editor's accepted send remains resumable, but its
-            // publication is not an external replacement of a newer draft.
-            // Keep the draft's own send intent and outcome; only advance the
-            // baseline that routine challenge reconciliation compares against.
-            activeEditor.challenge = pending;
           }
           const periodOrder = compareInstant(pending.next_reset_at, current?.next_reset_at);
           const pendingHasNewerPeriod = periodOrder === 1;
@@ -736,6 +763,7 @@ function OptimizerApp({
           editor.sendState = "failed";
         throw error;
       } finally {
+        if (intent) unsettledEmailSends.current.delete(intent);
         if (emailSendIntent.current === intent) emailSendIntent.current = null;
       }
     },

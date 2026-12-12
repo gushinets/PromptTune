@@ -740,7 +740,9 @@ lookup already outstanding at submission, so bundled quota cannot overwrite a
 newer balance, disabled lookup or unavailable state. A failed refresh hides stale available
 capacity and zero-balance banners/styling in the account control and header, and
 Retry requests server data again. The healthy account panel labels its manual
-lookup action Refresh; Retry is reserved for unavailable data. Installation availability and package-lookup
+lookup action Refresh; Retry is reserved for unavailable data. An active package
+read announces Checking package and disables its refresh control instead of
+reporting a failure or starting a duplicate lookup. Installation availability and package-lookup
 availability are tracked separately: a successful email reply can restore the
 fresh installation counter while a signed-in account still sees its package
 lookup outage. An email reply cannot restore an unavailable paid snapshot.
@@ -989,3 +991,26 @@ suppresses that completion. Account Refresh reads balance without repeating a
 dismissed email offer. An accepted code sent by a dismissed form remains resumable
 while a newer form keeps its own address, send outcome and cooldown error; real
 external replacement and terminal confirmation still supersede the form.
+
+
+Email reconciliation tracks all unsettled sends for the editor lifetime, including
+sends whose form was dismissed. Either a limits read or the request reply can
+observe their committed challenge. This observation can preserve a newer
+unfinished draft and its own delivery/cooldown error, but cannot take ownership
+from a newer form that already received or resumed an accepted code. Ownership
+records the actual email/code phase: Change email creates an editable draft,
+while code entry and resends retain code ownership, regardless of send status.
+The first changed
+identity is retained even while no form is open, so a later external replacement
+is distinguishable. Settled sends leave the in-memory set; editor cleanup clears it.
+
+A form retired by replacement or expiry cannot be reopened by an automatic bonus
+offer in the same quota publication. Untouched automatic code forms retain a
+challenge baseline too and retire on expiry, rather than keeping an invalid code
+stage mounted. Explicit verification can still be opened with current metadata.
+
+The account area is limited to 35% of the shared editor container and scrolls
+internally. Paid history can be expanded/collapsed with keyboard-accessible state;
+each expansion refreshes the list, and collapse invalidates pending completions.
+This preserves access to the draft and Improve through the editor's existing
+scrolling at small sidepanel sizes, including 360×480 with a 50-row history.

@@ -154,7 +154,7 @@ export function AccountControl({
     }
   };
   const retry = () => {
-    onRetryQuota?.();
+    if (!quotaLookupPending) onRetryQuota?.();
     void refresh().catch(() => undefined);
   };
   const contextIneligible = quota?.paid_context_ineligible === true;
@@ -266,6 +266,8 @@ export function AccountControl({
         {showPackage &&
           (contextIneligible ? (
             t.packageContextIneligible
+          ) : quotaLookupPending ? (
+            t.packageChecking
           ) : quotaUnavailable ? (
             t.packageUnavailable
           ) : quota?.paid_access_status === "disabled" ? (
@@ -292,10 +294,12 @@ export function AccountControl({
           ))}
       </div>
       {showPackage && !contextIneligible && onRetryQuota && (
-        <button type="button" disabled={disabled || busy} onClick={retry}>
-          {quotaUnavailable || packageUnavailable || quota?.paid_access_status === "disabled"
-            ? t.accountRetry
-            : t.accountRefresh}
+        <button type="button" disabled={disabled || busy || quotaLookupPending} onClick={retry}>
+          {quotaLookupPending
+            ? t.packageChecking
+            : quotaUnavailable || packageUnavailable || quota?.paid_access_status === "disabled"
+              ? t.accountRetry
+              : t.accountRefresh}
         </button>
       )}
       {visible && status?.purchaseUrl && (

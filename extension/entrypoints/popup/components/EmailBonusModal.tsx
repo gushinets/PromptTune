@@ -22,7 +22,7 @@ export function EmailBonusModal({
   requestEmail?: (email: string) => Promise<void>;
   confirmEmail?: (code: string) => Promise<void>;
   closeLabel?: string;
-  onInteract?: () => void;
+  onInteract?: (stage: "email" | "code") => void;
 }) {
   const t = useT();
   const dialog = useRef<HTMLDivElement>(null);
@@ -69,9 +69,9 @@ export function EmailBonusModal({
   const [clock, setClock] = useState(Date.now());
   const inFlight = useRef(false);
   const interacted = useRef(false);
-  const markInteracted = () => {
+  const markInteracted = (nextStage = stage) => {
     interacted.current = true;
-    onInteract?.();
+    onInteract?.(nextStage);
   };
   useEffect(() => {
     if (interacted.current || !initialQuota?.verification_pending || !initialQuota.email) return;
@@ -106,6 +106,7 @@ export function EmailBonusModal({
       if (pending) onPending?.(pending);
     }
     if (!active.current) return;
+    markInteracted("code");
     setStage("code");
     setCode("");
     setResendAt(Date.now() + 60_000);
@@ -286,7 +287,7 @@ export function EmailBonusModal({
               aria-disabled={busy}
               onClick={() => {
                 if (inFlight.current) return;
-                markInteracted();
+                markInteracted("email");
                 setStage("email");
                 setError("");
               }}

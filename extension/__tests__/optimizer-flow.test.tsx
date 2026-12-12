@@ -920,7 +920,7 @@ it.each([
         },
       }),
     );
-    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.textContent).toContain("Checking package…");
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
     expect(host.textContent).not.toContain("No purchased package");
     expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
@@ -1471,12 +1471,16 @@ it.each([
       if (observed === "balance") {
         expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("5/10");
         expect(host.textContent).toContain(
-          pending ? "Package data unavailable" : "Available: 5 · Purchased: 10",
+          pending ? "Checking package…" : "Available: 5 · Purchased: 10",
         );
       } else if (observed === "disabled")
-        expect(host.textContent).toContain("The paid package cannot be checked right now");
+        expect(host.textContent).toContain(
+          pending ? "Checking package…" : "The paid package cannot be checked right now",
+        );
       else {
-        expect(host.textContent).toContain("Package data unavailable");
+        expect(host.textContent).toContain(
+          pending ? "Checking package…" : "Package data unavailable",
+        );
         expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("—");
       }
     };
@@ -1683,7 +1687,7 @@ it.each([
     );
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(lookups).toHaveLength(2);
-    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.textContent).toContain("Checking package…");
     expect(host.textContent).not.toContain("No purchased package");
     expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
     await click("Buy Prompt Optimizer package");
@@ -2144,7 +2148,7 @@ it.each([
     expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
     expect(button("Improve").disabled).toBe(false);
     expect(lookups).toHaveLength(2);
-    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.textContent).toContain("Checking package…");
     expect(host.textContent).not.toContain("No purchased package");
     expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
     await act(async () => lookups[0]!({ rate_limit: paid }));
@@ -2257,7 +2261,7 @@ it.each([
       "Get 50 more improvements?",
     );
     await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
-    expect(host.textContent).toContain("Package data unavailable");
+    expect(host.textContent).toContain("Checking package…");
     expect(host.textContent).not.toContain("No purchased package");
     await act(async () => lookups[0]!({ rate_limit: paid }));
     expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
