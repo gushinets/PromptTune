@@ -589,7 +589,13 @@ function OptimizerApp({
       producingIntent?: EmailSendIntent | null,
       contextObservationCurrent = false,
     ) => {
-      const installationOnly = source === "email" || source === "installation-result";
+      // Quota responses cannot settle an unresolved account check. Installation
+      // counters remain usable, but paid proof waits for account recovery.
+      if (accountQuotaRecoveryNeeded.current && info.quota_source === "paid") return;
+      const installationOnly =
+        source === "email" ||
+        source === "installation-result" ||
+        accountQuotaRecoveryNeeded.current;
       if (installationOnly) {
         // Installation counters do not observe current package authority. A
         // result can independently observe context without refreshing entitlement.
@@ -667,7 +673,11 @@ function OptimizerApp({
         const info = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
         if (!isActive() || !isCurrent()) return null;
         if (!info) throw new Error(t.tooltipUnavailable);
-        if (info.quota_source === "paid" && packageRevision !== packageObservationRevision.current)
+        if (
+          info.quota_source === "paid" &&
+          (packageRevision !== packageObservationRevision.current ||
+            accountQuotaRecoveryNeeded.current)
+        )
           return null;
         applyQuota(info, typeof offer === "function" ? offer() : offer, "lookup");
         return info;

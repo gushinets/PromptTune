@@ -1093,3 +1093,20 @@ explicit context flag replaces the submission-time flag only when no newer
 package observation has been accepted. Newer accepted context always wins. The
 result's text and independent installation debit remain deliverable; this partial
 publication does not refresh entitlement or clear an existing package outage.
+
+
+Accepted context recovery from explicitly ineligible to eligible refreshes the
+shared account status once, including for guests and periodic limits updates.
+This restores a product URL omitted while the browser window was unknown.
+Missing quota is not eligibility proof; repeated eligible observations do not
+loop. Epoch changes use the normal mount refresh, and latest-request/unmount
+guards apply to recovery replies. Checkout still validates status on each click.
+
+While account recovery is unresolved, every installation quota publication is
+partial: it can update independent counters and verification metadata, but cannot
+restore package authority or clear its unavailable flag. This covers limits
+requests started both before and during an authenticated401 account recheck.
+Paid lookup responses and bundled paid results cannot publish balance authority
+until account recovery settles; delivered result text remains available. A healthy
+settled account status starts a new full limits request before checkout becomes
+ready. An expired or unavailable status keeps the barrier in place.

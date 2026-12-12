@@ -1,0 +1,227 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import browser from "webextension-polyfill";
+import { App } from "../entrypoints/popup/App";
+import { AccountControl } from "../entrypoints/popup/components/AccountControl";
+import type { RateLimitInfo } from "../shared/types";
+
+const quota: RateLimitInfo = {
+  quota_source: "installation",
+  paid_access_status: "absent",
+  paid_capability_absent: true,
+  paid_context_ineligible: true,
+  remaining: 4,
+  total: 50,
+  per_day_remaining: 4,
+  per_day_total: 50,
+  per_minute_remaining: 10,
+  per_minute_total: 10,
+  bonus_claimed: false,
+  email_verified: false,
+};
+const url = "https://portal.test/ru/products/prompt_optimizer";
+let root: Root;
+let host: HTMLDivElement;
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.useFakeTimers();
+  vi.mocked(browser.storage.session.get).mockResolvedValue({
+    optimizer_browser_session: "test-session",
+  });
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    installation_id: "i",
+    audience_mode: "ai",
+    library: [],
+  });
+  vi.mocked(browser.storage.local.set).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.local.remove).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.session.set).mockResolvedValue(undefined);
+  vi.mocked(browser.storage.session.remove).mockResolvedValue(undefined);
+  vi.mocked(browser.tabs.query).mockResolvedValue([]);
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+function buyButton() {
+  return [...host.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Buy Prompt Optimizer package"),
+  );
+}
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [false, true].flatMap((signedIn) =>
+      (["result", "periodic GET"] as const).map((source) => ({ viewMode, signedIn, source })),
+    ),
+  ),
+)(
+  "recovers missing checkout after $source eligibility recovery ($viewMode, signedIn=$signedIn)",
+  async ({ viewMode, signedIn, source }) => {
+    let statusReads = 0;
+    let quotaReads = 0;
+    let finishImprove!: (value: unknown) => void;
+    let finishCheckout!: (value: unknown) => void;
+    const status = {
+      enabled: true,
+      signedIn,
+      pending: false,
+      ...(signedIn ? { userId: "owner" } : {}),
+    };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        statusReads++;
+        if (statusReads === 1) return status;
+        if (statusReads === 2) return { ...status, purchaseUrl: url };
+        return new Promise((resolve) => {
+          finishCheckout = resolve;
+        });
+      }
+      if (type === "GET_LIMITS")
+        return { rate_limit: { ...quota, paid_context_ineligible: ++quotaReads === 1 } };
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          finishImprove = resolve;
+        });
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    expect(buyButton()).toBeUndefined();
+    expect(host.querySelector(".package-status")?.textContent).toContain(
+      "Open a regular browser window",
+    );
+    expect(statusReads).toBe(1);
+    if (source === "result") {
+      await act(async () => {
+        const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+          field,
+          "Recover ordinary context",
+        );
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+      await act(async () =>
+        finishImprove({
+          request_id: "recovered-context",
+          improved_text: "Recovered result",
+          rate_limit: {
+            ...quota,
+            remaining: 3,
+            per_day_remaining: 3,
+            paid_context_ineligible: false,
+          },
+        }),
+      );
+      expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "Recovered result",
+      );
+    } else await act(async () => vi.advanceTimersByTime(60_000));
+    expect(buyButton()).toBeDefined();
+    expect(buyButton()!.disabled).toBe(false);
+    expect(statusReads).toBe(2);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(120_000));
+    expect(statusReads).toBe(2);
+    await act(async () => buyButton()!.click());
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    expect(statusReads).toBe(3);
+    await act(async () => finishCheckout({ ...status, purchaseUrl: `${url}?fresh=1` }));
+    expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: `${url}?fresh=1` });
+  },
+);
+
+function deferred() {
+  let resolve!: (value: unknown) => void;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+const guest = { enabled: true, signedIn: false, pending: false };
+const eligible = { ...quota, paid_context_ineligible: false };
+function deferStatuses() {
+  const requests: ReturnType<typeof deferred>[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation((raw) => {
+    if ((raw as { type: string }).type !== "AUTH_STATUS") return Promise.resolve({ ok: true });
+    const request = deferred();
+    requests.push(request);
+    return request.promise;
+  });
+  return requests;
+}
+
+it("retains the ineligible observation through missing quota and refreshes once even if checkout stays absent", async () => {
+  const requests = deferStatuses();
+  await act(async () => root.render(<AccountControl quota={quota} />));
+  await act(async () => requests[0]!.resolve(guest));
+  await act(async () => root.render(<AccountControl quota={null} quotaLookupPending />));
+  await act(async () =>
+    root.render(<AccountControl quota={{ ...quota, paid_context_ineligible: undefined }} />),
+  );
+  expect(requests).toHaveLength(1);
+  await act(async () => root.render(<AccountControl quota={eligible} />));
+  expect(requests).toHaveLength(2);
+  await act(async () => requests[1]!.resolve(guest));
+  await act(async () => root.render(<AccountControl quota={{ ...eligible, remaining: 3 }} />));
+  await act(async () => vi.advanceTimersByTime(60_000));
+  expect(requests).toHaveLength(2);
+  expect(buyButton()).toBeUndefined();
+  // Another real loss and recovery gets one fresh opportunity.
+  await act(async () => root.render(<AccountControl quota={quota} />));
+  await act(async () => root.render(<AccountControl quota={eligible} />));
+  expect(requests).toHaveLength(3);
+  await act(async () => requests[2]!.resolve({ ...guest, purchaseUrl: url }));
+  expect(buyButton()?.disabled).toBe(false);
+});
+
+it.each(["focus", "epoch", "unmount"] as const)(
+  "ignores a context recovery reply superseded by %s",
+  async (signal) => {
+    const requests = deferStatuses();
+    const unavailable = vi.fn();
+    await act(async () =>
+      root.render(<AccountControl quota={quota} epoch="a" onStatusUnavailable={unavailable} />),
+    );
+    await act(async () => requests[0]!.resolve(guest));
+    await act(async () =>
+      root.render(<AccountControl quota={eligible} epoch="a" onStatusUnavailable={unavailable} />),
+    );
+    expect(requests).toHaveLength(2);
+    if (signal === "focus") {
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      await act(async () => requests[2]!.resolve({ ...guest, purchaseUrl: `${url}?latest=1` }));
+    } else if (signal === "epoch") {
+      await act(async () =>
+        root.render(
+          <AccountControl quota={eligible} epoch="b" onStatusUnavailable={unavailable} />,
+        ),
+      );
+      expect(requests).toHaveLength(3);
+      await act(async () => requests[2]!.resolve({ ...guest, purchaseUrl: `${url}?latest=1` }));
+    } else await act(async () => root.render(null));
+    await act(async () => requests[1]!.resolve({ ...guest, enabled: null }));
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(host.textContent).not.toContain("Account unavailable");
+    if (signal !== "unmount") expect(buyButton()?.disabled).toBe(false);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
+it("uses the epoch mount refresh without duplicating a simultaneous eligibility recovery", async () => {
+  const requests = deferStatuses();
+  await act(async () => root.render(<AccountControl quota={quota} epoch="a" />));
+  await act(async () => requests[0]!.resolve(guest));
+  await act(async () => root.render(<AccountControl quota={eligible} epoch="b" />));
+  expect(requests).toHaveLength(2);
+  await act(async () => requests[1]!.resolve({ ...guest, purchaseUrl: url }));
+  expect(buyButton()?.disabled).toBe(false);
+});

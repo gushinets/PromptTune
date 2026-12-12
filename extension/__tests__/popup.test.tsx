@@ -487,6 +487,8 @@ describe("App", () => {
       let limits = 0;
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "AUTH_STATUS")
+          return { enabled: true, signedIn: true, pending: false, userId: "paid-buyer" };
         const type = (message as { type: string }).type;
         if (type === "GET_LIMITS") {
           limits++;
@@ -558,6 +560,8 @@ describe("App", () => {
       let lookups = 0;
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "AUTH_STATUS")
+          return { enabled: true, signedIn: true, pending: false, userId: "paid-buyer" };
         if ((message as { type: string }).type === "GET_LIMITS") {
           lookups++;
           return {
@@ -631,6 +635,8 @@ describe("App", () => {
       let lookups = 0;
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "AUTH_STATUS")
+          return { enabled: true, signedIn: true, pending: false, userId: "paid-buyer" };
         const { type } = message as { type: string };
         if (type === "GET_LIMITS") {
           lookups++;
@@ -821,6 +827,8 @@ describe("App", () => {
       let requests = 0;
       const normal = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
       vi.mocked(browser.runtime.sendMessage).mockImplementation(async (message) => {
+        if ((message as { type: string }).type === "AUTH_STATUS")
+          return { enabled: true, signedIn: true, pending: false, userId: "paid-buyer" };
         const { type } = message as { type: string };
         if (type === "GET_LIMITS" && ++lookups > 1) return gate;
         if (type === "IMPROVE_REQUEST") {

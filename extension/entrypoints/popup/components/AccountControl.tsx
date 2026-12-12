@@ -47,6 +47,7 @@ export function AccountControl({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<"AUTH_LOGIN" | "AUTH_LOGOUT" | null>(null);
   const statusRequest = useRef(0);
+  const contextObservation = useRef({ epoch, ineligible: quota?.paid_context_ineligible });
   const onStatusUnavailableRef = useRef(onStatusUnavailable);
   onStatusUnavailableRef.current = onStatusUnavailable;
   const onStatusAvailableRef = useRef(onStatusAvailable);
@@ -131,6 +132,25 @@ export function AccountControl({
     if (!statusRefreshRequest || BACKEND_MODE !== "fastapi" || import.meta.env.FIREFOX) return;
     void refresh().catch(() => undefined);
   }, [statusRefreshRequest, refresh]);
+  useEffect(() => {
+    const previous = contextObservation.current;
+    const ineligible = quota?.paid_context_ineligible;
+    if (previous.epoch !== epoch) {
+      contextObservation.current = { epoch, ineligible };
+      return;
+    }
+    // Only accepted, explicit context observations trigger recovery. Missing
+    // quota during a lookup does not prove eligibility or consume the transition.
+    if (typeof ineligible !== "boolean") return;
+    contextObservation.current = { epoch, ineligible };
+    if (
+      previous.ineligible === true &&
+      !ineligible &&
+      BACKEND_MODE === "fastapi" &&
+      !import.meta.env.FIREFOX
+    )
+      void refresh().catch(() => undefined);
+  }, [quota?.paid_context_ineligible, epoch, refresh]);
   useEffect(() => {
     if (!status?.pending) return;
     let canceled = false;
