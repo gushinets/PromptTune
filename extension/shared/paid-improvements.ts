@@ -294,6 +294,16 @@ async function journalKey(owner: string, req: LogicalInput): Promise<string> {
   }
 }
 
+function readJournal(key: string, epoch?: string): Promise<Journal | undefined> {
+  return withPortalAccountLock(async () => {
+    await assertAccountReady();
+    if (epoch !== undefined) await assertAccountEpoch(epoch);
+    return (await browser.storage.local.get(key))[key] as Journal | undefined;
+  }).catch((error: unknown) => {
+    throw markPackageRecheckRequired(error);
+  });
+}
+
 interface Flight {
   controller: AbortController;
   waiters: number;
@@ -481,8 +491,6 @@ async function runPaid(
 ): Promise<PaidAttemptOutcome> {
   flight.packageRecheckOnFailure = true;
   let journal = await flight.journalRead;
-  if (recoveryKey && journal?.key !== recoveryKey)
-    throw await unavailableRecovery(recoveryKey, auth.owner, epoch, signal);
   if (!journal) {
     try {
       validateNew();
@@ -757,6 +765,7 @@ export const paidImprovements = {
     const key = await journalKey(auth.owner, req);
     signal?.throwIfAborted();
     let flight: Flight | undefined;
+    let verifiedJournalRead: Promise<Journal | undefined> | undefined;
     while (true) {
       const fences = cancellationFences.get(key);
       const fence = fences ? Promise.all(fences.values()).then(() => {}) : undefined;
@@ -772,6 +781,17 @@ export const paidImprovements = {
           throw await unavailableRecovery(recoveryKey, auth.owner, epoch, signal);
       }
       if (!fence && !previous?.controller.signal.aborted) {
+        if (recoveryKey && !previous) {
+          // A status-only lookup must never occupy the execution slot for this input.
+          const journalRead = readJournal(key, epoch);
+          await waitForCleanup(journalRead, signal);
+          const journal = await journalRead;
+          signal?.throwIfAborted();
+          if (journal?.key !== recoveryKey)
+            throw await unavailableRecovery(recoveryKey, auth.owner, epoch, signal);
+          if (flights.has(key) || cancellationFences.has(key)) continue;
+          verifiedJournalRead = journalRead;
+        }
         flight = previous;
         break;
       }
@@ -790,16 +810,11 @@ export const paidImprovements = {
     }
     if (!flight) {
       const controller = new AbortController();
-      const journalRead = withPortalAccountLock(async () => {
-        await assertAccountReady();
-        if (epoch !== undefined) await assertAccountEpoch(epoch);
-        return (await browser.storage.local.get(key))[key] as Journal | undefined;
-      });
       const created: Flight = {
         controller,
         waiters: 0,
         promise: Promise.resolve(null),
-        journalRead,
+        journalRead: verifiedJournalRead ?? readJournal(key, epoch),
       };
       created.promise = Promise.resolve()
         .then(() =>

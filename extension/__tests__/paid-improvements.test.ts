@@ -1069,6 +1069,99 @@ it("cannot join or cancel a replacement flight from a stale paid retry", async (
   }
 });
 
+it.each([
+  "exact replacement",
+  "ordinary replacement",
+  "new operation",
+  "exact replacement during cancellation of the old lookup",
+] as const)("keeps an old status lookup out of the way of %s", async (kind) => {
+  network(async () => {
+    throw new TypeError("Lost original response");
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow(
+    "Lost original response",
+  );
+  const oldKey = keys[0]!;
+  const storageKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
+  const replacementKey = "replacement-operation-key";
+  const hasReplacement = kind !== "new operation";
+  const cancelLookup = kind === "exact replacement during cancellation of the old lookup";
+  if (hasReplacement)
+    local[storageKey] = {
+      key: replacementKey,
+      request: req,
+      operation: operation(replacementKey),
+    };
+  else delete local[storageKey];
+
+  const checkingOldStatus = checkpoint();
+  const releaseOldStatus = checkpoint();
+  const releaseReplacement = checkpoint();
+  let replacementSignal: AbortSignal | undefined | null;
+  network(async (key) => reply(operation(key)));
+  const fetchNext = global.fetch;
+  const fetched = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === `/v1/paid-improvements/by-key/${oldKey}/status`) {
+      checkingOldStatus.resolve();
+      await releaseOldStatus.promise;
+      return reply({ idempotency_key: oldKey, status: "failed" });
+    }
+    if (hasReplacement && path === "/v1/paid-improvements/op-one") {
+      replacementSignal = init?.signal;
+      if (cancelLookup) await releaseReplacement.promise;
+      return reply(operation(replacementKey));
+    }
+    return fetchNext(url, init);
+  });
+  vi.stubGlobal("fetch", fetched);
+  const staleController = new AbortController();
+  const stale = apiClient.improve(req, staleController.signal, "epoch-a", {
+    paidRecoveryKey: oldKey,
+  });
+  const staleResult = expect(stale).rejects.toMatchObject(
+    cancelLookup ? { name: "AbortError" } : { code: "paid_operation_terminal" },
+  );
+  let active: Promise<unknown> | undefined;
+  try {
+    await checkingOldStatus.promise;
+    active = apiClient.improve(req, undefined, "epoch-a", {
+      ...(kind === "exact replacement" || cancelLookup ? { paidRecoveryKey: replacementKey } : {}),
+    });
+    const finished = vi.fn();
+    void active.then(finished, () => undefined);
+    if (cancelLookup) {
+      await vi.waitFor(() => expect(replacementSignal).toBeDefined());
+      staleController.abort(new DOMException("User cancelled improvement", "AbortError"));
+      releaseOldStatus.resolve();
+      await staleResult;
+      expect(replacementSignal?.aborted).toBe(false);
+      releaseReplacement.resolve();
+    }
+    await vi.waitFor(
+      () =>
+        expect(finished).toHaveBeenCalledWith(
+          expect.objectContaining({ improved_text: "paid result" }),
+        ),
+      { timeout: 1500 },
+    );
+    expect(await active).toMatchObject({
+      paid_receipt: { idempotency_key: hasReplacement ? replacementKey : keys[1] },
+    });
+  } finally {
+    if (cancelLookup) staleController.abort();
+    releaseOldStatus.resolve();
+    releaseReplacement.resolve();
+    await staleResult;
+    await active?.catch(() => undefined);
+  }
+  expect(keys).toHaveLength(hasReplacement ? 1 : 2);
+  if (!hasReplacement) expect(keys[1]).not.toBe(oldKey);
+  const requested = fetched.mock.calls.map(([url]) => new URL(url).pathname);
+  expect(requested).not.toContain("/v1/improve");
+  expect(requested).not.toContain("/v1/paid-improvements/cancel");
+});
+
 it.each(["pending", "succeeded", "wrong key", "missing", "unavailable"])(
   "does not unlock fresh work when the old operation status is %s",
   async (kind) => {

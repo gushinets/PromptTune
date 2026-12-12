@@ -1139,7 +1139,8 @@ A retry after an interrupted paid access check requires a verified paid window,
 including before an operation key exists. The editor offers a window check
 when needed. A retry with a saved key resumes only that operation. If the
 journal is gone or has been replaced, the extension reads the original status
-by key. A confirmed failed, cancelled, or expired operation lets the user
+by key independently of improvements for the same text, mode, and goal.
+A confirmed failed, cancelled, or expired operation lets the user
 start a new improvement in a separate action. Otherwise the extension directs
 the user to paid history and leaves an unresolved hotkey retry pinned.
 
