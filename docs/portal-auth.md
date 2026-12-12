@@ -1058,8 +1058,8 @@ path covers initial, focus, retry and click-time checks; stale, unmounted or old
 epoch responses cannot revoke a newer accepted status. Normal guest, pending
 account publication and disabled login alone are not session-loss proof.
 
-When installation data or no quota is displayed, account loss advances package
-observation freshness without discarding independent installation counters. A
+Account loss advances package observation freshness without discarding
+independent installation counters. A
 paid limits response started before that signal cannot publish even during initial
 load; an installation response can still supply its counters. Loss also revokes
 package freshness when the saved snapshot shows verified absence, without hiding
@@ -1112,12 +1112,13 @@ A checkout click also belongs to the identity shown when the user clicked.
 
 While account recovery is unresolved, every installation quota publication is
 partial: it can update independent counters and verification metadata, but cannot
-restore package authority or clear its unavailable flag. This covers limits
-requests started both before and during an authenticated401 account recheck.
+restore package authority or clear its unavailable flag. Fresh installation data
+can replace a hidden paid snapshot and restore the email bonus flow. This covers
+limits requests started both before and during an authenticated 401 recheck.
 Paid lookup responses and bundled paid results cannot publish balance authority
 until account recovery settles; delivered result text remains available. A healthy
 settled account status starts a new full limits request before checkout becomes
 ready. An expired or unavailable status keeps the barrier in place.
 The editor's limits retry rechecks the account while that barrier is in place,
-so it can recover after automatic retries end. When the limits read itself is
-unavailable, the same action also retries independent installation limits.
+so it can recover after automatic retries end. When no current counter can be
+displayed, the same action also retries independent installation limits.

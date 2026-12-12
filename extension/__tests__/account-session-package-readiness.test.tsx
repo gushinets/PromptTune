@@ -337,6 +337,113 @@ it.each(["popup", "sidepanel"] as const)(
 );
 
 it.each(["popup", "sidepanel"] as const)(
+  "shows the installation debit and email bonus after paid access is revoked in %s",
+  async (viewMode) => {
+    vi.useFakeTimers();
+    let accountAvailable = true;
+    let paidAccess = true;
+    let remaining = 1;
+    const installationQuota = () => ({
+      ...installation,
+      remaining,
+      per_day_remaining: remaining,
+      exhausted: remaining === 0,
+      bonus_claimed: false,
+      email_verified: false,
+    });
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        if (!accountAvailable) return { ...signedIn, signedIn: false, sessionUnavailable: true };
+        return signedIn;
+      }
+      if (type === "GET_LIMITS") return { rate_limit: paidAccess ? paid : installationQuota() };
+      if (type === "IMPROVE_REQUEST") {
+        remaining--;
+        return {
+          request_id: "installation-result",
+          improved_text: "Delivered installation result",
+          rate_limit: installationQuota(),
+        };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    const badge = () => host.querySelector(".rate-limit-badge")?.textContent;
+    expect(badge()).toContain("12/15");
+    accountAvailable = false;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(badge()).not.toContain("12/15");
+
+    paidAccess = false;
+    await act(async () => vi.advanceTimersByTimeAsync(50_000));
+    expect(badge()).toContain("1/50");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    expect(host.textContent).not.toContain("No purchased package");
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        "Use the remaining installation improvement",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Delivered installation result",
+    );
+    expect(badge()).toContain("0/50");
+    expect(button("Get 50 more improvements?")).toBeDefined();
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+
+    accountAvailable = true;
+    await act(async () => button("Retry limits").click());
+    expect(host.textContent).toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "retries the installation quota while a hidden paid snapshot and account outage remain in %s",
+  async (viewMode) => {
+    vi.useFakeTimers();
+    let accountAvailable = true;
+    let quotaReads = 0;
+    let finishRetry: ((value: unknown) => void) | undefined;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        if (!accountAvailable) return { ...signedIn, signedIn: false, sessionUnavailable: true };
+        return signedIn;
+      }
+      if (type === "GET_LIMITS") {
+        if (++quotaReads <= 2) return { rate_limit: paid };
+        return new Promise((resolve) => {
+          finishRetry = resolve;
+        });
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    accountAvailable = false;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).not.toContain("12/15");
+    await act(async () => button("Retry limits").click());
+    expect(finishRetry).toBeTypeOf("function");
+    await act(async () => finishRetry!({ rate_limit: installation }));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("4/50");
+    expect(host.textContent).toContain("Account temporarily unavailable");
+    expect(host.textContent).not.toContain("No purchased package");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
   "waits for pending account publication before recovering package in %s",
   async (viewMode) => {
     vi.useFakeTimers();

@@ -410,16 +410,11 @@ function OptimizerApp({
   }, []);
   const handleAccountStatusUnavailable = useCallback(() => {
     accountQuotaRecoveryNeeded.current = true;
-    // Account checks invalidate paid authority, while installation quota stays usable.
-    if (quotaSnapshot.current?.quota_source === "paid") markPackageLookupUnavailable();
-    else {
-      // Reject paid replies sampled before this check without discarding an
-      // independent installation observation still in flight.
-      packageObservationRevision.current++;
-      quotaStateRevision.current++;
-      setPackageLookupUnavailable(true);
-    }
-  }, [markPackageLookupUnavailable]);
+    // Fence paid proof without discarding an independent installation read in flight.
+    packageObservationRevision.current++;
+    quotaStateRevision.current++;
+    setPackageLookupUnavailable(true);
+  }, []);
   const recheckAccountStatus = useCallback(() => {
     handleAccountStatusUnavailable();
     requestAccountStatusRefresh();
@@ -594,16 +589,16 @@ function OptimizerApp({
     ) => {
       // Quota responses cannot settle an unresolved account check. Installation
       // counters remain usable, but paid proof waits for account recovery.
-      if (accountQuotaRecoveryNeeded.current && info.quota_source === "paid") return;
+      const recoveringAccount = accountQuotaRecoveryNeeded.current;
+      if (recoveringAccount && info.quota_source === "paid") return;
       const installationOnly =
-        source === "email" ||
-        source === "installation-result" ||
-        accountQuotaRecoveryNeeded.current;
+        source === "email" || source === "installation-result" || recoveringAccount;
       if (installationOnly) {
         // Installation counters do not observe current package authority. A
         // result can independently observe context without refreshing entitlement.
+        // A paid snapshot invalidated by account loss no longer owns the display.
         const previous = quotaSnapshot.current;
-        if (previous?.quota_source === "paid") return;
+        if (previous?.quota_source === "paid" && !recoveringAccount) return;
         info = {
           ...info,
           paid_access_status: previous?.paid_access_status ?? info.paid_access_status,
@@ -2376,7 +2371,7 @@ function OptimizerApp({
             className="btn-secondary"
             onClick={() => {
               if (accountQuotaRecoveryNeeded.current) requestAccountStatusRefresh();
-              if (limitsUnavailable || !accountQuotaRecoveryNeeded.current) recoverQuota();
+              if (displayedQuotaUnavailable || !accountQuotaRecoveryNeeded.current) recoverQuota();
             }}
           >
             {t.rateLimitRetry}
