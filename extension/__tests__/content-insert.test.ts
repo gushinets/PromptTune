@@ -289,6 +289,41 @@ it("keeps independent paid retries when two hotkey failures arrive out of order"
   );
 });
 
+it("starts new work on the next hotkey after the original key is confirmed terminal", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "original prompt";
+  document.body.append(field);
+  const alert = vi.spyOn(window, "alert").mockImplementation(() => undefined);
+  const keys: (string | undefined)[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const msg = raw as Message;
+    if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if (msg.type !== "IMPROVE_REQUEST") return { ok: true };
+    keys.push(msg.payload.paid_recovery_key);
+    if (keys.length === 1)
+      return {
+        type: "IMPROVE_ERROR",
+        paid_recovery_key: "original-key",
+        error: { kind: "session-replaced" },
+      };
+    if (keys.length === 2)
+      return {
+        type: "IMPROVE_ERROR",
+        error: { kind: "api", status: 409, code: "paid_operation_terminal", detail: "Failed" },
+      };
+    return { type: "IMPROVE_RESULT", payload: { request_id: "new", improved_text: "new result" } };
+  });
+  const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  await hotkey();
+  await hotkey();
+  expect(alert).toHaveBeenLastCalledWith(en.errorPaidRecoveryTerminal);
+  expect(field.value).toBe("original prompt");
+  await hotkey();
+  expect(keys).toEqual([undefined, "original-key", undefined]);
+  expect(field.value).toBe("new result");
+});
+
 it.each(["textarea", "input"])(
   "updates a React-controlled %s and survives re-render",
   async (tag) => {

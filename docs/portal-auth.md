@@ -1135,10 +1135,13 @@ retry while the trimmed text, mode, and goal match the original request. The
 same rule applies to retries after network and paid admission errors. Account
 changes and explicit cancellation end the original request.
 
-An interrupted paid Improve with a saved operation key resumes only that
-operation. The editor requires a verified paid window and offers a window
-check when needed. If the saved key was acknowledged in another view or has
-been replaced, the retry stops and directs the user to paid history.
+A retry after an interrupted paid access check requires a verified paid window,
+including before an operation key exists. The editor offers a window check
+when needed. A retry with a saved key resumes only that operation. If the
+journal is gone or has been replaced, the extension reads the original status
+by key. A confirmed failed, cancelled, or expired operation lets the user
+start a new improvement in a separate action. Otherwise the extension directs
+the user to paid history and leaves an unresolved hotkey retry pinned.
 
 Confirmed package absence survives an installation limits or registration
 failure. Checkout still requires a valid account and purchase context. Free

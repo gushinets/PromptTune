@@ -3,6 +3,8 @@ import {
   PortalSessionReplacedError,
   getPaidRecoveryKey,
   markPaidRecovery,
+  markPaidContextRequired,
+  requiresPaidContext,
   requiresPackageRecheck,
   markPackageRecheckRequired,
   hasVerifiedPaidAbsence,
@@ -13,6 +15,7 @@ export type BackgroundErrorResponse = {
   account_epoch?: string;
   paid_context_ineligible?: boolean;
   paid_recovery_key?: string;
+  paid_context_required?: true;
   type: "IMPROVE_ERROR" | "LIMITS_ERROR";
   error:
     | {
@@ -41,7 +44,10 @@ export function serializeBackgroundError(
   type: BackgroundErrorResponse["type"] = "IMPROVE_ERROR",
 ): BackgroundErrorResponse {
   const key = getPaidRecoveryKey(error);
-  const recovery = key ? { paid_recovery_key: key } : {};
+  const recovery = {
+    ...(key ? { paid_recovery_key: key } : {}),
+    ...(requiresPaidContext(error) ? { paid_context_required: true as const } : {}),
+  };
   if (error instanceof PortalSessionReplacedError)
     return { type, ...recovery, error: { kind: "session-replaced" } };
   if (error instanceof ApiError) {
@@ -83,20 +89,23 @@ export function throwIfBackgroundFailed(response: unknown): void {
     (response.type !== "IMPROVE_ERROR" && response.type !== "LIMITS_ERROR")
   )
     return;
-  const { error, paid_recovery_key } = response as BackgroundErrorResponse;
+  const { error, paid_recovery_key, paid_context_required } = response as BackgroundErrorResponse;
   const key = typeof paid_recovery_key === "string" ? paid_recovery_key : undefined;
+  const restorePaidRetry = <T>(restored: T): T => {
+    if (paid_context_required === true) markPaidContextRequired(restored);
+    return markPaidRecovery(restored, key);
+  };
   if (error.kind === "api") {
     const restored = new ApiError(error.status, error.detail, error.quota_source, error.code);
-    markPaidRecovery(restored, key);
+    restorePaidRetry(restored);
     if (error.verified_paid_absence === true) markVerifiedPaidAbsence(restored);
     throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
   }
   if (error.kind === "aborted") throw new DOMException("Aborted", "AbortError");
-  if (error.kind === "session-replaced")
-    throw markPaidRecovery(new PortalSessionReplacedError(), key);
+  if (error.kind === "session-replaced") throw restorePaidRetry(new PortalSessionReplacedError());
   const restored = new Error(error.message);
   restored.name = error.name;
-  markPaidRecovery(restored, key);
+  restorePaidRetry(restored);
   if (error.verified_paid_absence === true) markVerifiedPaidAbsence(restored);
   throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
 }

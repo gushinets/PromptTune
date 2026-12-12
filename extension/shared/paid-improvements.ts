@@ -2,9 +2,11 @@ import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
 import {
   ApiError,
+  markPaidContextRequired,
   markPackageRecheckRequired,
   markPaidRecovery,
   PaidRecoveryError,
+  PortalSessionReplacedError,
 } from "./api-error";
 import {
   AUTH_OWNER_KEY,
@@ -230,6 +232,42 @@ function parseOperation(value: unknown): PaidOperation {
   return op;
 }
 
+async function unavailableRecovery(
+  key: string,
+  owner: string,
+  epoch: string | undefined,
+  signal: AbortSignal | undefined,
+): Promise<ApiError> {
+  const proof = await call(
+    `/v1/paid-improvements/by-key/${encodeURIComponent(key)}/status`,
+    owner,
+    epoch,
+    signal,
+  ).catch((error: unknown) => {
+    signal?.throwIfAborted();
+    if (
+      error instanceof PortalSessionReplacedError ||
+      (error instanceof ApiError && error.status === 401)
+    )
+      throw error;
+    // Unknown, including an API version without this read, is never terminal proof.
+    return undefined;
+  });
+  signal?.throwIfAborted();
+  if (
+    isRecord(proof) &&
+    proof.idempotency_key === key &&
+    (proof.status === "failed" || proof.status === "cancelled" || proof.status === "expired")
+  )
+    return new ApiError(
+      409,
+      `Paid improvement ${proof.status}`,
+      undefined,
+      "paid_operation_terminal",
+    );
+  return new PaidRecoveryError("paid_recovery_missing");
+}
+
 function pause(signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
@@ -260,6 +298,7 @@ interface Flight {
   controller: AbortController;
   waiters: number;
   promise: Promise<PaidAttemptOutcome>;
+  journalRead: Promise<Journal | undefined>;
   journal?: Journal;
   cancelAttempted?: boolean;
   packageRecheckOnFailure?: boolean;
@@ -441,14 +480,9 @@ async function runPaid(
   recoveryKey?: string,
 ): Promise<PaidAttemptOutcome> {
   flight.packageRecheckOnFailure = true;
-  let journal = await withPortalAccountLock(async () => {
-    await assertAccountReady();
-    if (epoch !== undefined) await assertAccountEpoch(epoch);
-    const saved = (await browser.storage.local.get(storageKey))[storageKey] as Journal | undefined;
-    return saved;
-  });
+  let journal = await flight.journalRead;
   if (recoveryKey && journal?.key !== recoveryKey)
-    throw new PaidRecoveryError("paid_recovery_missing");
+    throw await unavailableRecovery(recoveryKey, auth.owner, epoch, signal);
   if (!journal) {
     try {
       validateNew();
@@ -456,7 +490,11 @@ async function runPaid(
       flight.packageRecheckOnFailure = false;
       throw error;
     }
-    const authority = await call("/v1/paid-access", auth.owner, epoch, signal);
+    const authority = await call("/v1/paid-access", auth.owner, epoch, signal).catch(
+      (error: unknown) => {
+        throw markPaidContextRequired(error);
+      },
+    );
     if (authority === VERIFIED_PAID_ABSENCE || authority === PAID_LOOKUP_DISABLED) return authority;
     journal = await withPortalAccountLock(async () => {
       await assertAccountReady();
@@ -723,8 +761,16 @@ export const paidImprovements = {
       const fences = cancellationFences.get(key);
       const fence = fences ? Promise.all(fences.values()).then(() => {}) : undefined;
       const previous = flights.get(key);
-      if (recoveryKey && previous && previous.journal?.key !== recoveryKey)
-        throw new PaidRecoveryError("paid_recovery_missing");
+      if (recoveryKey && previous) {
+        let journal = previous.journal;
+        if (!journal) {
+          await waitForCleanup(previous.journalRead, signal);
+          journal = await previous.journalRead;
+          if (flights.get(key) !== previous || cancellationFences.get(key) !== fences) continue;
+        }
+        if (journal?.key !== recoveryKey)
+          throw await unavailableRecovery(recoveryKey, auth.owner, epoch, signal);
+      }
       if (!fence && !previous?.controller.signal.aborted) {
         flight = previous;
         break;
@@ -744,7 +790,17 @@ export const paidImprovements = {
     }
     if (!flight) {
       const controller = new AbortController();
-      const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };
+      const journalRead = withPortalAccountLock(async () => {
+        await assertAccountReady();
+        if (epoch !== undefined) await assertAccountEpoch(epoch);
+        return (await browser.storage.local.get(key))[key] as Journal | undefined;
+      });
+      const created: Flight = {
+        controller,
+        waiters: 0,
+        promise: Promise.resolve(null),
+        journalRead,
+      };
       created.promise = Promise.resolve()
         .then(() =>
           runPaid(req, auth, key, controller.signal, epoch, validateNew, created, recoveryKey),

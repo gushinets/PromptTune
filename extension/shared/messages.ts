@@ -48,6 +48,7 @@ export type Message =
         client_request_id?: string;
         owner_required?: boolean;
         paid_recovery_key?: string;
+        paid_context_required?: true;
         audience_mode?: AudienceMode;
         goal?: ImproveGoal;
         site?: string;

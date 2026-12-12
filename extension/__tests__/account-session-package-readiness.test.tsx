@@ -346,6 +346,64 @@ it.each(["text", "mode", "chosen goal"] as const)(
   },
 );
 
+it.each(["popup", "sidepanel"] as const)(
+  "retains the paid context requirement when Retry runs before a key exists in %s",
+  async (viewMode) => {
+    let restricted = false;
+    const attempts: unknown[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type, payload } = raw as { type: string; payload?: unknown };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS")
+        return {
+          rate_limit: {
+            ...(restricted ? installation : paid),
+            paid_context_ineligible: restricted,
+          },
+        };
+      if (type !== "IMPROVE_REQUEST") return { ok: true };
+      attempts.push(payload);
+      if (attempts.length === 1)
+        return { ...sessionReplaced, type: "IMPROVE_ERROR", paid_context_required: true };
+      if (attempts.length === 2) {
+        restricted = true;
+        return {
+          type: "IMPROVE_ERROR",
+          error: {
+            kind: "api",
+            status: 409,
+            code: "paid_recovery_window_unavailable",
+            detail: "Unresolved window",
+          },
+        };
+      }
+      return {
+        type: "IMPROVE_RESULT",
+        payload: { request_id: "recovered", improved_text: "Recovered result" },
+      };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await submitImprove();
+    const retry = () => host.querySelector<HTMLButtonElement>(".error-toast-retry")!;
+    await act(async () => retry().click());
+    expect(retry().textContent).toBe("Check browser window");
+    await act(async () => retry().click());
+    expect(attempts).toHaveLength(2);
+    restricted = false;
+    await act(async () => retry().click());
+    expect(retry().textContent).toBe("Retry");
+    await act(async () => retry().click());
+    expect(attempts).toHaveLength(3);
+    for (const payload of attempts.slice(1)) {
+      expect(payload).toMatchObject({ paid_context_required: true });
+      expect(payload).not.toHaveProperty("paid_recovery_key");
+    }
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+      "Recovered result",
+    );
+  },
+);
+
 it("does not retry a replaced-token response after the view's account changed", async () => {
   let epoch = "first-account";
   vi.mocked(browser.storage.local.get).mockImplementation(async () => ({

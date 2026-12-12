@@ -945,6 +945,7 @@ it.each(["access check", "paid submission"])(
     expect(wire.error.kind).toBe("session-replaced");
     expect(() => throwIfBackgroundFailed(wire)).toThrow(PortalSessionReplacedError);
     expect(requiresPackageRecheck(error)).toBe(false);
+    expect(wire.paid_context_required).toBe(stage === "access check" ? true : undefined);
     expect(submissions).toHaveLength(stage === "access check" ? 0 : 1);
     const recovered = await apiClient.improve(req, undefined, "epoch-a");
     expect(recovered.improved_text).toBe("paid result");
@@ -977,6 +978,19 @@ it.each(["failed", "cancelled", "expired", "compact cancellation"])(
     expect(local[otherOwnerKey]).toBeDefined();
     expect(local[unlistedKey]).toBeDefined();
     network(async (nextKey) => reply(operation(nextKey)));
+    const fetchNext = global.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (new URL(url).pathname === `/v1/paid-improvements/by-key/${key}/status`)
+          return reply({ idempotency_key: key, status: confirmed.status });
+        return fetchNext(url, init);
+      }),
+    );
+    await expect(
+      apiClient.improve(req, undefined, "epoch-a", { paidRecoveryKey: key }),
+    ).rejects.toMatchObject({ code: "paid_operation_terminal" });
+    expect(keys).toEqual([key]);
     await apiClient.improve(req, undefined, "epoch-a");
     expect(keys).toHaveLength(2);
     expect(keys[1]).not.toBe(key);
@@ -1053,6 +1067,88 @@ it("cannot join or cancel a replacement flight from a stale paid retry", async (
     finish.resolve();
     await expect(active).resolves.toMatchObject({ improved_text: "paid result" });
   }
+});
+
+it.each(["pending", "succeeded", "wrong key", "missing", "unavailable"])(
+  "does not unlock fresh work when the old operation status is %s",
+  async (kind) => {
+    network(async () => {
+      throw new TypeError("Lost paid response");
+    });
+    await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow(
+      "Lost paid response",
+    );
+    const key = keys[0]!;
+    const storageKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
+    delete local[storageKey];
+    const status = vi.fn(async () => {
+      if (kind === "missing") return reply({}, 404);
+      if (kind === "unavailable") return reply({}, 503);
+      return reply({
+        idempotency_key: kind === "wrong key" ? "another-key" : key,
+        status: kind === "wrong key" ? "failed" : kind,
+      });
+    });
+    vi.stubGlobal("fetch", status);
+    await expect(
+      apiClient.improve(req, undefined, "epoch-a", { paidRecoveryKey: key }),
+    ).rejects.toMatchObject({ code: "paid_recovery_missing" });
+    expect(status).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining(`/by-key/${key}/status`),
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(local[storageKey]).toBeUndefined();
+    expect(keys).toEqual([key]);
+  },
+);
+
+it("joins two exact retries while the first is still reading the paid journal", async () => {
+  network(async () => {
+    throw new TypeError("Lost paid response");
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("Lost paid response");
+  const key = keys[0]!;
+  network(async (paidKey) => reply(operation(paidKey)));
+  const bothHashing = checkpoint();
+  const gate = [checkpoint(), checkpoint()];
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  let hashing = 0;
+  vi.spyOn(crypto.subtle, "digest").mockImplementation(async (...args) => {
+    const encoded = args[1] as Uint8Array;
+    if (new TextDecoder().decode(encoded).includes(req.text)) {
+      const current = gate[hashing++];
+      if (hashing === 2) bothHashing.resolve();
+      await current?.promise;
+    }
+    return digest(...args);
+  });
+  const reading = checkpoint();
+  const finishRead = checkpoint();
+  const get = vi.mocked(browser.storage.local.get).getMockImplementation()!;
+  vi.mocked(browser.storage.local.get).mockImplementation(async (name) => {
+    if (typeof name === "string" && name.startsWith("paid_operation_")) {
+      reading.resolve();
+      await finishRead.promise;
+    }
+    return get(name);
+  });
+  const first = apiClient.improve(req, undefined, "epoch-a", { paidRecoveryKey: key });
+  await vi.waitFor(() => expect(hashing).toBe(1));
+  const signal = new AbortController().signal;
+  const waiting = abortListenerEntered(signal);
+  const second = apiClient.improve(req, signal, "epoch-a", { paidRecoveryKey: key });
+  const completed = Promise.allSettled([first, second]);
+  await bothHashing.promise;
+  gate[0]!.resolve();
+  await reading.promise;
+  gate[1]!.resolve();
+  await Promise.race([waiting, second.catch(() => undefined)]);
+  finishRead.resolve();
+  expect(await completed).toEqual([
+    { status: "fulfilled", value: expect.objectContaining({ improved_text: "paid result" }) },
+    { status: "fulfilled", value: expect.objectContaining({ improved_text: "paid result" }) },
+  ]);
+  expect(keys).toEqual([key, key]);
 });
 
 it("fetches a known pending operation on pinned retry without posting an improvement", async () => {

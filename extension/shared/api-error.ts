@@ -55,6 +55,18 @@ export function getPaidRecoveryKey(error: unknown): string | undefined {
   return error && typeof error === "object" ? paidRecoveryKeys.get(error) : undefined;
 }
 
+const paidContextFailures = new WeakSet<object>();
+
+export function markPaidContextRequired<T>(error: T): T {
+  if (error && typeof error === "object" && !("name" in error && error.name === "AbortError"))
+    paidContextFailures.add(error);
+  return error;
+}
+
+export function requiresPaidContext(error: unknown): boolean {
+  return !!error && typeof error === "object" && paidContextFailures.has(error);
+}
+
 const packageRecheckFailures = new WeakSet<object>();
 
 function canObservePackage(error: unknown): error is object {

@@ -228,6 +228,7 @@ export const ru: TranslationKeys = {
   errorSessionReplaced: sessionReplacedMessages.ru,
   errorPaidRecoveryMissing: paidRecoveryMessages.ru.missing,
   errorPaidRecoveryWindow: paidRecoveryMessages.ru.window,
+  errorPaidRecoveryTerminal: paidRecoveryMessages.ru.terminal,
   checkPaidRecoveryWindow: "Проверить окно браузера",
   errorAuthMessage: "Ваш логин недействителен. Обновите или переустановите расширение.",
   errorNetworkMessage: "Проверьте интернет-соединение и попробуйте снова.",

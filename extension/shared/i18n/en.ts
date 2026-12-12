@@ -227,6 +227,7 @@ export const en = {
   errorSessionReplaced: sessionReplacedMessages.en,
   errorPaidRecoveryMissing: paidRecoveryMessages.en.missing,
   errorPaidRecoveryWindow: paidRecoveryMessages.en.window,
+  errorPaidRecoveryTerminal: paidRecoveryMessages.en.terminal,
   checkPaidRecoveryWindow: "Check browser window",
   errorAuthMessage: "Your login is invalid. Try refreshing the extension or reinstalling.",
   errorNetworkMessage: "Check your internet and try again.",

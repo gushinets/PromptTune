@@ -40,6 +40,7 @@ import {
   requiresAccountRecheck,
   PortalSessionReplacedError,
   getPaidRecoveryKey,
+  requiresPaidContext,
 } from "@shared/api-error";
 import { assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import { throwIfBackgroundFailed } from "@shared/background-error";
@@ -145,6 +146,7 @@ export interface ErrorInfo {
   message: string;
   retryImproveKey?: string;
   paidRecoveryKey?: string;
+  requirePaidContext?: boolean;
 }
 
 const APP_ICON_SRC = browser.runtime.getURL("icon-32.png");
@@ -1713,7 +1715,10 @@ function OptimizerApp({
     recoverablePaidInput?.input === recoveryInputKey ? recoverablePaidInput.key : undefined;
   const errorRecoveryKey =
     error?.retryImproveKey === recoveryInputKey ? error.paidRecoveryKey : undefined;
-  const paidRecoveryNeedsWindow = !!errorRecoveryKey && paidContextIneligible === true;
+  const errorRequiresPaidContext =
+    error?.retryImproveKey === recoveryInputKey && error.requirePaidContext === true;
+  const paidRecoveryNeedsWindow =
+    (!!errorRecoveryKey || errorRequiresPaidContext) && paidContextIneligible === true;
   const canRecoverPaid = paidContextIneligible !== true && !!(errorRecoveryKey ?? savedRecoveryKey);
   useEffect(() => {
     let active = true;
@@ -1817,6 +1822,8 @@ function OptimizerApp({
     (err: unknown): ErrorInfo => {
       if (err instanceof PortalSessionReplacedError)
         return { type: "generic", message: t.errorSessionReplaced };
+      if (err instanceof ApiError && err.code === "paid_operation_terminal")
+        return { type: "generic", message: t.errorPaidRecoveryTerminal };
       if (err instanceof ApiError && err.status >= 500 && err.status < 600) {
         return { type: "generic", message: t.errorServiceUnavailable };
       }
@@ -1882,14 +1889,13 @@ function OptimizerApp({
   // ── Handlers ─────────────────────────────────────────────────────────────────
   const handleImprove = useCallback(async () => {
     const activeError = latestErrorRef.current;
-    const paidRecoveryKey =
-      (activeError?.retryImproveKey === recoveryInputKey
-        ? activeError.paidRecoveryKey
-        : undefined) ?? savedRecoveryKey;
+    const retry = activeError?.retryImproveKey === recoveryInputKey ? activeError : undefined;
+    const paidRecoveryKey = retry?.paidRecoveryKey ?? savedRecoveryKey;
+    const requirePaidContext = !paidRecoveryKey && retry?.requirePaidContext === true;
     if (
       siteContextPendingRef.current ||
       !sourceContextReady ||
-      (paidRecoveryKey && paidContextIneligible === true) ||
+      ((paidRecoveryKey || requirePaidContext) && paidContextIneligible === true) ||
       (isOriginalOverLimit && !paidRecoveryKey) ||
       activeRequestRef.current ||
       layoutTransitionRef.current
@@ -1919,7 +1925,7 @@ function OptimizerApp({
     let submittedPackageObservation: number | undefined;
     let submittedPaidContext = 0;
     try {
-      if (enforceInstallationQuota && !paidRecoveryKey) {
+      if (enforceInstallationQuota && !paidRecoveryKey && !requirePaidContext) {
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
         // Quota reads belong to the editor even when the Improve action is canceled.
@@ -1945,6 +1951,7 @@ function OptimizerApp({
         goal,
         account_epoch: accountEpoch ?? "",
         ...(paidRecoveryKey ? { paid_recovery_key: paidRecoveryKey } : {}),
+        ...(requirePaidContext ? { paid_context_required: true } : {}),
       });
       activeOwnerRef.current = owner;
       await owner.ready;
@@ -1975,6 +1982,7 @@ function OptimizerApp({
             audience_mode: audienceMode,
             goal,
             ...(paidRecoveryKey ? { paid_recovery_key: paidRecoveryKey } : {}),
+            ...(requirePaidContext ? { paid_context_required: true } : {}),
             site: siteHostname,
             analytics_context: { source: viewMode, view_mode: viewMode, attempt_n: nextAttempt },
           },
@@ -2119,11 +2127,13 @@ function OptimizerApp({
       if ((err instanceof Error || err instanceof DOMException) && err.name === "AbortError")
         return;
       const recoveryKey = paidRecoveryKey ?? getPaidRecoveryKey(err);
+      const needsPaidContext = !recoveryKey && (requirePaidContext || requiresPaidContext(err));
       if (err instanceof PortalSessionReplacedError) {
         setError({
           ...mapErrorToToast(err),
           retryImproveKey: recoveryInputKey,
           paidRecoveryKey: recoveryKey,
+          requirePaidContext: needsPaidContext,
         });
         if (submitted && submittedPackageObservation === packageObservationRevision.current)
           recoverQuota();
@@ -2141,6 +2151,7 @@ function OptimizerApp({
           message: t.errorPaidRecoveryWindow,
           retryImproveKey: recoveryInputKey,
           paidRecoveryKey: recoveryKey,
+          requirePaidContext: needsPaidContext,
         });
         return;
       }
@@ -2162,9 +2173,10 @@ function OptimizerApp({
       const paidOperationSettled =
         err instanceof ApiError &&
         (err.code === "paid_operation_terminal" || err.code === "paid_admission_refused");
-      if (recoveryKey && !paidOperationSettled) {
+      if ((recoveryKey || needsPaidContext) && !paidOperationSettled) {
         info.retryImproveKey = recoveryInputKey;
         info.paidRecoveryKey = recoveryKey;
+        info.requirePaidContext = needsPaidContext;
       } else if (!paidRecoveryKey && (info.type === "network" || info.type === "paid-access")) {
         info.retryImproveKey = recoveryInputKey;
       }
@@ -2764,7 +2776,10 @@ function OptimizerApp({
                   submitDisabled={
                     !sourceContextReady ||
                     paidRecoveryNeedsWindow ||
-                    (enforceInstallationQuota && !isQuotaPending && !canRecoverPaid)
+                    (enforceInstallationQuota &&
+                      !isQuotaPending &&
+                      !canRecoverPaid &&
+                      !errorRequiresPaidContext)
                   }
                   hidden={loading || Boolean(improved && !editingOriginal)}
                   onGoalChange={handleGoalChange}

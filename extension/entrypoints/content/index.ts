@@ -5,7 +5,11 @@ import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
 import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response-utils";
 import { ApiError } from "@shared/api-client";
-import { getPaidRecoveryKey, PortalSessionReplacedError } from "@shared/api-error";
+import {
+  getPaidRecoveryKey,
+  PortalSessionReplacedError,
+  requiresPaidContext,
+} from "@shared/api-error";
 import {
   getPaidAccessMessage,
   getPaidRecoveryMessage,
@@ -82,7 +86,7 @@ export default defineContentScript({
     });
 
     const adapter = getAdapter(location.hostname);
-    const paidRecovery = new Map<string, string>();
+    const paidRecovery = new Map<string, { key?: string }>();
     const activeInputs = new Set<string>();
 
     // Listen for messages from background
@@ -146,7 +150,8 @@ export default defineContentScript({
             throw new Error("Account state unavailable");
           if (!canInsertIntoField(field) || activeInputs.has(input)) return;
 
-          const recoveryKey = paidRecovery.get(input);
+          const paidRetry = paidRecovery.get(input);
+          const recoveryKey = paidRetry?.key;
           activeInputs.add(input);
           let response: unknown;
           try {
@@ -158,6 +163,7 @@ export default defineContentScript({
                 audience_mode: "ai",
                 goal,
                 ...(recoveryKey ? { paid_recovery_key: recoveryKey } : {}),
+                ...(paidRetry && !recoveryKey ? { paid_context_required: true } : {}),
                 site: location.hostname,
                 page_url: location.href,
                 analytics_context: { source: "content" },
@@ -169,10 +175,20 @@ export default defineContentScript({
             const code = error instanceof ApiError ? error.code : undefined;
             const missing = code === "paid_recovery_missing";
             const unavailableWindow = code === "paid_recovery_window_unavailable";
-            if (code === "paid_operation_terminal" || code === "paid_admission_refused") {
+            const terminal = code === "paid_operation_terminal";
+            if (terminal || code === "paid_admission_refused") {
               paidRecovery.delete(input);
-            } else if (retryKey) paidRecovery.set(input, retryKey);
-            if (error instanceof PortalSessionReplacedError || missing || unavailableWindow) {
+            } else if (retryKey || paidRetry || requiresPaidContext(error)) {
+              paidRecovery.set(input, { key: retryKey });
+            }
+            const recoveryMessage = terminal
+              ? "terminal"
+              : missing
+                ? "missing"
+                : unavailableWindow
+                  ? "window"
+                  : undefined;
+            if (error instanceof PortalSessionReplacedError || recoveryMessage) {
               try {
                 await assertContentAccountEpoch(submittedEpoch);
               } catch {
@@ -180,8 +196,8 @@ export default defineContentScript({
               }
               if (canInsertIntoField(field) && sameFieldText(adapter.getText(field), text))
                 alert(
-                  missing || unavailableWindow
-                    ? getPaidRecoveryMessage(missing ? "missing" : "window")
+                  recoveryMessage
+                    ? getPaidRecoveryMessage(recoveryMessage)
                     : getSessionReplacedMessage(),
                 );
               return;
@@ -229,7 +245,8 @@ export default defineContentScript({
           const result = extractImproveResponse(response);
 
           if (result?.improved_text.trim()) {
-            if (result.paid_receipt) paidRecovery.set(input, result.paid_receipt.idempotency_key);
+            if (result.paid_receipt)
+              paidRecovery.set(input, { key: result.paid_receipt.idempotency_key });
             const quotaSource = getResultQuotaSource(result);
             try {
               await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);

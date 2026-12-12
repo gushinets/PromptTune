@@ -360,6 +360,33 @@ async def test_paid_http_success_replay_history_conflict_and_auth(
     assert (await paid_api.post("/v1/paid-improvements", json=payload)).status_code == 401
 
 
+async def test_paid_status_by_key_is_read_only_and_owner_scoped(
+    paid_api, quota_sessions, paid_owner
+):
+    from app.db.models import PaidAllowance
+    from app.main import app
+    from app.services.paid_improvements import PaidImprovementService
+    from app.services.portal_auth import optional_portal_identity
+
+    key = str(uuid4())
+    url = f"/v1/paid-improvements/by-key/{key}/status"
+    assert (await paid_api.get(url)).status_code == 404
+    operation, _ = await start(quota_sessions, paid_owner, key)
+    assert (await paid_api.get(url)).json() == {"idempotency_key": key, "status": "pending"}
+    async with quota_sessions() as db:
+        await PaidImprovementService(db).fail(paid_owner, operation.id)
+    assert (await paid_api.get(url)).json() == {"idempotency_key": key, "status": "failed"}
+    async with quota_sessions() as db:
+        bucket = (await db.execute(select(PaidAllowance))).scalar_one()
+        assert (bucket.consumed, bucket.reserved) == (0, 0)
+    app.dependency_overrides[optional_portal_identity] = lambda: replace(
+        paid_owner, user_id=str(uuid4())
+    )
+    assert (await paid_api.get(url)).status_code == 404
+    app.dependency_overrides[optional_portal_identity] = lambda: None
+    assert (await paid_api.get(url)).status_code == 401
+
+
 async def test_paid_http_inflight_replay_and_cancel_fence(paid_api, monkeypatch):
     from types import SimpleNamespace
 

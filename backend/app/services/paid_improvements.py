@@ -104,6 +104,12 @@ class PaidImprovementService:
             )
         ).scalar_one_or_none()
 
+    async def status_by_key(self, identity: PortalIdentity, key: str) -> str:
+        operation = await self._key(identity, key)
+        if operation is None:
+            raise HTTPException(404, "Paid improvement not found")
+        return operation.status
+
     @staticmethod
     def _replay(operation, fingerprint):
         if operation.fingerprint != fingerprint:

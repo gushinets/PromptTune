@@ -208,10 +208,14 @@ export const apiClient = {
       allowPaid?: boolean;
       beforeInstallation?: () => Promise<void>;
       paidRecoveryKey?: string;
+      requirePaidContext?: boolean;
     } = {},
   ): Promise<ImproveResponse> {
     signal?.throwIfAborted();
-    if (options.paidRecoveryKey && (options.allowPaid === false || BACKEND_MODE !== "fastapi"))
+    if (
+      (options.paidRecoveryKey || options.requirePaidContext) &&
+      (options.allowPaid === false || BACKEND_MODE !== "fastapi")
+    )
       throw new PaidRecoveryError("paid_recovery_window_unavailable");
     if (BACKEND_MODE === "n8n") {
       return improveViaN8n(req, signal);

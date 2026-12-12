@@ -158,6 +158,31 @@ it("reports missing exact recovery even if a new request would exceed the input 
   expect(execute).toHaveBeenCalledOnce();
 });
 
+it("does not run an installation improvement for a paid preflight retry without a resolved window", async () => {
+  const execute = vi
+    .spyOn(apiClient, "improve")
+    .mockResolvedValue({ request_id: "id", improved_text: "Unexpected result" });
+  const message = {
+    type: "IMPROVE_REQUEST",
+    source_window_id: 21,
+    payload: { text: "Original", account_epoch: "epoch-a", paid_context_required: true },
+  };
+  vi.mocked(browser.windows.get).mockRejectedValueOnce(new Error("Window temporarily unavailable"));
+  await expect(handle(message, sender)).resolves.toMatchObject({
+    type: "IMPROVE_ERROR",
+    error: { code: "paid_recovery_window_unavailable" },
+  });
+  expect(execute).not.toHaveBeenCalled();
+  expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
+  await expect(handle(message, sender)).resolves.toMatchObject({ type: "IMPROVE_RESULT" });
+  expect(execute).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ text: "Original" }),
+    expect.anything(),
+    "epoch-a",
+    expect.objectContaining({ allowPaid: true, requirePaidContext: true }),
+  );
+});
+
 it.each([false, true])(
   "returns partial package authority only while the GET_LIMITS account still matches (changed=%s)",
   async (changed) => {

@@ -16,11 +16,15 @@ export const paidRecoveryMessages = {
     missing:
       "This paid improvement can no longer be retried here. Check your paid improvement history for the original result.",
     window: "Verify the browser window to resume the paid improvement.",
+    terminal:
+      "The previous paid improvement ended without a result. Try again to start a new improvement.",
   },
   ru: {
     missing:
       "Повтор здесь больше недоступен. Проверьте исходный результат в истории платных улучшений.",
     window: "Проверьте окно браузера, чтобы продолжить платное улучшение.",
+    terminal:
+      "Предыдущее платное улучшение завершилось без результата. Повторите попытку, чтобы запустить новое улучшение.",
   },
 };
 
@@ -42,6 +46,6 @@ export function getSessionReplacedMessage(): string {
   return sessionReplacedMessages[getLanguage()];
 }
 
-export function getPaidRecoveryMessage(reason: "missing" | "window"): string {
+export function getPaidRecoveryMessage(reason: "missing" | "window" | "terminal"): string {
   return paidRecoveryMessages[getLanguage()][reason];
 }

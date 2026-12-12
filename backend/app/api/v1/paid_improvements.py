@@ -1,6 +1,6 @@
 """Owner-scoped paid execution and historical results independent of current grants."""
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Path, Query, Response
 from pydantic import AwareDatetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -93,6 +93,16 @@ async def get_result(
     db: AsyncSession = Depends(get_db),
 ):
     return present(await PaidImprovementService(db).get(identity, operation_id))
+
+
+@router.get("/paid-improvements/by-key/{idempotency_key}/status")
+async def status_by_key(
+    idempotency_key: str = Path(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+    identity: PortalIdentity = Depends(require_portal_identity),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    status = await PaidImprovementService(db).status_by_key(identity, idempotency_key)
+    return {"idempotency_key": idempotency_key, "status": status}
 
 
 @router.post("/paid-improvements/{operation_id}/cancel", response_model=PaidOperationResponse)

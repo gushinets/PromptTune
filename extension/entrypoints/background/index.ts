@@ -150,6 +150,7 @@ export default defineBackground(() => {
           typeof input.account_epoch !== "string" ||
           (input.paid_recovery_key !== undefined &&
             (typeof input.paid_recovery_key !== "string" || !input.paid_recovery_key)) ||
+          (input.paid_context_required !== undefined && input.paid_context_required !== true) ||
           !isOptimizerRequestContext({
             mode: input.audience_mode ?? "ai",
             goal: input.goal ?? "general",
@@ -165,6 +166,7 @@ export default defineBackground(() => {
           audience_mode: input.audience_mode ?? "ai",
           goal: input.goal ?? "general",
           ...(input.paid_recovery_key ? { paid_recovery_key: input.paid_recovery_key } : {}),
+          ...(input.paid_context_required ? { paid_context_required: true } : {}),
         };
       }
       requestId = id;
@@ -814,6 +816,7 @@ export default defineBackground(() => {
       case "IMPROVE_REQUEST": {
         // Paid receipts are acknowledged separately by the receiving surface.
         const recoveryKey = msg.payload.paid_recovery_key;
+        const requirePaidContext = msg.payload.paid_context_required === true;
         if (recoveryKey !== undefined && (typeof recoveryKey !== "string" || !recoveryKey))
           throw new Error("Invalid paid recovery key");
         const requestKey = msg.payload.client_request_id ?? crypto.randomUUID();
@@ -829,7 +832,8 @@ export default defineBackground(() => {
                 owner.recoveryInput.text !== msg.payload.text.trim() ||
                 owner.recoveryInput.audience_mode !== (msg.payload.audience_mode ?? "ai") ||
                 owner.recoveryInput.goal !== (msg.payload.goal ?? "general") ||
-                owner.recoveryInput.paid_recovery_key !== recoveryKey)) ||
+                owner.recoveryInput.paid_recovery_key !== recoveryKey ||
+                (owner.recoveryInput.paid_context_required === true) !== requirePaidContext)) ||
             owner.controller.signal.aborted)
         )
           throw new Error("Improve request owner unavailable");
@@ -842,7 +846,7 @@ export default defineBackground(() => {
           const allowPaid = await allowsPaidWork(sender, msg.source_window_id);
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
-          if (recoveryKey && (!allowPaid || BACKEND_MODE !== "fastapi"))
+          if ((recoveryKey || requirePaidContext) && (!allowPaid || BACKEND_MODE !== "fastapi"))
             throw new PaidRecoveryError("paid_recovery_window_unavailable");
           if (allowPaid) {
             let cancel: () => Promise<void>;
@@ -953,6 +957,7 @@ export default defineBackground(() => {
                 allowPaid,
                 ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
                 ...(recoveryKey ? { paidRecoveryKey: recoveryKey } : {}),
+                ...(requirePaidContext ? { requirePaidContext: true } : {}),
               },
             );
 
