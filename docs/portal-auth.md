@@ -1016,11 +1016,13 @@ This preserves access to the draft and Improve through the editor's existing
 scrolling at small sidepanel sizes, including 360×480 with a 50-row history.
 
 
-Successful REQUEST_EMAIL_BONUS publication carries its producing send intent into
-reconciliation in both full-quota and metadata-only paths. It is not attributed
-by the first matching address in the unsettled set: overlapping same-address
-requests can acquire the server lock in either order. The exact reply still
-respects accepted-request ordering, observed deadlines and terminal priority.
+REQUEST_EMAIL_BONUS returns a limits snapshot read after delivery, so that
+snapshot can describe a different address accepted by a later request. Full-quota
+and metadata-only publication retain exact producer attribution when the snapshot
+still describes the requested address, preventing an earlier same-address send
+from taking ownership. A different-address snapshot is reconciled as an observation
+of guarded unsettled sends. Accepted-request ordering, observed deadlines and
+terminal priority remain in force.
 
 Failed sends retain cleanup-observation identities for the editor lifetime after
 their requests settle, separately from unsettled sends and modal outcomes. A new
@@ -1037,3 +1039,11 @@ A first GET_LIMITS observation for concurrent same-address sends still lacks a
 server request identifier and cannot be uniquely attributed. Exact request replies
 carry their local producer; the existing first-observation protocol limitation
 applies to uncorrelated limits reads.
+
+
+Matching inactive cleanup from an unsettled local send is recognized before its
+HTTP error arrives, including after the send's form was dismissed. It can preserve
+an editable email draft and its own newer outcome, at zero or positive capacity;
+recognition does not depend on first receiving503. A code form requires active
+verification and retires when the server reports it inactive, even during its own
+resend. This prevents carrying invalid code input into the cleanup state.

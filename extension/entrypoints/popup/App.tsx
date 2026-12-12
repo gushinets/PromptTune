@@ -472,16 +472,18 @@ function OptimizerApp({
     (info: RateLimitInfo, producingIntent?: EmailSendIntent | null) => {
       const editor = explicitEmailBonus.current;
       const matchesIntent = (candidate: EmailSendIntent) =>
-        (info.verification_pending === true ||
-          (candidate.editor === editor && editor?.sendState === "sending")) &&
+        (info.verification_pending === true || info.verification_pending === false) &&
         info.quota_source !== "paid" &&
         !info.bonus_claimed &&
         !info.email_verified &&
         emailIdentity(info.email) === candidate.email &&
         (!candidate.observed || sameEmailChallenge(candidate.observed, info));
-      // A request reply has a known producer; a limits observation does not.
-      // Never let an earlier same-address send steal that explicit attribution.
-      const intent = producingIntent
+      // Delivery replies contain a post-delivery limits snapshot. Keep exact
+      // attribution when it still describes the requested address; otherwise
+      // reconcile it as an observation of another send committed in the meantime.
+      const describesProducer =
+        producingIntent && emailIdentity(info.email) === producingIntent.email;
+      const intent = describesProducer
         ? matchesIntent(producingIntent)
           ? producingIntent
           : undefined
@@ -492,7 +494,11 @@ function OptimizerApp({
       // that draft's address, busy state or delivery error. An accepted code form
       // already owns its challenge and must retire when another send replaces it.
       if (intent) {
-        if (editor && (intent.editor === editor || editor.stage === "email"))
+        if (
+          editor &&
+          (editor.stage === "email" ||
+            (intent.editor === editor && info.verification_pending === true))
+        )
           editor.challenge = info;
         if (!sameEmailChallenge(intent.submitted, info)) intent.observed ??= info;
         if (info.verification_pending === true) retireFailedEmailSends(intent.request);
@@ -520,7 +526,9 @@ function OptimizerApp({
       const explicitChallenge = editor?.challenge;
       const sameOwnedChallenge =
         explicitChallenge != null &&
-        ((explicitChallenge.verification_pending === true && info.verification_pending === true) ||
+        (editor?.stage !== "code" || info.verification_pending === true) &&
+        ((intent !== undefined && editor?.stage === "email") ||
+          (explicitChallenge.verification_pending === true && info.verification_pending === true) ||
           editor?.sendState === "sending" ||
           (editor?.sendState === "failed" &&
             (explicitChallenge.verification_pending === info.verification_pending ||
