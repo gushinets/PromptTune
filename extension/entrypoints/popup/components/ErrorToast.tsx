@@ -6,6 +6,7 @@ interface ErrorToastProps {
   error: ErrorInfo;
   onDismiss: () => void;
   onRetry?: () => void;
+  retryLabel?: string;
   announce?: boolean;
 }
 
@@ -82,7 +83,13 @@ const ERROR_CONFIG: Record<
   generic: { className: "error-generic", type: "generic", Icon: AlertCircleIcon },
 };
 
-export function ErrorToast({ error, onDismiss, onRetry, announce = true }: ErrorToastProps) {
+export function ErrorToast({
+  error,
+  onDismiss,
+  onRetry,
+  retryLabel,
+  announce = true,
+}: ErrorToastProps) {
   const t = useT();
   const config = ERROR_CONFIG[error.type];
   const Icon = config.Icon;
@@ -103,7 +110,7 @@ export function ErrorToast({ error, onDismiss, onRetry, announce = true }: Error
         <div className="error-toast-message">{error.message}</div>
         {onRetry && (
           <button className="error-toast-retry" onClick={onRetry}>
-            {t.btnRetry}
+            {retryLabel ?? t.btnRetry}
           </button>
         )}
       </div>

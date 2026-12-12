@@ -193,6 +193,102 @@ it.each([false, true])(
   },
 );
 
+it("keeps the original paid key on repeated hotkeys until recovery is unavailable", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "original prompt";
+  document.body.append(field);
+  const alert = vi.spyOn(window, "alert").mockImplementation(() => undefined);
+  const keys: (string | undefined)[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const msg = raw as Message;
+    if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if (msg.type === "IMPROVE_REQUEST") {
+      keys.push(msg.payload.paid_recovery_key);
+      if (keys.length === 1)
+        return {
+          type: "IMPROVE_ERROR",
+          paid_recovery_key: "original-key",
+          error: { kind: "session-replaced" },
+        };
+      return {
+        type: "IMPROVE_ERROR",
+        error: {
+          kind: "api",
+          status: 409,
+          code: keys.length === 2 ? "paid_recovery_window_unavailable" : "paid_recovery_missing",
+          detail: "Paid recovery unavailable",
+        },
+      };
+    }
+    return { ok: true };
+  });
+  for (let attempt = 0; attempt < 4; attempt++)
+    await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  expect(keys).toEqual([undefined, "original-key", "original-key", "original-key"]);
+  expect(field.value).toBe("original prompt");
+  expect(alert.mock.calls.flat()).toEqual([
+    en.errorSessionReplaced,
+    en.errorPaidRecoveryWindow,
+    en.errorPaidRecoveryMissing,
+    en.errorPaidRecoveryMissing,
+  ]);
+});
+
+it("keeps independent paid retries when two hotkey failures arrive out of order", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  document.body.append(field);
+  vi.spyOn(window, "alert").mockImplementation(() => undefined);
+  const pending = new Map<string, () => void>();
+  const commands = vi.mocked(browser.runtime.sendMessage);
+  commands.mockImplementation(async (raw) => {
+    const msg = raw as Message;
+    if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if (msg.type !== "IMPROVE_REQUEST") return { ok: true };
+    if (!msg.payload.paid_recovery_key)
+      await new Promise<void>((resolve) => pending.set(msg.payload.text, resolve));
+    return {
+      type: "IMPROVE_ERROR",
+      paid_recovery_key: `key-${msg.payload.text}`,
+      error: { kind: "session-replaced" },
+    };
+  });
+  const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  field.value = "first";
+  const first = hotkey();
+  await vi.waitFor(() => expect(pending.has("first")).toBe(true));
+  await hotkey();
+  expect(
+    commands.mock.calls.filter(([raw]) => (raw as Message).type === "IMPROVE_REQUEST"),
+  ).toHaveLength(1);
+  field.value = "second";
+  const second = hotkey();
+  await vi.waitFor(() => expect(pending.has("second")).toBe(true));
+  pending.get("second")!();
+  await second;
+  pending.get("first")!();
+  await first;
+  const retry = hotkey();
+  await vi.waitFor(() =>
+    expect(commands).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "IMPROVE_REQUEST",
+        payload: expect.objectContaining({ text: "second", paid_recovery_key: "key-second" }),
+      }),
+    ),
+  );
+  await retry;
+  field.value = "first";
+  await hotkey();
+  expect(commands).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "IMPROVE_REQUEST",
+      payload: expect.objectContaining({ text: "first", paid_recovery_key: "key-first" }),
+    }),
+  );
+});
+
 it.each(["textarea", "input"])(
   "updates a React-controlled %s and survives re-render",
   async (tag) => {

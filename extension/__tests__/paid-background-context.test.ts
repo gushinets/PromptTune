@@ -94,6 +94,70 @@ it.each(["PAID_HISTORY", "PAID_REOPEN"])(
   },
 );
 
+it.each(["private", "unresolved", "eligible"])(
+  "requires paid context for an exact retry in a %s window",
+  async (context) => {
+    const improve = vi.spyOn(apiClient, "improve").mockResolvedValue({
+      request_id: "original-delivery",
+      improved_text: "Saved",
+    });
+    const response = await handle(
+      {
+        type: "IMPROVE_REQUEST",
+        ...(context === "eligible" ? { source_window_id: 21 } : {}),
+        payload: {
+          text: "Original",
+          account_epoch: "epoch-a",
+          paid_recovery_key: "original-key",
+        },
+      },
+      context === "private" ? { tab: { incognito: true } } : sender,
+    );
+    if (context === "eligible") {
+      expect(response).toMatchObject({ type: "IMPROVE_RESULT" });
+      expect(improve).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "Original" }),
+        expect.anything(),
+        "epoch-a",
+        expect.objectContaining({ allowPaid: true, paidRecoveryKey: "original-key" }),
+      );
+    } else {
+      expect(response).toMatchObject({
+        type: "IMPROVE_ERROR",
+        error: { code: "paid_recovery_window_unavailable" },
+      });
+      expect(improve).not.toHaveBeenCalled();
+      expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it("reports missing exact recovery even if a new request would exceed the input limit", async () => {
+  const validate = vi.spyOn(apiClient, "validateImproveInput").mockImplementation(() => {
+    throw new ApiError(422, "Input length limit changed");
+  });
+  const execute = vi
+    .spyOn(apiClient, "improve")
+    .mockRejectedValue(
+      new ApiError(409, "Original operation unavailable", undefined, "paid_recovery_missing"),
+    );
+  const response = await handle(
+    {
+      type: "IMPROVE_REQUEST",
+      source_window_id: 21,
+      payload: { text: "Original", account_epoch: "epoch-a", paid_recovery_key: "original-key" },
+    },
+    sender,
+  );
+
+  expect(response).toMatchObject({
+    type: "IMPROVE_ERROR",
+    error: { code: "paid_recovery_missing" },
+  });
+  expect(validate).not.toHaveBeenCalled();
+  expect(execute).toHaveBeenCalledOnce();
+});
+
 it.each([false, true])(
   "returns partial package authority only while the GET_LIMITS account still matches (changed=%s)",
   async (changed) => {
@@ -184,6 +248,38 @@ const cancel = (id: string) => ({
   type: "CANCEL_IMPROVE",
   source_window_id: 21,
   payload: { client_request_id: id, cancel_paid: true },
+});
+it("binds paid recovery execution and cancellation to the same owner claim", async () => {
+  const { client, server } = createPortPair();
+  Object.assign(server, { sender });
+  vi.mocked(browser.runtime.onConnect.addListener).mock.calls.at(-1)![0](server);
+  client.postMessage({
+    client_request_id: "pinned",
+    recovery_input: {
+      text: "original",
+      account_epoch: "epoch-a",
+      paid_recovery_key: "operation-a",
+    },
+  });
+  await Promise.resolve();
+  expect(paidImprovements.bindRecoveryCancellation).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ text: "original" }),
+    "epoch-a",
+    "operation-a",
+  );
+  const intended = improve("pinned");
+  await expect(
+    handle(
+      {
+        ...intended,
+        payload: { ...intended.payload, paid_recovery_key: "operation-b" },
+      },
+      sender,
+    ),
+  ).rejects.toThrow("owner unavailable");
+  await handle(cancel("pinned"), sender);
+  expect(cancelJournal).toHaveBeenCalledOnce();
+  client.disconnect();
 });
 it("executes explicit cancellation without a delayed submission and immediately frees the owner", async () => {
   const model = vi.spyOn(apiClient, "improve");

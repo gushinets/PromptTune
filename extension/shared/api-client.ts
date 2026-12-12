@@ -1,6 +1,11 @@
 import { assertPortalAuthorizationCurrent, portalHeaders } from "./portal-session";
 import { paidImprovements } from "./paid-improvements";
-import { ApiError, markPackageRecheckRequired, markVerifiedPaidAbsence } from "./api-error";
+import {
+  ApiError,
+  markPackageRecheckRequired,
+  markVerifiedPaidAbsence,
+  PaidRecoveryError,
+} from "./api-error";
 export { ApiError } from "./api-error";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
@@ -199,13 +204,19 @@ export const apiClient = {
     req: ImproveRequest,
     signal?: AbortSignal,
     expectedEpoch?: string,
-    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
+    options: {
+      allowPaid?: boolean;
+      beforeInstallation?: () => Promise<void>;
+      paidRecoveryKey?: string;
+    } = {},
   ): Promise<ImproveResponse> {
     signal?.throwIfAborted();
+    if (options.paidRecoveryKey && (options.allowPaid === false || BACKEND_MODE !== "fastapi"))
+      throw new PaidRecoveryError("paid_recovery_window_unavailable");
     if (BACKEND_MODE === "n8n") {
       return improveViaN8n(req, signal);
     }
-    await apiClient.promptInputLimit();
+    if (!options.paidRecoveryKey) await apiClient.promptInputLimit();
     signal?.throwIfAborted();
     const request = { ...req };
     for (const [field, limit] of [
@@ -230,8 +241,10 @@ export const apiClient = {
               (status) => {
                 paidStatus = status;
               },
+              options.paidRecoveryKey,
             );
       if (paid) return paid;
+      if (options.paidRecoveryKey) throw new PaidRecoveryError("paid_recovery_missing");
       apiClient.validateImproveInput(req.text);
       await options.beforeInstallation?.();
       signal?.throwIfAborted();

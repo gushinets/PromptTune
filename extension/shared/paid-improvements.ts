@@ -1,6 +1,11 @@
 import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
-import { ApiError, markPackageRecheckRequired } from "./api-error";
+import {
+  ApiError,
+  markPackageRecheckRequired,
+  markPaidRecovery,
+  PaidRecoveryError,
+} from "./api-error";
 import {
   AUTH_OWNER_KEY,
   assertAccountEpoch,
@@ -433,6 +438,7 @@ async function runPaid(
   epoch: string | undefined,
   validateNew: () => void,
   flight: Flight,
+  recoveryKey?: string,
 ): Promise<PaidAttemptOutcome> {
   flight.packageRecheckOnFailure = true;
   let journal = await withPortalAccountLock(async () => {
@@ -441,6 +447,8 @@ async function runPaid(
     const saved = (await browser.storage.local.get(storageKey))[storageKey] as Journal | undefined;
     return saved;
   });
+  if (recoveryKey && journal?.key !== recoveryKey)
+    throw new PaidRecoveryError("paid_recovery_missing");
   if (!journal) {
     try {
       validateNew();
@@ -467,7 +475,7 @@ async function runPaid(
   flight.journal = journal;
   try {
     let operation =
-      journal.operation?.status === "succeeded"
+      journal.operation && (recoveryKey || journal.operation.status === "succeeded")
         ? parseOperation(
             await call(
               `/v1/paid-improvements/${encodeURIComponent(journal.operation.operation_id)}`,
@@ -568,12 +576,22 @@ async function runPaid(
       flight.cancelAttempted = true;
       await cancelJournal(journal, auth.owner, storageKey, epoch);
     }
-    throw error;
+    // Admission refusals and confirmed terminal operations already settle this key.
+    // Any other failure after recording it must recover this exact operation.
+    const settled =
+      (error instanceof AdmissionRefused && error.key === journal.key) ||
+      (error instanceof TerminalOperationFailure && error.key === journal.key) ||
+      (error instanceof ApiError && error.code === "paid_operation_terminal");
+    throw settled ? error : markPaidRecovery(error, journal.key);
   }
 }
 
 export const paidImprovements = {
-  async bindRecoveryCancellation(req: LogicalInput, epoch: string): Promise<() => Promise<void>> {
+  async bindRecoveryCancellation(
+    req: LogicalInput,
+    epoch: string,
+    recoveryKey?: string,
+  ): Promise<() => Promise<void>> {
     // Enqueue the entire snapshot before yielding: later journal creation must
     // not overtake auth/hash reads and become this cancellation's target.
     const captured = await withPortalAccountLock(async () => {
@@ -581,6 +599,7 @@ export const paidImprovements = {
       if (!auth) return null;
       const key = await journalKey(auth.owner, req);
       const journal = (await browser.storage.local.get(key))[key] as Journal | undefined;
+      if (recoveryKey && journal?.key !== recoveryKey) return null;
       return { auth, key, journal };
     }).catch((error: unknown) => {
       throw markPackageRecheckRequired(error);
@@ -639,20 +658,25 @@ export const paidImprovements = {
     }
     return limits as RateLimitInfo;
   },
-  async hasRecovery(req: LogicalInput, epoch?: string): Promise<boolean> {
+  async getRecoveryKey(req: LogicalInput, epoch?: string): Promise<string | undefined> {
     const auth = await credentials(epoch);
-    if (!auth) return false;
+    if (!auth) return undefined;
     const key = await journalKey(auth.owner, req);
     return withPortalAccountLock(async () => {
       if (epoch !== undefined) await assertAccountEpoch(epoch);
       const saved = (await browser.storage.local.get(key))[key] as Journal | undefined;
-      return (
-        !!saved &&
+      if (
+        saved &&
         (!saved.operation ||
           saved.operation.status === "pending" ||
           saved.operation.status === "succeeded")
-      );
+      )
+        return saved.key;
+      return undefined;
     });
+  },
+  async hasRecovery(req: LogicalInput, epoch?: string): Promise<boolean> {
+    return !!(await paidImprovements.getRecoveryKey(req, epoch));
   },
 
   async acknowledge(receipt: PaidReceipt, epoch: string): Promise<void> {
@@ -684,10 +708,14 @@ export const paidImprovements = {
     epoch?: string,
     validateNew: () => void = () => {},
     onFallback?: (status: PaidFallbackStatus) => void,
+    recoveryKey?: string,
   ): Promise<ImproveResponse | null> {
     signal?.throwIfAborted();
     const auth = await credentials(epoch);
-    if (!auth) return null;
+    if (!auth) {
+      if (recoveryKey) throw new PaidRecoveryError("paid_recovery_missing");
+      return null;
+    }
     const key = await journalKey(auth.owner, req);
     signal?.throwIfAborted();
     let flight: Flight | undefined;
@@ -695,6 +723,8 @@ export const paidImprovements = {
       const fences = cancellationFences.get(key);
       const fence = fences ? Promise.all(fences.values()).then(() => {}) : undefined;
       const previous = flights.get(key);
+      if (recoveryKey && previous && previous.journal?.key !== recoveryKey)
+        throw new PaidRecoveryError("paid_recovery_missing");
       if (!fence && !previous?.controller.signal.aborted) {
         flight = previous;
         break;
@@ -716,7 +746,9 @@ export const paidImprovements = {
       const controller = new AbortController();
       const created: Flight = { controller, waiters: 0, promise: Promise.resolve(null) };
       created.promise = Promise.resolve()
-        .then(() => runPaid(req, auth, key, controller.signal, epoch, validateNew, created))
+        .then(() =>
+          runPaid(req, auth, key, controller.signal, epoch, validateNew, created, recoveryKey),
+        )
         .catch((error: unknown) => {
           throw created.packageRecheckOnFailure ? markPackageRecheckRequired(error) : error;
         })

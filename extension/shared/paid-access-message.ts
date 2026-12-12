@@ -11,6 +11,19 @@ export const sessionReplacedMessages: Record<"en" | "ru", string> = {
   ru: "Ваша сессия обновилась. Повторите попытку.",
 };
 
+export const paidRecoveryMessages = {
+  en: {
+    missing:
+      "This paid improvement can no longer be retried here. Check your paid improvement history for the original result.",
+    window: "Verify the browser window to resume the paid improvement.",
+  },
+  ru: {
+    missing:
+      "Повтор здесь больше недоступен. Проверьте исходный результат в истории платных улучшений.",
+    window: "Проверьте окно браузера, чтобы продолжить платное улучшение.",
+  },
+};
+
 function getLanguage(): "en" | "ru" {
   let language = navigator.language ?? "en";
   try {
@@ -27,4 +40,8 @@ export function getPaidAccessMessage(): string {
 
 export function getSessionReplacedMessage(): string {
   return sessionReplacedMessages[getLanguage()];
+}
+
+export function getPaidRecoveryMessage(reason: "missing" | "window"): string {
+  return paidRecoveryMessages[getLanguage()][reason];
 }

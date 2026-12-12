@@ -1135,6 +1135,11 @@ retry while the trimmed text, mode, and goal match the original request. The
 same rule applies to retries after network and paid admission errors. Account
 changes and explicit cancellation end the original request.
 
+An interrupted paid Improve with a saved operation key resumes only that
+operation. The editor requires a verified paid window and offers a window
+check when needed. If the saved key was acknowledged in another view or has
+been replaced, the retry stops and directs the user to paid history.
+
 Confirmed package absence survives an installation limits or registration
 failure. Checkout still requires a valid account and purchase context. Free
 counters remain unavailable until an installation read succeeds.

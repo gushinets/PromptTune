@@ -47,6 +47,7 @@ export type Message =
         account_epoch?: string;
         client_request_id?: string;
         owner_required?: boolean;
+        paid_recovery_key?: string;
         audience_mode?: AudienceMode;
         goal?: ImproveGoal;
         site?: string;

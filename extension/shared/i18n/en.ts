@@ -1,4 +1,8 @@
-import { paidAccessMessages, sessionReplacedMessages } from "../paid-access-message";
+import {
+  paidAccessMessages,
+  paidRecoveryMessages,
+  sessionReplacedMessages,
+} from "../paid-access-message";
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 export const en = {
@@ -221,6 +225,9 @@ export const en = {
   // Errors
   errorPaidAccessMessage: paidAccessMessages.en,
   errorSessionReplaced: sessionReplacedMessages.en,
+  errorPaidRecoveryMissing: paidRecoveryMessages.en.missing,
+  errorPaidRecoveryWindow: paidRecoveryMessages.en.window,
+  checkPaidRecoveryWindow: "Check browser window",
   errorAuthMessage: "Your login is invalid. Try refreshing the extension or reinstalling.",
   errorNetworkMessage: "Check your internet and try again.",
   errorServiceUnavailable:

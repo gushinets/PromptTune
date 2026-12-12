@@ -1,4 +1,8 @@
-import { paidAccessMessages, sessionReplacedMessages } from "../paid-access-message";
+import {
+  paidAccessMessages,
+  paidRecoveryMessages,
+  sessionReplacedMessages,
+} from "../paid-access-message";
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 import type { TranslationKeys } from "./en";
@@ -222,6 +226,9 @@ export const ru: TranslationKeys = {
   // Errors
   errorPaidAccessMessage: paidAccessMessages.ru,
   errorSessionReplaced: sessionReplacedMessages.ru,
+  errorPaidRecoveryMissing: paidRecoveryMessages.ru.missing,
+  errorPaidRecoveryWindow: paidRecoveryMessages.ru.window,
+  checkPaidRecoveryWindow: "Проверить окно браузера",
   errorAuthMessage: "Ваш логин недействителен. Обновите или переустановите расширение.",
   errorNetworkMessage: "Проверьте интернет-соединение и попробуйте снова.",
   errorServiceUnavailable: "Сервис временно недоступен. Попробуйте снова через несколько минут.",

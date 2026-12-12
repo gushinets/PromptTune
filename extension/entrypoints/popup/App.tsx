@@ -39,6 +39,7 @@ import {
   hasVerifiedPaidAbsence,
   requiresAccountRecheck,
   PortalSessionReplacedError,
+  getPaidRecoveryKey,
 } from "@shared/api-error";
 import { assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
 import { throwIfBackgroundFailed } from "@shared/background-error";
@@ -143,6 +144,7 @@ export interface ErrorInfo {
   type: "rate-limit" | "network" | "auth" | "paid-access" | "generic";
   message: string;
   retryImproveKey?: string;
+  paidRecoveryKey?: string;
 }
 
 const APP_ICON_SRC = browser.runtime.getURL("icon-32.png");
@@ -1703,9 +1705,16 @@ function OptimizerApp({
     !(packageLookup === "absence-only" && limitsUnavailable) &&
     rateLimit.remaining <= 0;
   const recoveryInputKey = JSON.stringify([original.trim(), audienceMode, goal]);
-  const [recoverablePaidInput, setRecoverablePaidInput] = useState<string | null>(null);
-  const canRecoverPaid =
-    paidContextIneligible !== true && recoverablePaidInput === recoveryInputKey;
+  const [recoverablePaidInput, setRecoverablePaidInput] = useState<{
+    input: string;
+    key: string;
+  } | null>(null);
+  const savedRecoveryKey =
+    recoverablePaidInput?.input === recoveryInputKey ? recoverablePaidInput.key : undefined;
+  const errorRecoveryKey =
+    error?.retryImproveKey === recoveryInputKey ? error.paidRecoveryKey : undefined;
+  const paidRecoveryNeedsWindow = !!errorRecoveryKey && paidContextIneligible === true;
+  const canRecoverPaid = paidContextIneligible !== true && !!(errorRecoveryKey ?? savedRecoveryKey);
   useEffect(() => {
     let active = true;
     if (
@@ -1726,11 +1735,16 @@ function OptimizerApp({
       goal,
     })
       .then((value) => {
-        const response = value as { recoverable?: boolean; account_epoch?: string } | undefined;
+        const response = value as
+          | {
+              paid_recovery_key?: string;
+              account_epoch?: string;
+            }
+          | undefined;
         if (active)
           setRecoverablePaidInput(
-            response?.recoverable && response.account_epoch === (accountEpoch ?? "")
-              ? recoveryInputKey
+            response?.paid_recovery_key && response.account_epoch === (accountEpoch ?? "")
+              ? { input: recoveryInputKey, key: response.paid_recovery_key }
               : null,
           );
       })
@@ -1867,10 +1881,16 @@ function OptimizerApp({
 
   // ── Handlers ─────────────────────────────────────────────────────────────────
   const handleImprove = useCallback(async () => {
+    const activeError = latestErrorRef.current;
+    const paidRecoveryKey =
+      (activeError?.retryImproveKey === recoveryInputKey
+        ? activeError.paidRecoveryKey
+        : undefined) ?? savedRecoveryKey;
     if (
       siteContextPendingRef.current ||
       !sourceContextReady ||
-      (isOriginalOverLimit && !canRecoverPaid) ||
+      (paidRecoveryKey && paidContextIneligible === true) ||
+      (isOriginalOverLimit && !paidRecoveryKey) ||
       activeRequestRef.current ||
       layoutTransitionRef.current
     )
@@ -1897,8 +1917,9 @@ function OptimizerApp({
     let owner: ImproveOwner | null = null;
     let submitted = false;
     let submittedPackageObservation: number | undefined;
+    let submittedPaidContext = 0;
     try {
-      if (enforceInstallationQuota && !canRecoverPaid) {
+      if (enforceInstallationQuota && !paidRecoveryKey) {
         // A canceled request may refund quota after a quick retry received 429.
         // Revalidate the cached zero so an open panel can recover without reopening.
         // Quota reads belong to the editor even when the Improve action is canceled.
@@ -1923,6 +1944,7 @@ function OptimizerApp({
         audience_mode: audienceMode,
         goal,
         account_epoch: accountEpoch ?? "",
+        ...(paidRecoveryKey ? { paid_recovery_key: paidRecoveryKey } : {}),
       });
       activeOwnerRef.current = owner;
       await owner.ready;
@@ -1940,7 +1962,6 @@ function OptimizerApp({
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
       submittedPackageObservation = packageObservationRevision.current;
       const submittedQuotaRevision = quotaStateRevision.current;
-      let submittedPaidContext = 0;
       const submittedQuotaLookup = quotaRefreshRequest.current;
       const hadUnobservedQuotaLookup = quotaObservedRequest.current !== submittedQuotaLookup;
       const response = await sendViewMessage(
@@ -1953,6 +1974,7 @@ function OptimizerApp({
             owner_required: true,
             audience_mode: audienceMode,
             goal,
+            ...(paidRecoveryKey ? { paid_recovery_key: paidRecoveryKey } : {}),
             site: siteHostname,
             analytics_context: { source: viewMode, view_mode: viewMode, attempt_n: nextAttempt },
           },
@@ -2096,10 +2118,30 @@ function OptimizerApp({
       if (activeRequestRef.current !== requestKey) return;
       if ((err instanceof Error || err instanceof DOMException) && err.name === "AbortError")
         return;
+      const recoveryKey = paidRecoveryKey ?? getPaidRecoveryKey(err);
       if (err instanceof PortalSessionReplacedError) {
-        setError({ ...mapErrorToToast(err), retryImproveKey: recoveryInputKey });
+        setError({
+          ...mapErrorToToast(err),
+          retryImproveKey: recoveryInputKey,
+          paidRecoveryKey: recoveryKey,
+        });
         if (submitted && submittedPackageObservation === packageObservationRevision.current)
           recoverQuota();
+        return;
+      }
+      if (err instanceof ApiError && err.code === "paid_recovery_missing") {
+        setRecoverablePaidInput(null);
+        setError({ type: "generic", message: t.errorPaidRecoveryMissing });
+        return;
+      }
+      if (err instanceof ApiError && err.code === "paid_recovery_window_unavailable") {
+        observePaidContext(submittedPaidContext, true);
+        setError({
+          type: "generic",
+          message: t.errorPaidRecoveryWindow,
+          retryImproveKey: recoveryInputKey,
+          paidRecoveryKey: recoveryKey,
+        });
         return;
       }
       const conflictingPaidAbsence =
@@ -2117,8 +2159,16 @@ function OptimizerApp({
       } else if ((markedPackageFailure && !newerPackageObservation) || conflictingPaidAbsence)
         markPackageLookupUnavailable();
       const info = mapErrorToToast(err);
-      if (info.type === "network" || info.type === "paid-access")
+      const paidOperationSettled =
+        err instanceof ApiError &&
+        (err.code === "paid_operation_terminal" || err.code === "paid_admission_refused");
+      if (recoveryKey && !paidOperationSettled) {
         info.retryImproveKey = recoveryInputKey;
+        info.paidRecoveryKey = recoveryKey;
+      } else if (!paidRecoveryKey && (info.type === "network" || info.type === "paid-access")) {
+        info.retryImproveKey = recoveryInputKey;
+      }
+      if (paidRecoveryKey && paidOperationSettled) setRecoverablePaidInput(null);
       setError(info);
       if (!accountRecheck && info.type === "paid-access") recoverQuota();
       else if (
@@ -2168,7 +2218,8 @@ function OptimizerApp({
     runLimitsLookup,
     markPackageLookupUnavailable,
     isOriginalOverLimit,
-    canRecoverPaid,
+    savedRecoveryKey,
+    paidContextIneligible,
     lastRequestId,
     lastRequestContextKey,
     mapErrorToToast,
@@ -2634,14 +2685,22 @@ function OptimizerApp({
       <div className="tab-content">
         {error && (
           <ErrorToast
-            error={error}
+            error={
+              paidRecoveryNeedsWindow ? { ...error, message: t.errorPaidRecoveryWindow } : error
+            }
             onDismiss={handleDismissError}
+            retryLabel={paidRecoveryNeedsWindow ? t.checkPaidRecoveryWindow : undefined}
             onRetry={
               activeTab === "improve" &&
               sourceContextReady &&
               error.retryImproveKey === recoveryInputKey
                 ? () => {
-                    if (latestErrorRef.current === error) void handleImprove();
+                    if (latestErrorRef.current !== error) return;
+                    if (paidRecoveryNeedsWindow) {
+                      if (accountQuotaRecoveryNeeded.current)
+                        accountControl.current?.refreshStatus();
+                      recoverQuota();
+                    } else void handleImprove();
                   }
                 : undefined
             }
@@ -2704,6 +2763,7 @@ function OptimizerApp({
                   loading={loading || layoutTransition}
                   submitDisabled={
                     !sourceContextReady ||
+                    paidRecoveryNeedsWindow ||
                     (enforceInstallationQuota && !isQuotaPending && !canRecoverPaid)
                   }
                   hidden={loading || Boolean(improved && !editingOriginal)}

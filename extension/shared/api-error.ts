@@ -25,6 +25,36 @@ export class PortalSessionReplacedError extends Error {
   }
 }
 
+export class PaidRecoveryError extends ApiError {
+  constructor(code: "paid_recovery_missing" | "paid_recovery_window_unavailable") {
+    super(
+      409,
+      code === "paid_recovery_missing"
+        ? "The original paid operation is no longer available for recovery"
+        : "Paid recovery requires a verified browser window",
+      undefined,
+      code,
+    );
+  }
+}
+
+const paidRecoveryKeys = new WeakMap<object, string>();
+
+export function markPaidRecovery<T>(error: T, key: string | undefined): T {
+  if (
+    key &&
+    error &&
+    typeof error === "object" &&
+    !("name" in error && error.name === "AbortError")
+  )
+    paidRecoveryKeys.set(error, key);
+  return error;
+}
+
+export function getPaidRecoveryKey(error: unknown): string | undefined {
+  return error && typeof error === "object" ? paidRecoveryKeys.get(error) : undefined;
+}
+
 const packageRecheckFailures = new WeakSet<object>();
 
 function canObservePackage(error: unknown): error is object {
@@ -32,6 +62,7 @@ function canObservePackage(error: unknown): error is object {
     !!error &&
     typeof error === "object" &&
     !(error instanceof PortalSessionReplacedError) &&
+    !(error instanceof PaidRecoveryError) &&
     !("name" in error && error.name === "AbortError")
   );
 }

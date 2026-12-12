@@ -256,6 +256,61 @@ it.each(["session replacement", "network failure", "paid admission refusal"] as 
   },
 );
 
+it.each(["popup", "sidepanel"] as const)(
+  "rechecks the window before a pinned paid retry and stops if the journal is gone in %s",
+  async (viewMode) => {
+    let restricted = false;
+    let disappear = false;
+    const attempts: (string | undefined)[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type, payload } = raw as { type: string; payload?: { paid_recovery_key?: string } };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS")
+        return {
+          rate_limit: {
+            ...(restricted ? installation : paid),
+            paid_context_ineligible: restricted,
+          },
+        };
+      if (type === "IMPROVE_REQUEST") {
+        attempts.push(payload?.paid_recovery_key);
+        if (disappear && attempts.length === 2) throw new TypeError("Failed to fetch");
+        if (disappear)
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 409,
+              code: "paid_recovery_missing",
+              detail: "No journal",
+            },
+          };
+        restricted = true;
+        return { ...sessionReplaced, type: "IMPROVE_ERROR", paid_recovery_key: "first-operation" };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await submitImprove();
+    const retry = () => host.querySelector<HTMLButtonElement>(".error-toast-retry");
+    expect(retry()?.textContent).toBe("Check browser window");
+    await act(async () => retry()!.click());
+    expect(attempts).toEqual([undefined]);
+    restricted = false;
+    await act(async () => retry()!.click());
+    expect(attempts).toEqual([undefined]);
+    expect(retry()?.textContent).toBe("Retry");
+    disappear = true;
+    await act(async () =>
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true })),
+    );
+    expect(attempts).toEqual([undefined, "first-operation"]);
+    await act(async () => retry()!.click());
+    expect(attempts).toEqual([undefined, "first-operation", "first-operation"]);
+    expect(retry()).toBeNull();
+    expect(host.querySelector(".error-toast")?.textContent).toContain("paid improvement history");
+  },
+);
 it.each(["text", "mode", "chosen goal"] as const)(
   "does not retry the previous Improve after changing its %s",
   async (changed) => {

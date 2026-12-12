@@ -983,6 +983,99 @@ it.each(["failed", "cancelled", "expired", "compact cancellation"])(
   },
 );
 
+it.each(["acknowledged in history", "replaced journal", "unverified window", "matching journal"])(
+  "keeps retry attached to the original paid key with a %s",
+  async (scenario) => {
+    network(async () => {
+      throw new TypeError("Lost paid response");
+    });
+    const error = await apiClient.improve(req, undefined, "epoch-a").catch((err: unknown) => err);
+    const wire = serializeBackgroundError(error);
+    const originalKey = keys[0]!;
+    const journalKey = Object.keys(local).find((key) => key.startsWith("paid_operation_"))!;
+    expect(wire).toMatchObject({ paid_recovery_key: originalKey });
+    if (scenario === "acknowledged in history")
+      await paidImprovements.acknowledgeHistory(
+        {
+          operation_id: "op-one",
+          idempotency_key: originalKey,
+          original_text: req.text,
+          audience_mode: "ai",
+          goal: "general",
+          status: "succeeded",
+        },
+        "epoch-a",
+      );
+    if (scenario === "replaced journal")
+      local[journalKey] = { key: "another-operation", request: req };
+    const before = structuredClone(local[journalKey]);
+    network(async (key) => reply(operation(key)));
+    const retry = apiClient.improve(req, undefined, "epoch-a", {
+      paidRecoveryKey: originalKey,
+      allowPaid: scenario !== "unverified window",
+    });
+    if (scenario === "matching journal") {
+      expect((await retry).improved_text).toBe("paid result");
+      expect(keys).toEqual([originalKey, originalKey]);
+    } else {
+      await expect(retry).rejects.toMatchObject({
+        code:
+          scenario === "unverified window"
+            ? "paid_recovery_window_unavailable"
+            : "paid_recovery_missing",
+      });
+      expect(local[journalKey]).toEqual(before);
+      expect(keys).toEqual([originalKey]);
+      expect(paths).not.toContain("/v1/improve");
+    }
+  },
+);
+
+it("cannot join or cancel a replacement flight from a stale paid retry", async () => {
+  const submitted = checkpoint();
+  const finish = checkpoint();
+  network(async (key) => {
+    submitted.resolve();
+    await finish.promise;
+    return reply(operation(key));
+  });
+  const active = apiClient.improve(req, undefined, "epoch-a");
+  try {
+    await submitted.promise;
+    const cancellation = await paidImprovements.bindRecoveryCancellation(req, "epoch-a", "old-key");
+    await cancellation();
+    await expect(
+      apiClient.improve(req, undefined, "epoch-a", { paidRecoveryKey: "old-key" }),
+    ).rejects.toMatchObject({ code: "paid_recovery_missing" });
+    expect(keys).toHaveLength(1);
+    expect(paths).not.toContain("/v1/paid-improvements/cancel");
+  } finally {
+    finish.resolve();
+    await expect(active).resolves.toMatchObject({ improved_text: "paid result" });
+  }
+});
+
+it("fetches a known pending operation on pinned retry without posting an improvement", async () => {
+  network(async () => {
+    throw new TypeError("Lost paid response");
+  });
+  await expect(apiClient.improve(req, undefined, "epoch-a")).rejects.toThrow("Lost paid response");
+  const key = keys[0]!;
+  const journal = Object.values(local).find(
+    (value) => (value as { key?: string } | undefined)?.key === key,
+  ) as { operation?: ReturnType<typeof operation> };
+  journal.operation = operation(key, "pending");
+  paths = [];
+  network(async () => {
+    throw new Error("Paid recovery must only fetch the existing operation");
+  });
+  expect(
+    await apiClient.improve(req, undefined, "epoch-a", { paidRecoveryKey: key }),
+  ).toMatchObject({ improved_text: "paid result", paid_receipt: { idempotency_key: key } });
+  expect(paths).toContain("/v1/paid-improvements/op-one");
+  expect(paths).not.toContain("/v1/paid-improvements");
+});
+
 it.each([
   "pending",
   "succeeded",

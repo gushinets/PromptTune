@@ -1704,7 +1704,10 @@ describe("App", () => {
           },
         };
       if (msg.type === "HAS_PAID_RECOVERY")
-        return { recoverable: msg.text === "old long input", account_epoch: "" };
+        return {
+          paid_recovery_key: msg.text === "old long input" ? "original-key" : undefined,
+          account_epoch: "",
+        };
       if (msg.type === "IMPROVE_REQUEST") {
         submitted++;
         return {

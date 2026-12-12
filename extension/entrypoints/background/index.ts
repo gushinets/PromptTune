@@ -21,6 +21,7 @@ import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
 import { apiClient, ApiError } from "@shared/api-client";
+import { PaidRecoveryError } from "@shared/api-error";
 import { allowsPaidWork, resolvePaidContext } from "@shared/paid-context";
 import { paidImprovements, USER_CANCELLED_IMPROVEMENT } from "@shared/paid-improvements";
 import { serializeBackgroundError } from "@shared/background-error";
@@ -147,6 +148,8 @@ export default defineBackground(() => {
           !input ||
           typeof input.text !== "string" ||
           typeof input.account_epoch !== "string" ||
+          (input.paid_recovery_key !== undefined &&
+            (typeof input.paid_recovery_key !== "string" || !input.paid_recovery_key)) ||
           !isOptimizerRequestContext({
             mode: input.audience_mode ?? "ai",
             goal: input.goal ?? "general",
@@ -161,6 +164,7 @@ export default defineBackground(() => {
           account_epoch: input.account_epoch,
           audience_mode: input.audience_mode ?? "ai",
           goal: input.goal ?? "general",
+          ...(input.paid_recovery_key ? { paid_recovery_key: input.paid_recovery_key } : {}),
         };
       }
       requestId = id;
@@ -173,7 +177,11 @@ export default defineBackground(() => {
         // immediately, but never execute cancellation before verified privacy.
         recoverySnapshot: recoveryInput
           ? paidImprovements
-              .bindRecoveryCancellation(recoveryInput, recoveryInput.account_epoch)
+              .bindRecoveryCancellation(
+                recoveryInput,
+                recoveryInput.account_epoch,
+                recoveryInput.paid_recovery_key,
+              )
               .then(
                 (cancel) => ({ cancel }),
                 (error: unknown) => ({ error }),
@@ -791,9 +799,13 @@ export default defineBackground(() => {
           if (!(await allowsPaidWork(sender, msg.source_window_id)))
             return { recoverable: false, account_epoch: msg.account_epoch };
           await assertAccountEpoch(msg.account_epoch);
-          const recoverable = await paidImprovements.hasRecovery(msg, msg.account_epoch);
+          const key = await paidImprovements.getRecoveryKey(msg, msg.account_epoch);
           await assertAccountEpoch(msg.account_epoch);
-          return { recoverable, account_epoch: msg.account_epoch };
+          return {
+            recoverable: !!key,
+            account_epoch: msg.account_epoch,
+            ...(key ? { paid_recovery_key: key } : {}),
+          };
         } catch {
           return { recoverable: false };
         }
@@ -801,6 +813,9 @@ export default defineBackground(() => {
 
       case "IMPROVE_REQUEST": {
         // Paid receipts are acknowledged separately by the receiving surface.
+        const recoveryKey = msg.payload.paid_recovery_key;
+        if (recoveryKey !== undefined && (typeof recoveryKey !== "string" || !recoveryKey))
+          throw new Error("Invalid paid recovery key");
         const requestKey = msg.payload.client_request_id ?? crypto.randomUUID();
         if (pendingRequests.has(requestKey)) throw new Error("Duplicate improve request");
         const owner = msg.payload.owner_required ? requestOwners.get(requestKey) : undefined;
@@ -813,7 +828,8 @@ export default defineBackground(() => {
               (owner.recoveryInput.account_epoch !== (msg.payload.account_epoch ?? "") ||
                 owner.recoveryInput.text !== msg.payload.text.trim() ||
                 owner.recoveryInput.audience_mode !== (msg.payload.audience_mode ?? "ai") ||
-                owner.recoveryInput.goal !== (msg.payload.goal ?? "general"))) ||
+                owner.recoveryInput.goal !== (msg.payload.goal ?? "general") ||
+                owner.recoveryInput.paid_recovery_key !== recoveryKey)) ||
             owner.controller.signal.aborted)
         )
           throw new Error("Improve request owner unavailable");
@@ -826,6 +842,8 @@ export default defineBackground(() => {
           const allowPaid = await allowsPaidWork(sender, msg.source_window_id);
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
+          if (recoveryKey && (!allowPaid || BACKEND_MODE !== "fastapi"))
+            throw new PaidRecoveryError("paid_recovery_window_unavailable");
           if (allowPaid) {
             let cancel: () => Promise<void>;
             if (owner?.recoverySnapshot) {
@@ -840,6 +858,7 @@ export default defineBackground(() => {
               cancel = await paidImprovements.bindRecoveryCancellation(
                 { ...msg.payload, text: msg.payload.text.trim() },
                 authEpoch,
+                recoveryKey,
               );
             }
             pendingPaidCancellations.set(requestKey, cancel);
@@ -850,7 +869,7 @@ export default defineBackground(() => {
               await cancel();
           }
           controller.signal.throwIfAborted();
-          if (BACKEND_MODE === "fastapi") {
+          if (BACKEND_MODE === "fastapi" && !recoveryKey) {
             await apiClient.promptInputLimit(true);
             try {
               apiClient.validateImproveInput(msg.payload.text);
@@ -930,7 +949,11 @@ export default defineBackground(() => {
               },
               controller.signal,
               typeof authEpoch === "string" ? authEpoch : "",
-              { allowPaid, ...(allowPaid ? { beforeInstallation: registerInstallation } : {}) },
+              {
+                allowPaid,
+                ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
+                ...(recoveryKey ? { paidRecoveryKey: recoveryKey } : {}),
+              },
             );
 
             controller.signal.throwIfAborted();
