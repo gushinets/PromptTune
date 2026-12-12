@@ -166,21 +166,23 @@ export default defineContentScript({
               alert(getPaidAccessMessage());
               return;
             }
+            const detail = String(error).toLowerCase();
+            const paidRefusal =
+              (error instanceof ApiError && error.quota_source === "paid") ||
+              detail.includes("purchased improvement quota exhausted or reserved");
             if (
               (error instanceof ApiError
                 ? error.status === 429
                 : /\bAPI 429\b/i.test(String(error))) &&
-              ((error instanceof ApiError && error.quota_source === "paid") ||
-                String(error)
-                  .toLowerCase()
-                  .includes("purchased improvement quota exhausted or reserved") ||
-                String(error).toLowerCase().includes("monthly improvement quota exhausted") ||
-                String(error).toLowerCase().includes("temporarily reserved by pending requests"))
+              (paidRefusal ||
+                detail.includes("monthly improvement quota exhausted") ||
+                detail.includes("temporarily reserved by pending requests"))
             ) {
               await browser.runtime.sendMessage({
                 type: "SHOW_QUOTA",
                 payload: {
                   original: text,
+                  ...(paidRefusal ? { paid_refusal: true } : {}),
                   account_epoch: backgroundAccountEpoch(response) ?? submittedEpoch,
                   goal: detectAiGoalFromHostname(location.hostname),
                 },
@@ -192,6 +194,7 @@ export default defineContentScript({
           const result = extractImproveResponse(response);
 
           if (result?.improved_text.trim()) {
+            const quotaSource = getResultQuotaSource(result);
             try {
               await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);
             } catch {
@@ -228,7 +231,7 @@ export default defineContentScript({
                 "result_displayed",
                 {
                   request_id: result.request_id,
-                  quota_source: getResultQuotaSource(result),
+                  quota_source: quotaSource,
                   model: result.model,
                   latency_ms: result.latency_ms,
                 },
@@ -238,7 +241,7 @@ export default defineContentScript({
                 "result_copied",
                 {
                   request_id: result.request_id,
-                  quota_source: getResultQuotaSource(result),
+                  quota_source: quotaSource,
                   copy_method: "hotkey_auto_insert",
                   model: result.model,
                   latency_ms: result.latency_ms,
@@ -247,7 +250,11 @@ export default defineContentScript({
               );
             }
             const quota = result.rate_limit;
-            if (quota && isPeriodQuotaExhausted(quota)) {
+            if (
+              quota &&
+              (quotaSource !== "paid" || quota.quota_source === "paid") &&
+              isPeriodQuotaExhausted(quota)
+            ) {
               try {
                 await assertContentAccountEpoch(result.account_epoch ?? submittedEpoch);
               } catch {

@@ -157,7 +157,12 @@ it("shows a quota outcome for paid exhaustion instead of silently abandoning the
   expect(field.value).toBe("original paid input");
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
     type: "SHOW_QUOTA",
-    payload: { original: "original paid input", account_epoch: "", goal: "chatgpt" },
+    payload: {
+      original: "original paid input",
+      account_epoch: "",
+      goal: "chatgpt",
+      paid_refusal: true,
+    },
   });
 });
 

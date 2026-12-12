@@ -13,19 +13,26 @@ export async function openQuotaWindow(
   source: browser.Tabs.Tab,
   goal: ImproveGoal = "general",
   submittedEpoch: string = result?.account_epoch ?? "",
+  paidRefusal = false,
 ): Promise<void> {
   await assertAccountEpoch(submittedEpoch);
+  const quotaSource = getResultQuotaSource(result);
+  const paidQuota = paidRefusal || quotaSource === "paid";
+  const limits =
+    paidQuota && (source.incognito || result?.rate_limit?.quota_source !== "paid")
+      ? undefined
+      : result?.rate_limit;
   if (source.incognito) {
     // Transfer only quota fields: private text and results never enter shared storage.
     const id = crypto.randomUUID();
     const key = `optimizer_selection_${id}`;
     const sessionId = await ensureBrowserSessionId();
     const returnParams = new URLSearchParams({ quota: "1", quotaOnly: "1" });
+    if (paidQuota) returnParams.set("paidQuota", "1");
     if (source.id !== undefined) {
       returnParams.set("returnTab", String(source.id));
       returnParams.set("returnSession", sessionId);
     }
-    const limits = result?.rate_limit;
     if (limits) {
       await setOptimizerHandoff(key, {
         accountEpoch: submittedEpoch,
@@ -68,6 +75,7 @@ export async function openQuotaWindow(
     session: draftSessionId,
     quota: "1",
   });
+  if (paidQuota) windowParams.set("paidQuota", "1");
   if (source.id !== undefined) {
     windowParams.set("returnTab", String(source.id));
     windowParams.set("returnSession", sourceSessionId);
@@ -90,7 +98,7 @@ export async function openQuotaWindow(
       goal,
       result_context: result ? { mode: "ai", goal } : undefined,
       paidReceipt: result?.paid_receipt,
-      resultQuotaSource: getResultQuotaSource(result),
+      resultQuotaSource: quotaSource,
       lastRequestId: result?.request_id ?? null,
       lastRequestContextKey: result ? `ai|${goal}|${original.trim()}` : null,
       lastModel: result?.model ?? null,
@@ -100,14 +108,14 @@ export async function openQuotaWindow(
     },
     { restoreLatestResult: !result },
   );
-  if (result?.rate_limit) {
+  if (limits) {
     await setOptimizerHandoff(`optimizer_selection_${draftSessionId}`, {
       accountEpoch: submittedEpoch,
       text: original,
       sourceTabId: source.id,
       sourceSessionId,
       draftSessionId,
-      quota: result.rate_limit,
+      quota: limits,
       expiresAt: Date.now() + LIMITS.HANDOFF_TTL_MS,
     });
   }

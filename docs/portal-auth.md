@@ -1125,10 +1125,18 @@ settled account status starts a new full limits request before checkout becomes
 ready. An authenticated 401 from a current limits lookup starts an account status
 check. If status recovers and the single full retry returns another 401, recovery
 waits for the next user retry or focus. When a full retry fails after replacing an
-independent limits request, the editor tries the independent read again.
+independent limits request or its response is discarded, the editor tries the
+independent read again. Package failures leave standalone installation reads
+running and do not clear their counters.
 
-A current successful installation Improve with verified package absence can
-replace a prior paid snapshot. A newer paid observation takes precedence. If a
-package outage intervened, the result can still supply installation counters and
-the email bonus without restoring checkout readiness. A failed package refresh
-after the result keeps those counters visible.
+A successful installation Improve can replace a prior paid snapshot when its
+response confirms package absence, disabled paid access, or an installation-only
+browser context. A newer valid paid observation takes precedence. If that
+observation has since been invalidated, the result can still supply installation
+counters and the email bonus without restoring checkout readiness. A failed
+follow-up read keeps the installation counters supplied by the result visible.
+
+Refreshes triggered by paid results and refusals do not open the email dialog.
+The same applies when a paid hotkey action opens the quota window. A guest offer
+from an interrupted lookup can resume if its original installation action is
+still current.

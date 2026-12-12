@@ -10,14 +10,17 @@ import { EmailBonusModal } from "./components/EmailBonusModal";
 export function QuotaOnlyWindow({
   initialQuota,
   returnTarget,
+  offerOnLaunch,
 }: {
   initialQuota?: RateLimitInfo;
   returnTarget?: { tabId: number; sessionId: string };
+  offerOnLaunch: boolean;
 }) {
   const t = useT();
   const [quota, setQuota] = useState(initialQuota);
   const [offer, setOffer] = useState(
     Boolean(
+      offerOnLaunch &&
       initialQuota &&
       !initialQuota.bonus_claimed &&
       !initialQuota.pending_improvements &&
@@ -44,6 +47,7 @@ export function QuotaOnlyWindow({
         ) {
           setOffer(false);
         } else if (
+          offerOnLaunch &&
           initial &&
           !info.bonus_claimed &&
           !info.pending_improvements &&
@@ -63,7 +67,7 @@ export function QuotaOnlyWindow({
       clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [initialQuota]);
+  }, [initialQuota, offerOnLaunch]);
   const applyQuota = (info: RateLimitInfo) => {
     revision.current += 1;
     setQuota(info);

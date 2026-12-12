@@ -1023,6 +1023,7 @@ export default defineBackground(() => {
           sender.tab,
           msg.payload.goal,
           epoch,
+          msg.payload.paid_refusal === true,
         );
         return { ok: true };
       }

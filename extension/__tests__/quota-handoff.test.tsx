@@ -58,6 +58,56 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+
+it.each(
+  (["refusal", "receipt", "exhausted paid quota"] as const).flatMap((outcome) =>
+    [false, true].map((incognito) => ({ outcome, incognito })),
+  ),
+)(
+  "keeps the automatic email offer closed for a hotkey $outcome (private=$incognito)",
+  async ({ outcome, incognito }) => {
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      if ((raw as { type: string }).type === "GET_LIMITS") return { rate_limit: quota };
+      return { ok: true };
+    });
+    const result =
+      outcome === "refusal"
+        ? undefined
+        : {
+            request_id: "paid-result",
+            improved_text: "Delivered paid result",
+            paid_receipt: {
+              journal_key: "journal",
+              idempotency_key: "key",
+              operation_id: "paid-result",
+            },
+            rate_limit: {
+              ...quota,
+              quota_source: outcome === "receipt" ? ("installation" as const) : ("paid" as const),
+            },
+          };
+    await openQuotaWindow(
+      "Original",
+      result,
+      { id: 42, incognito } as never,
+      "general",
+      "",
+      outcome === "refusal",
+    );
+    const options = vi.mocked(browser.windows.create).mock.calls.at(-1)![0]!;
+    const search = new URL(String(options.url), "https://extension.test").search;
+    window.history.replaceState({}, "", `/popup.html${search}`);
+    const session = await loadSelectionSession(search);
+    await act(async () => root.render(<App {...session} />));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    if (outcome === "receipt") expect(session.initialQuota).toBeUndefined();
+    if (!incognito && result)
+      expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        result.improved_text,
+      );
+  },
+);
+
 it.each(["slow", "failed"])(
   "shows the hotkey's offer immediately from the successful response while quota refresh is %s",
   async (mode) => {

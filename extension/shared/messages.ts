@@ -77,6 +77,7 @@ export type Message =
       payload: {
         original: string;
         result?: ImproveResponse;
+        paid_refusal?: true;
         goal?: ImproveGoal;
         account_epoch?: string;
       };

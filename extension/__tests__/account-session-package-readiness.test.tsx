@@ -572,24 +572,32 @@ it.each(
 
 it.each(
   (["popup", "sidepanel"] as const).flatMap((viewMode) =>
-    (["none", "paid", "failure"] as const).map((newer) => ({ viewMode, newer })),
+    (["none", "paid", "failure", "revoked paid", "session outage"] as const).flatMap((newer) =>
+      (["absent", "disabled", "ineligible"] as const).map((fallback) => ({
+        viewMode,
+        newer,
+        fallback,
+      })),
+    ),
   ),
 )(
-  "uses a verified installation result in $viewMode unless paid proof is newer ($newer)",
-  async ({ viewMode, newer }) => {
+  "uses a $fallback installation result in $viewMode unless paid proof is newer ($newer)",
+  async ({ viewMode, newer, fallback }) => {
     const newerPaid = newer === "paid";
+    let status: typeof signedIn & { sessionUnavailable?: boolean } = signedIn;
     let reads = 0;
     let finishImprove!: (value: unknown) => void;
     let finishRecheck!: (value: unknown) => void;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
       const { type } = raw as { type: string };
       if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
-      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "AUTH_STATUS") return status;
       if (type === "GET_LIMITS") {
         if (++reads === 1) return { rate_limit: paid };
-        if (newerPaid && reads === 2)
+        if ((newerPaid || newer === "revoked paid") && reads === 2)
           return { rate_limit: { ...paid, remaining: 11, per_day_remaining: 11 } };
-        if (newer === "failure" && reads === 2) return limitsRefusal(503);
+        if ((newer === "failure" && reads === 2) || (newer === "revoked paid" && reads === 3))
+          return limitsRefusal(503);
         return new Promise((resolve) => {
           finishRecheck = resolve;
         });
@@ -602,12 +610,26 @@ it.each(
     });
     await act(async () => root.render(<App viewMode={viewMode} />));
     await submitImprove();
+    if (newer === "session outage")
+      status = { ...signedIn, signedIn: false, sessionUnavailable: true };
     if (newer !== "none") await act(async () => window.dispatchEvent(new Event("focus")));
+    if (newer === "revoked paid") {
+      expect(badge()).toContain("11/15");
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    }
     await act(async () =>
       finishImprove({
         request_id: "installation-result",
         improved_text: "Delivered",
-        rate_limit: { ...installation, remaining: 0, per_day_remaining: 0, exhausted: true },
+        rate_limit: {
+          ...installation,
+          paid_access_status: fallback === "ineligible" ? undefined : fallback,
+          paid_capability_absent: fallback === "absent",
+          paid_context_ineligible: fallback === "ineligible",
+          remaining: 0,
+          per_day_remaining: 0,
+          exhausted: true,
+        },
       }),
     );
     expect(badge()).toContain(newerPaid ? "11/15" : "0/50");
@@ -616,6 +638,211 @@ it.each(
     await act(async () => finishRecheck(newerPaid ? { rate_limit: paid } : limitsRefusal(503)));
     expect(badge()).toContain(newerPaid ? "12/15" : "0/50");
     if (!newerPaid) expect(button("Get 50 more improvements?")).toBeDefined();
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (
+      [
+        "paid refusal",
+        "paid receipt",
+        "paid last unit",
+        "receipt with installation counters",
+        "installation refusal",
+      ] as const
+    ).map((outcome) => ({ viewMode, outcome })),
+  ),
+)(
+  "only opens an email offer for installation usage in $viewMode ($outcome)",
+  async ({ viewMode, outcome }) => {
+    const exhausted = { ...installation, remaining: 0, per_day_remaining: 0, exhausted: true };
+    const receipt = { journal_key: "journal", idempotency_key: "key", operation_id: "paid-result" };
+    const staysSignedIn =
+      outcome === "paid last unit" || outcome === "receipt with installation counters";
+    let starting = true;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return starting || staysSignedIn
+          ? signedIn
+          : { ...signedIn, signedIn: false, sessionUnavailable: true };
+      if (type === "GET_LIMITS") return { rate_limit: starting ? paid : exhausted };
+      if (type === "IMPROVE_REQUEST") {
+        if (outcome === "paid refusal" || outcome === "installation refusal") {
+          const isPaid = outcome === "paid refusal";
+          return {
+            type: "IMPROVE_ERROR",
+            error: {
+              kind: "api",
+              status: 429,
+              detail: isPaid ? "Paid units are reserved" : "Monthly improvement quota exhausted",
+              ...(isPaid
+                ? {
+                    quota_source: "paid",
+                    code: "paid_admission_refused",
+                    package_recheck_required: true,
+                  }
+                : {}),
+            },
+          };
+        }
+        return {
+          request_id: "paid-result",
+          improved_text: "Delivered",
+          paid_receipt: receipt,
+          ...(outcome === "paid last unit"
+            ? { rate_limit: { ...paid, remaining: 0, per_day_remaining: 0, exhausted: true } }
+            : outcome === "receipt with installation counters"
+              ? { rate_limit: exhausted }
+              : {}),
+        };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      starting = false;
+      if (!staysSignedIn) window.dispatchEvent(new Event("focus"));
+    });
+    await submitImprove();
+    expect(host.querySelector("[role=dialog]") !== null).toBe(outcome === "installation refusal");
+    expect(badge()).toContain(outcome === "paid last unit" ? "0/15" : "0/50");
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["package error", "discarded paid reply", "superseded paid reply"] as const).map(
+      (outcome) => ({ viewMode, outcome }),
+    ),
+  ),
+)(
+  "retains the independent limits attempt in $viewMode after a $outcome",
+  async ({ viewMode, outcome }) => {
+    let first = true;
+    let status: typeof signedIn & { sessionUnavailable?: boolean } = signedIn;
+    let holdStatus = false;
+    let finishStatus!: (value: unknown) => void;
+    let finishImprove!: (value: unknown) => void;
+    const fullReads: ((value: unknown) => void)[] = [];
+    const installationReads: ((value: unknown) => void)[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type, installation_only } = raw as { type: string; installation_only?: boolean };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        if (!holdStatus) return status;
+        return new Promise((resolve) => {
+          finishStatus = resolve;
+        });
+      }
+      if (type === "GET_LIMITS") {
+        if (first) {
+          first = false;
+          return { rate_limit: paid };
+        }
+        return new Promise((resolve) =>
+          (installation_only ? installationReads : fullReads).push(resolve),
+        );
+      }
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          finishImprove = resolve;
+        });
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    status = { ...signedIn, signedIn: false, sessionUnavailable: true };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    holdStatus = outcome !== "package error";
+    await act(async () => button("Retry limits").click());
+    expect(installationReads).toHaveLength(1);
+    if (outcome !== "package error") {
+      status = signedIn;
+      holdStatus = false;
+      await act(async () => finishStatus(signedIn));
+      if (outcome === "superseded paid reply")
+        await act(async () => window.dispatchEvent(new Event("focus")));
+    }
+    await submitImprove();
+    status = { ...signedIn, signedIn: false, sessionUnavailable: true };
+    await act(async () =>
+      finishImprove({
+        ...limitsRefusal(outcome === "package error" ? 503 : 401),
+        type: "IMPROVE_ERROR",
+      }),
+    );
+    if (outcome !== "package error") {
+      await act(async () => fullReads.at(-1)!({ rate_limit: paid }));
+      expect(installationReads).toHaveLength(2);
+      await act(async () => installationReads[1]!({ rate_limit: installation }));
+      await act(async () =>
+        installationReads[0]!({ rate_limit: { ...installation, remaining: 3 } }),
+      );
+    } else {
+      await act(async () => installationReads[0]!({ rate_limit: installation }));
+    }
+    expect(badge()).toContain("4/50");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    expect(host.querySelector("[role=dialog]")).toBeNull();
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [false, true].map((paidAfterRefusal) => ({ viewMode, paidAfterRefusal })),
+  ),
+)(
+  "restores an installation offer only for the current Improve in $viewMode ($paidAfterRefusal)",
+  async ({ viewMode, paidAfterRefusal }) => {
+    let accountAvailable = false;
+    let fullReads = 0;
+    let improves = 0;
+    const installationReads: ((value: unknown) => void)[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type, installation_only } = raw as { type: string; installation_only?: boolean };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS")
+        return accountAvailable
+          ? signedIn
+          : { ...signedIn, signedIn: false, sessionUnavailable: true };
+      if (type === "GET_LIMITS") {
+        if (installation_only) return new Promise((resolve) => installationReads.push(resolve));
+        return ++fullReads === 1 ? { rate_limit: paid } : limitsRefusal(503);
+      }
+      if (type === "IMPROVE_REQUEST") {
+        if (++improves === 1)
+          return {
+            type: "IMPROVE_ERROR",
+            error: { kind: "api", status: 429, detail: "Monthly improvement quota exhausted" },
+          };
+        return {
+          request_id: "paid-result",
+          improved_text: "Delivered",
+          paid_receipt: {
+            journal_key: "journal",
+            idempotency_key: "key",
+            operation_id: "paid-result",
+          },
+        };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await submitImprove();
+    if (paidAfterRefusal) await submitImprove();
+    expect(host.querySelector("[role=dialog]")).toBeNull();
+    expect(installationReads.length).toBeGreaterThan(0);
+    accountAvailable = true;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () =>
+      installationReads.at(-1)!({
+        rate_limit: { ...installation, remaining: 0, per_day_remaining: 0, exhausted: true },
+      }),
+    );
+    expect(badge()).toContain("0/50");
+    expect(host.querySelector("[role=dialog]") !== null).toBe(!paidAfterRefusal);
   },
 );
 
