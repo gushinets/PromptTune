@@ -839,17 +839,18 @@ Signed-in checkout also waits for a verified paid/absent package observation;
 guest checkout remains available in an eligible normal context.
 
 Email confirmation also replaces a package lookup invalidated by publishing its
-installation counters. Until that replacement settles, the package panel marks
-its old observation unavailable and disables Buy, while confirmed installation
-quota remains usable. Fresh paid or verified-absent state restores the account
-controls; lookup failure leaves manual retry available. This balance recheck does
-not show another email bonus offer.
+installation counters. Until that replacement settles, the signed-in package
+panel hides its pending observation and disables Buy, while confirmed installation
+quota remains usable. A healthy guest retains checkout; replacement alone does
+not represent failed authority. Previously recorded lookup failures remain until
+a successful full check, and failure leaves manual retry available. This balance
+recheck does not show another email bonus offer.
 
 Email-code replies use the same package revalidation gate as confirmation when
 their publication replaces an outstanding read. This includes metadata-only
-challenge publication after another quota observation. Buy stays disabled and
-stale absence messaging stays hidden until the replacement settles; verification
-and fresh installation counters remain available.
+challenge publication after another quota observation. Signed-in Buy stays
+disabled and pending absence messaging stays hidden until the replacement settles;
+healthy guest checkout, verification and fresh installation counters remain available.
 
 A matching-key, retired paid admission refusal retains paid analytics provenance
 for service failures as well as quota refusals. Its UI quota metadata remains
@@ -857,10 +858,11 @@ unchanged: a verified 503 service refusal is not presented as paid exhaustion.
 Unverified refusals and unknown paid-service outages do not gain that provenance.
 
 A late installation result that invalidates an outstanding package read uses the
-same package revalidation gate: retain the improvement, hide the old package
-observation and disable Buy until the replacement settles. If newer paid state
-already superseded the installation result, preserve it while refreshing. The
-balance recheck does not reopen a dismissed bonus form.
+same pending-read gate: retain the improvement and replace the fenced read.
+Signed-in checkout waits; healthy guest checkout stays available. If newer paid
+state already superseded the installation result, preserve it while refreshing.
+An actual recorded failure remains separate, and the balance recheck does not
+reopen a dismissed bonus form.
 
 The Improve preflight check for reserved installation quota uses the same lookup
 failure handling as other quota reads. An active/current HTTP, transport or
@@ -971,3 +973,19 @@ When publishing any installation result invalidates a still-pending limits read,
 the editor starts a replacement read. This applies to guests and legacy responses
 without a quota-source field, as well as signed-in installation fallback. Only
 the replacement may publish; an old read cannot clear its pending ownership.
+
+
+A verified package absence followed by an installation execution failure carries
+`verified_paid_absence` through the error DTO without changing the original error
+class or analytics provenance. If the editor still shows the conflicting paid
+snapshot from submission, it retires that balance and rechecks once. A separate
+package-observation revision protects newer accepted package checks or outages;
+email metadata and installation-only updates do not count as newer package proof.
+Already verified installation quota and aborts retain their existing handling.
+
+Dismissing an old Save error while retrying the same result does not hide a new
+failure. Only a newer visible error, replaced result or changed editor lifetime
+suppresses that completion. Account Refresh reads balance without repeating a
+dismissed email offer. An accepted code sent by a dismissed form remains resumable
+while a newer form keeps its own address, send outcome and cooldown error; real
+external replacement and terminal confirmation still supersede the form.

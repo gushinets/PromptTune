@@ -70,7 +70,7 @@ function delayEmailSend() {
   });
   return {
     succeed: (quota = currentQuota) => resolve({ rate_limit: quota }),
-    fail: () => reject(new Error("Delivery failed")),
+    fail: (message = "Delivery failed") => reject(new Error(message)),
   };
 }
 async function startConfirmation() {
@@ -533,6 +533,127 @@ it.each(["rejected", "pending", "confirmed"] as const)(
   },
 );
 
+it.each([
+  ["popup", "pending"],
+  ["sidepanel", "pending"],
+  ["popup", "succeeded"],
+  ["sidepanel", "succeeded"],
+  ["popup", "rejected"],
+  ["sidepanel", "rejected"],
+  ["popup", "draft"],
+  ["sidepanel", "draft"],
+] as const)(
+  "keeps a newer %s email form's own %s outcome when a dismissed send succeeds",
+  async (viewMode, outcome) => {
+    const first = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("first@example.com");
+    await submitEmailForm();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("second@example.com");
+    const second = delayEmailSend();
+    if (outcome !== "draft") await submitEmailForm();
+    const cooldown = "Please wait 60 seconds before requesting another code";
+    if (outcome === "rejected") await act(async () => second.fail(cooldown));
+    currentQuota = {
+      ...exhausted,
+      email: "first@example.com",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => first.succeed());
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "second@example.com",
+    );
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.readOnly).toBe(
+      outcome === "pending" || outcome === "succeeded",
+    );
+    if (outcome === "succeeded") {
+      currentQuota = {
+        ...currentQuota,
+        email: "second@example.com",
+        verification_resend_at: "2027-01-02T00:02:00Z",
+      };
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.readOnly).toBe(
+        true,
+      );
+      await act(async () => second.succeed());
+      expect(host.querySelector(".email-bonus-address")?.textContent).toBe("second@example.com");
+      return;
+    }
+    if (outcome === "pending") await act(async () => second.fail(cooldown));
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "second@example.com",
+    );
+    if (outcome !== "draft")
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe(cooldown);
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () => button("Get 50 more improvements?").click());
+    expect(host.querySelector(".email-bonus-address")?.textContent).toBe("first@example.com");
+  },
+);
+
+it.each([
+  ["popup", "accepted"],
+  ["sidepanel", "accepted"],
+  ["popup", "external"],
+  ["sidepanel", "external"],
+  ["popup", "confirmed"],
+  ["sidepanel", "confirmed"],
+] as const)(
+  "preserves the newer %s %s outcome against a dismissed send reply",
+  async (viewMode, outcome) => {
+    const first = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("first@example.com");
+    await submitEmailForm();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () => button("Get 50 more improvements?").click());
+    await act(async () => button("Change email").click());
+    await enterEmail("second@example.com");
+    const second = delayEmailSend();
+    await submitEmailForm();
+    const firstPending = {
+      ...exhausted,
+      email: "first@example.com",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    currentQuota =
+      outcome === "confirmed"
+        ? confirmed
+        : {
+            ...exhausted,
+            email: outcome === "accepted" ? "second@example.com" : "external@example.com",
+            verification_resend_at: "2027-01-02T00:02:00Z",
+          };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    if (outcome === "accepted") {
+      expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.readOnly).toBe(
+        true,
+      );
+      await act(async () => second.succeed());
+    } else expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => first.succeed(firstPending));
+    if (outcome === "confirmed") {
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
+    } else {
+      if (outcome === "external")
+        await act(async () => button("Get 50 more improvements?").click());
+      expect(host.querySelector(".email-bonus-address")?.textContent).toBe(
+        outcome === "accepted" ? "second@example.com" : "external@example.com",
+      );
+    }
+  },
+);
+
 it("keeps a precommit rejected send's previous challenge but releases its intent", async () => {
   const send = delayEmailSend();
   await act(async () => root.render(<App />));
@@ -826,3 +947,44 @@ it("retains both error owners when confirmations settle in reverse order", async
   expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("50/100");
   expect(host.querySelector(".error-toast")).toBeNull();
 });
+
+it.each([
+  ["popup", "request"],
+  ["sidepanel", "request"],
+  ["popup", "confirmation"],
+  ["sidepanel", "confirmation"],
+] as const)(
+  "keeps healthy guest checkout after %s email %s replaces a pending read",
+  async (viewMode, operation) => {
+    const previous = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      if ((raw as { type: string }).type === "AUTH_STATUS")
+        return {
+          enabled: true,
+          signedIn: false,
+          pending: false,
+          purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
+        };
+      return previous(raw);
+    });
+    const send = operation === "request" ? delayEmailSend() : null;
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    if (send) {
+      await act(async () => button("Get 50 more improvements?").click());
+      await act(async () => button("Change email").click());
+      await enterEmail("new@example.com");
+      await submitEmailForm();
+    } else await startConfirmation();
+    holdLookups = true;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    await act(async () => {
+      if (send) send.succeed({ ...exhausted, email: "new@example.com" });
+      else finishConfirmation(confirmed);
+    });
+    if (send) await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  },
+);

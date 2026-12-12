@@ -34,7 +34,7 @@ import {
 } from "@shared/storage";
 import { FEATURES, BACKEND_MODE, DEFAULT_PROMPT_INPUT_MAX_CHARS } from "@shared/constants";
 import { apiClient, ApiError } from "@shared/api-client";
-import { requiresPackageRecheck } from "@shared/api-error";
+import { requiresPackageRecheck, hasVerifiedPaidAbsence } from "@shared/api-error";
 import { throwIfBackgroundFailed } from "@shared/background-error";
 import {
   describeUnexpectedBackgroundResponse,
@@ -367,6 +367,7 @@ function OptimizerApp({
   const [packageLookupUnavailable, setPackageLookupUnavailable] = useState(false);
   const [quotaLookupPending, setQuotaLookupPending] = useState(false);
   const quotaStateRevision = useRef(0);
+  const packageObservationRevision = useRef(0);
   const quotaRefreshRequest = useRef(0);
   const quotaObservedRequest = useRef(0);
   const quotaMutationVersion = useRef(0);
@@ -374,6 +375,7 @@ function OptimizerApp({
     // Failed authority checks revoke the observation and fence earlier reads.
     quotaMutationVersion.current++;
     quotaStateRevision.current++;
+    packageObservationRevision.current++;
     setPackageLookupUnavailable(true);
   }, []);
   const markLimitsUnavailable = useCallback(() => {
@@ -508,6 +510,7 @@ function OptimizerApp({
       }
       if (source !== "lookup") quotaMutationVersion.current += 1;
       quotaStateRevision.current++;
+      if (!installationOnly) packageObservationRevision.current++;
       if (source === "lookup") quotaObservedRequest.current = quotaRefreshRequest.current;
       quotaSnapshot.current = info;
       resolveEmailQuotaError(info);
@@ -583,9 +586,10 @@ function OptimizerApp({
     [runLimitsLookup],
   );
   const revalidatePackageQuota = useCallback(() => {
-    markPackageLookupUnavailable();
+    // Partial publication already fences older reads. A healthy replacement is
+    // pending, not failed authority; retain any independently recorded outage.
     recoverQuota(false, undefined, false);
-  }, [recoverQuota, markPackageLookupUnavailable]);
+  }, [recoverQuota]);
   const publishVerification = useCallback(
     (
       current: RateLimitInfo,
@@ -672,6 +676,22 @@ function OptimizerApp({
             // challenge rather than letting an older success revive it.
             if (editor && explicitEmailBonus.current === editor) reconcileEmailForm(current);
             return;
+          }
+          const activeEditor = explicitEmailBonus.current;
+          if (
+            intent &&
+            activeEditor &&
+            activeEditor !== editor &&
+            !pendingConfirmsBonus &&
+            pending.verification_pending === true &&
+            pending.quota_source !== "paid" &&
+            emailIdentity(pending.email) === intent.email
+          ) {
+            // A dismissed editor's accepted send remains resumable, but its
+            // publication is not an external replacement of a newer draft.
+            // Keep the draft's own send intent and outcome; only advance the
+            // baseline that routine challenge reconciliation compares against.
+            activeEditor.challenge = pending;
           }
           const periodOrder = compareInstant(pending.next_reset_at, current?.next_reset_at);
           const pendingHasNewerPeriod = periodOrder === 1;
@@ -1487,6 +1507,7 @@ function OptimizerApp({
 
     let owner: ImproveOwner | null = null;
     let submitted = false;
+    let submittedPackageObservation: number | undefined;
     try {
       if (isExhausted && quotaInfo?.quota_source !== "paid" && !canRecoverPaid) {
         // A canceled request may refund quota after a quick retry received 429.
@@ -1528,6 +1549,7 @@ function OptimizerApp({
       setSaveOnEditOnly(false);
       setEditingOriginal(false);
       const nextAttempt = isRegeneration ? attemptN + 1 : 1;
+      submittedPackageObservation = packageObservationRevision.current;
       const submittedQuotaRevision = quotaStateRevision.current;
       const submittedQuotaLookup = quotaRefreshRequest.current;
       const hadUnobservedQuotaLookup = quotaObservedRequest.current !== submittedQuotaLookup;
@@ -1645,9 +1667,13 @@ function OptimizerApp({
             const hadPendingLookup = quotaObservedRequest.current !== quotaRefreshRequest.current;
             const previousMutation = quotaMutationVersion.current;
             applyQuota(result.rate_limit, true, "installation-result");
-            if (hadPendingLookup && quotaMutationVersion.current !== previousMutation)
-              revalidatePackageQuota();
-            else if (result.rate_limit.paid_access_status || currentQuota?.quota_source === "paid")
+            // Replace fenced reads without inventing failed package authority.
+            // Pending gates signed-in checkout; healthy guests remain eligible.
+            if (
+              (hadPendingLookup && quotaMutationVersion.current !== previousMutation) ||
+              result.rate_limit.paid_access_status ||
+              currentQuota?.quota_source === "paid"
+            )
               recoverQuota(false, undefined, false);
           } else {
             applyQuota(result.rate_limit, true);
@@ -1662,10 +1688,16 @@ function OptimizerApp({
       if (activeRequestRef.current !== requestKey) return;
       if ((err instanceof Error || err instanceof DOMException) && err.name === "AbortError")
         return;
-      if (requiresPackageRecheck(err)) markPackageLookupUnavailable();
+      const conflictingPaidAbsence =
+        hasVerifiedPaidAbsence(err) &&
+        quotaSnapshot.current?.quota_source === "paid" &&
+        packageObservationRevision.current === submittedPackageObservation;
+      if (requiresPackageRecheck(err) || conflictingPaidAbsence) markPackageLookupUnavailable();
       const info = mapErrorToToast(err);
       setError(info);
       if (info.type === "paid-access") recoverQuota();
+      else if (conflictingPaidAbsence && info.type !== "rate-limit")
+        recoverQuota(false, undefined, false);
       if (info.type === "rate-limit") {
         recoverQuota(
           err instanceof ApiError && err.status === 429 && err.quota_source === "paid",
@@ -1702,7 +1734,6 @@ function OptimizerApp({
     mapErrorToToast,
     applyQuota,
     recoverQuota,
-    revalidatePackageQuota,
     original,
     improved,
     siteHostname,
@@ -1855,7 +1886,7 @@ function OptimizerApp({
         !editorOwner.mounted ||
         editorOwner.lifetime !== submittedLifetime ||
         resultRevision.current !== submittedResultRevision ||
-        latestErrorRef.current !== submittedError
+        (latestErrorRef.current !== null && latestErrorRef.current !== submittedError)
       )
         return false;
       const info: ErrorInfo =
@@ -2031,7 +2062,7 @@ function OptimizerApp({
         quota={quotaInfo}
         quotaUnavailable={packageLookupUnavailable}
         quotaLookupPending={quotaLookupPending}
-        onRetryQuota={() => recoverQuota()}
+        onRetryQuota={() => recoverQuota(false, undefined, false)}
         onOpenPaidIntent={() => {
           const revision = ++draftRevision.current;
           return () => revision === draftRevision.current;

@@ -244,3 +244,76 @@ it.each(["popup", "sidepanel"] as const)(
     expect(browser.tabs.create).toHaveBeenCalledOnce();
   },
 );
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [false, true].flatMap((signedIn) =>
+      [false, true].map((priorFailure) => ({ viewMode, signedIn, priorFailure })),
+    ),
+  ),
+)(
+  "keeps healthy $viewMode guest checkout during replacement reads ($signedIn, failed=$priorFailure)",
+  async ({ viewMode, signedIn, priorFailure }) => {
+    const quota = {
+      ...installation,
+      paid_access_status: signedIn ? ("absent" as const) : undefined,
+      paid_capability_absent: signedIn ? true : undefined,
+    };
+    let queries = 0;
+    const reads: ((value: unknown) => void)[] = [];
+    messages(signedIn, () => {
+      if (++queries === 1) return { rate_limit: quota };
+      if (priorFailure && queries === 2) throw new Error("Lookup failed");
+      return new Promise((resolve) => reads.push(resolve));
+    });
+    const previous = vi.mocked(browser.runtime.sendMessage).getMockImplementation()!;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      if ((raw as { type: string }).type === "IMPROVE_REQUEST")
+        return {
+          request_id: "guest-result",
+          improved_text: "Delivered",
+          rate_limit: { ...quota, remaining: 3, per_day_remaining: 3 },
+        };
+      return previous(raw);
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    if (priorFailure) await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(reads).toHaveLength(1);
+    await click("Improve");
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe("Delivered");
+    expect(reads).toHaveLength(2);
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(signedIn || priorFailure);
+    await click("Buy Prompt Optimizer package");
+    expect(browser.tabs.create).toHaveBeenCalledTimes(signedIn || priorFailure ? 0 : 1);
+    await act(async () => reads[0]!({ rate_limit: paid }));
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(signedIn || priorFailure);
+    await act(async () =>
+      reads[1]!({ rate_limit: { ...quota, remaining: 3, per_day_remaining: 3 } }),
+    );
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "does not reopen a dismissed email offer on account Refresh in %s",
+  async (viewMode) => {
+    const exhausted = {
+      ...installation,
+      remaining: 0,
+      per_day_remaining: 0,
+      exhausted: true,
+      bonus_claimed: false,
+      email_verified: false,
+    };
+    messages(true, () => ({ rate_limit: exhausted }));
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await click("Get 50 more improvements?");
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await click("Refresh");
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("0/50");
+  },
+);

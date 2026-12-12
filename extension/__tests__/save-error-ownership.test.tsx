@@ -119,6 +119,43 @@ it("shows a save failure while its result still owns the editor", async () => {
   await act(async () => rejectSave(new Error("Current save failed")));
   expect(host.textContent).toContain("Current save failed");
 });
+it.each([
+  { viewMode: "popup" as const, dismiss: false },
+  { viewMode: "popup" as const, dismiss: true },
+  { viewMode: "sidepanel" as const, dismiss: false },
+  { viewMode: "sidepanel" as const, dismiss: true },
+])(
+  "reports a failed save retry in $viewMode (dismiss first error: $dismiss)",
+  async ({ viewMode, dismiss }) => {
+    await act(async () => root.render(<App viewMode={viewMode} initialDraft={draft} />));
+    await startSave();
+    await act(async () => rejectSave(new Error("First save failed")));
+    expect(host.textContent).toContain("First save failed");
+    await click('button[title="Save to library"]');
+    expect(save).toHaveBeenCalledTimes(2);
+    if (dismiss) {
+      await click(".error-toast-dismiss");
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    }
+    await act(async () => rejectSave(new Error("Retry save failed")));
+    expect(host.textContent).toContain("Retry save failed");
+    expect(host.textContent).not.toContain("First save failed");
+  },
+);
+it.each(["popup", "sidepanel"] as const)(
+  "keeps an old save failure suppressed after dismissing a newer Improve error in %s",
+  async (viewMode) => {
+    await act(async () => root.render(<App viewMode={viewMode} initialDraft={draft} />));
+    await startSave();
+    await click(".btn-edit");
+    await click(".btn-improve");
+    expect(host.textContent).toContain("New Improve failed");
+    await click(".error-toast-dismiss");
+    await act(async () => rejectSave(new Error("Old save failed")));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.textContent).not.toContain("Old save failed");
+  },
+);
 it.each([false, true])(
   "reports a save failure across Library navigation (return: %s)",
   async (returnToResult) => {

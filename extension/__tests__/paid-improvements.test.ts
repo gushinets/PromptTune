@@ -2248,9 +2248,13 @@ it.each(["admission", "terminal", "provider", "network"] as const)(
   },
 );
 
-it.each(["disabled", "absent", "guest"] as const)(
-  "requires package recheck on an installation failure only after disabled lookup (%s)",
-  async (lookup) => {
+it.each(
+  (["disabled", "absent", "guest"] as const).flatMap((lookup) =>
+    (["api", "network", "abort"] as const).map((kind) => ({ lookup, kind })),
+  ),
+)(
+  "preserves package observations on an installation $kind failure after $lookup lookup",
+  async ({ lookup, kind }) => {
     if (lookup === "guest") {
       local = {};
       session = {};
@@ -2269,15 +2273,33 @@ it.each(["disabled", "absent", "guest"] as const)(
             },
             lookup === "disabled" ? 503 : 403,
           );
-        if (path === "/v1/improve") return reply({ detail: "Provider unavailable" }, 503);
+        if (path === "/v1/improve") {
+          if (kind === "network") throw new TypeError("Failed to fetch");
+          if (kind === "abort") throw new DOMException("Aborted", "AbortError");
+          return reply({ detail: "Provider unavailable" }, 503);
+        }
         throw new Error(`Unexpected route ${path}`);
       }),
     );
     const error = await apiClient
       .improve(req, undefined, lookup === "guest" ? undefined : "epoch-a")
       .catch((error: unknown) => error);
-    expect(error).toMatchObject({ status: 503 });
-    expect(requiresPackageRecheck(error)).toBe(lookup === "disabled");
+    if (kind === "api") expect(error).toMatchObject({ status: 503 });
+    else expect(error).toMatchObject({ name: kind === "abort" ? "AbortError" : "TypeError" });
+    expect(requiresPackageRecheck(error)).toBe(lookup === "disabled" && kind !== "abort");
+    const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
+    expect(wire.error.verified_paid_absence === true).toBe(lookup === "absent" && kind !== "abort");
+    if (kind === "api")
+      expect(wire.error).toMatchObject({
+        kind: "api",
+        status: 503,
+        detail: "Provider unavailable",
+      });
+    try {
+      throwIfBackgroundFailed(wire);
+    } catch (restored) {
+      expect(serializeBackgroundError(restored)).toEqual(wire);
+    }
   },
 );
 

@@ -1,4 +1,10 @@
-import { ApiError, requiresPackageRecheck, markPackageRecheckRequired } from "./api-error";
+import {
+  ApiError,
+  requiresPackageRecheck,
+  markPackageRecheckRequired,
+  hasVerifiedPaidAbsence,
+  markVerifiedPaidAbsence,
+} from "./api-error";
 
 export type BackgroundErrorResponse = {
   account_epoch?: string;
@@ -11,9 +17,16 @@ export type BackgroundErrorResponse = {
         quota_source?: "paid";
         code?: string;
         package_recheck_required?: true;
+        verified_paid_absence?: true;
       }
     | { kind: "aborted" }
-    | { kind: "error"; name: string; message: string; package_recheck_required?: true };
+    | {
+        kind: "error";
+        name: string;
+        message: string;
+        package_recheck_required?: true;
+        verified_paid_absence?: true;
+      };
 };
 
 /** Return plain data: runtime messaging does not preserve custom Error fields. */
@@ -27,6 +40,7 @@ export function serializeBackgroundError(
       error: {
         kind: "api",
         ...(requiresPackageRecheck(error) ? { package_recheck_required: true } : {}),
+        ...(hasVerifiedPaidAbsence(error) ? { verified_paid_absence: true } : {}),
         status: error.status,
         detail: error.detail,
         ...(error.quota_source ? { quota_source: error.quota_source } : {}),
@@ -42,6 +56,7 @@ export function serializeBackgroundError(
     error: {
       kind: "error",
       ...(requiresPackageRecheck(error) ? { package_recheck_required: true } : {}),
+      ...(hasVerifiedPaidAbsence(error) ? { verified_paid_absence: true } : {}),
       name: error instanceof Error ? error.name : "Error",
       message: error instanceof Error ? error.message : String(error),
     },
@@ -59,11 +74,13 @@ export function throwIfBackgroundFailed(response: unknown): void {
   const { error } = response as BackgroundErrorResponse;
   if (error.kind === "api") {
     const restored = new ApiError(error.status, error.detail, error.quota_source, error.code);
+    if (error.verified_paid_absence === true) markVerifiedPaidAbsence(restored);
     throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
   }
   if (error.kind === "aborted") throw new DOMException("Aborted", "AbortError");
   const restored = new Error(error.message);
   restored.name = error.name;
+  if (error.verified_paid_absence === true) markVerifiedPaidAbsence(restored);
   throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
 }
 

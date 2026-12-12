@@ -1,6 +1,6 @@
 import { portalHeaders } from "./portal-session";
 import { paidImprovements } from "./paid-improvements";
-import { ApiError, markPackageRecheckRequired } from "./api-error";
+import { ApiError, markPackageRecheckRequired, markVerifiedPaidAbsence } from "./api-error";
 export { ApiError } from "./api-error";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
@@ -240,7 +240,11 @@ export const apiClient = {
       return result;
     } catch (error) {
       rememberInputLengthError(error);
-      throw paidStatus === "disabled" ? markPackageRecheckRequired(error) : error;
+      throw paidStatus === "disabled"
+        ? markPackageRecheckRequired(error)
+        : paidStatus === "absent"
+          ? markVerifiedPaidAbsence(error)
+          : error;
     }
   },
 

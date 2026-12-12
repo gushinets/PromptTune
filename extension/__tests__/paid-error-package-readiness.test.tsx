@@ -47,6 +47,9 @@ function failure(value: (typeof cases)[number]) {
         ? { kind: "api", status: value.status, detail: "Request unavailable", code: value.code }
         : { kind: "error", name: "TypeError", message: "Failed to fetch" }),
       ...(value.required ? { package_recheck_required: true } : {}),
+      ...(value.name === "verified absence installation error"
+        ? { verified_paid_absence: true }
+        : {}),
     },
   };
 }
@@ -115,9 +118,7 @@ afterEach(async () => {
 it.each(
   cases.flatMap((value) =>
     (["popup", "sidepanel"] as const).flatMap((viewMode) =>
-      (value.required || value.name === "local validation" ? [false, true] : [false]).map(
-        (paidSnapshot) => ({ ...value, viewMode, paidSnapshot }),
-      ),
+      [false, true].map((paidSnapshot) => ({ ...value, viewMode, paidSnapshot })),
     ),
   ),
 )(
@@ -135,9 +136,10 @@ it.each(
     await click("Improve");
     expect(host.querySelector(".error-toast")).not.toBeNull();
     expect(host.querySelector(".error-toast.error-rate-limit")).toBeNull();
-    expect(button("Buy Prompt Optimizer package").disabled).toBe(value.required);
+    const recheck = value.required;
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(recheck);
     const badge = host.querySelector<HTMLButtonElement>(".rate-limit-badge")!;
-    if (value.required && value.paidSnapshot) {
+    if (recheck && value.paidSnapshot) {
       expect(badge.textContent).toContain("—");
       expect(badge.textContent).not.toContain("12/15");
       expect(badge.title).toMatch(/unavailable/i);
@@ -150,7 +152,7 @@ it.each(
     } else {
       expect(badge.textContent).toContain(value.paidSnapshot ? "12/15" : "4/50");
     }
-    if (value.required) {
+    if (recheck) {
       expect(host.textContent).toContain("Package data unavailable");
       expect(host.textContent).not.toContain("No purchased package");
       await click("Buy Prompt Optimizer package");
@@ -198,5 +200,71 @@ it.each(["popup", "sidepanel"] as const)(
     await click("Retry limits");
     expect(host.textContent).toContain("Available: 12 · Purchased: 15");
     expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [503, 429].map((status) => ({ viewMode, status })),
+  ),
+)(
+  "retires a conflicting paid snapshot while the verified absence $status error recheck is pending in $viewMode",
+  async ({ viewMode, status }) => {
+    let quotaReads = 0;
+    let finishRecheck!: (value: unknown) => void;
+    messages(
+      () =>
+        ++quotaReads === 1
+          ? { rate_limit: paid }
+          : new Promise((resolve) => {
+              finishRecheck = resolve;
+            }),
+      () =>
+        failure({
+          ...cases.find((value) => value.name === "verified absence installation error")!,
+          status,
+        }),
+    );
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    await click("Improve");
+    expect(quotaReads).toBe(2);
+    expect(host.querySelector(".rate-limit-badge")?.textContent).not.toContain("12/15");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    const originalToast = host.querySelector(".error-toast")?.textContent;
+    expect(originalToast).toBeTruthy();
+    await act(async () => finishRecheck({ rate_limit: installation }));
+    expect(host.textContent).toContain("No purchased package");
+    expect(host.querySelector(".error-toast")?.textContent).toBe(originalToast);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "preserves a newer package observation when an earlier verified absence execution fails in %s",
+  async (viewMode) => {
+    let quotaReads = 0;
+    let finishImprove!: (value: unknown) => void;
+    messages(
+      () => ({
+        rate_limit: ++quotaReads === 1 ? paid : { ...paid, remaining: 9, per_day_remaining: 9 },
+      }),
+      () =>
+        new Promise((resolve) => {
+          finishImprove = resolve;
+        }),
+    );
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    await click("Improve");
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("9/15");
+    await act(async () =>
+      finishImprove(
+        failure(cases.find((value) => value.name === "verified absence installation error")!),
+      ),
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("9/15");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    expect(quotaReads).toBe(2);
   },
 );

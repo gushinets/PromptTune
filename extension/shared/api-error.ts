@@ -30,3 +30,16 @@ export function markPackageRecheckRequired<T>(error: T): T {
 export function requiresPackageRecheck(error: unknown): boolean {
   return !!error && typeof error === "object" && packageRecheckFailures.has(error);
 }
+
+const verifiedPaidAbsenceFailures = new WeakSet<object>();
+
+/** Retain the successful authority observation without reclassifying the installation failure. */
+export function markVerifiedPaidAbsence<T>(error: T): T {
+  if (error && typeof error === "object" && !("name" in error && error.name === "AbortError"))
+    verifiedPaidAbsenceFailures.add(error);
+  return error;
+}
+
+export function hasVerifiedPaidAbsence(error: unknown): boolean {
+  return !!error && typeof error === "object" && verifiedPaidAbsenceFailures.has(error);
+}
