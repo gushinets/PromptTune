@@ -55,6 +55,100 @@ function buyButton() {
   );
 }
 
+it.each([
+  ["popup", false, "automatic"],
+  ["sidepanel", false, "manual"],
+  ["popup", true, "manual"],
+  ["sidepanel", true, "automatic"],
+] as const)(
+  "recovers when only Buy could not resolve the window in %s (signedIn=%s, %s)",
+  async (viewMode, signedIn, recovery) => {
+    const status = {
+      enabled: true,
+      signedIn,
+      pending: false,
+      ...(signedIn ? { userId: "owner" } : {}),
+    };
+    let statusReads = 0;
+    let windowAvailable = true;
+    const checkoutAt = (read: number) => `https://portal-${read}.test/ru/products/prompt_optimizer`;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "GET_LIMITS")
+        return { rate_limit: { ...quota, paid_context_ineligible: false } };
+      if (type === "AUTH_STATUS") {
+        ++statusReads;
+        return windowAvailable
+          ? { ...status, purchaseUrl: checkoutAt(statusReads) }
+          : { ...status, purchaseContextUnavailable: true };
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    expect(buyButton()?.disabled).toBe(false);
+    windowAvailable = false;
+    await act(async () => buyButton()!.click());
+    expect(buyButton()).toBeUndefined();
+    expect(host.textContent).toContain("Could not verify the browser window");
+    expect(host.textContent).not.toContain("Account unavailable");
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("4/50");
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+
+    if (recovery === "manual") {
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(statusReads).toBe(5);
+      windowAvailable = true;
+      await act(async () =>
+        [...host.querySelectorAll("button")]
+          .find((button) => button.textContent === "Check purchase availability")!
+          .click(),
+      );
+    } else {
+      windowAvailable = true;
+      await act(async () => vi.advanceTimersByTimeAsync(1500));
+    }
+    expect(buyButton()?.disabled).toBe(false);
+    expect(host.textContent).not.toContain("Could not verify the browser window");
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    await act(async () => buyButton()!.click());
+    expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({
+      url: checkoutAt(statusReads),
+    });
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "refreshes limits when the checkout window recovers in %s, fencing older limits replies",
+  async (viewMode) => {
+    let windowAvailable = false;
+    const reads: ((value: unknown) => void)[] = [];
+    const ready = { rate_limit: { ...quota, paid_context_ineligible: false } };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "GET_LIMITS") return new Promise((resolve) => reads.push(resolve));
+      if (type === "AUTH_STATUS")
+        return windowAvailable
+          ? { ...guest, purchaseUrl: url }
+          : { ...guest, purchaseContextUnavailable: true };
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => reads[0]!({ rate_limit: quota }));
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(reads).toHaveLength(2);
+    windowAvailable = true;
+    await act(async () => vi.advanceTimersByTimeAsync(1500));
+    expect(reads).toHaveLength(3);
+    expect(buyButton()?.disabled).toBe(true);
+    await act(async () => reads[2]!(ready));
+    await act(async () => reads[1]!({ rate_limit: quota }));
+    expect(buyButton()?.disabled).toBe(false);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
 it.each(
   (["popup", "sidepanel"] as const).flatMap((viewMode) =>
     [false, true].flatMap((signedIn) =>
@@ -158,6 +252,33 @@ function deferStatuses() {
   });
   return requests;
 }
+
+it.each([
+  ["unresolved window", { ...guest, purchaseContextUnavailable: true }],
+  ["status failure", { ok: false }],
+  ["disabled auth", { ...guest, enabled: false, purchaseUrl: url }],
+  ["pending publication", { ...guest, pending: true, purchaseUrl: url }],
+  ["expired session", { ...guest, userId: "owner", purchaseUrl: url }],
+  ["session outage", { ...guest, sessionUnavailable: true, purchaseUrl: url }],
+] as const)(
+  "does not reuse Buy after %s and a newer status in the same commit",
+  async (_, failure) => {
+    const requests = deferStatuses();
+    await act(async () => root.render(<AccountControl quota={eligible} />));
+    const offer = { ...guest, purchaseUrl: url };
+    await act(async () => requests[0]!.resolve(offer));
+    await act(async () => buyButton()!.click());
+    await act(async () => {
+      requests[1]!.resolve(failure);
+      await vi.advanceTimersByTimeAsync(0);
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(0);
+      requests[2]!.resolve(offer);
+    });
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    expect(buyButton()?.disabled).toBe(false);
+  },
+);
 
 it("retains the ineligible observation through missing quota and refreshes once even if checkout stays absent", async () => {
   const requests = deferStatuses();

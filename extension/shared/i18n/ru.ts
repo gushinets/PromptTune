@@ -16,6 +16,8 @@ export const ru: TranslationKeys = {
   accountIdentity: (id: string) => `Аккаунт: ${id}`,
   packageBuy: "Купить пакет Prompt Optimizer",
   packagePurchaseError: "Не удалось открыть портал. Попробуйте ещё раз.",
+  packagePurchaseContextUnavailable: "Не удалось проверить окно браузера для покупки.",
+  packagePurchaseRetry: "Проверить доступность покупки",
   packageNotChecked: "Платный пакет сейчас проверить нельзя. Гостевой лимит доступен отдельно.",
   packageNoPackage: "Купленного пакета нет. Гостевой лимит доступен отдельно.",
   packageContextIneligible:

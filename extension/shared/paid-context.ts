@@ -1,11 +1,18 @@
 import browser from "webextension-polyfill";
 
+export type PaidContext = "eligible" | "ineligible" | "unavailable";
+
+function fromIncognito(incognito: boolean | undefined): PaidContext {
+  if (typeof incognito !== "boolean") return "unavailable";
+  return incognito ? "ineligible" : "eligible";
+}
+
 /** Resolve the actual sender document, never a payload's privacy assertion. */
-export async function allowsPaidWork(
+export async function resolvePaidContext(
   sender?: browser.Runtime.MessageSender,
   sourceWindowId?: number,
-): Promise<boolean> {
-  if (sender?.tab) return sender.tab.incognito === false;
+): Promise<PaidContext> {
+  if (sender?.tab) return fromIncognito(sender.tab.incognito);
   const documentId = (
     sender as (browser.Runtime.MessageSender & { documentId?: string }) | undefined
   )?.documentId;
@@ -15,7 +22,7 @@ export async function allowsPaidWork(
       page ?? "",
     )
   )
-    return false;
+    return "ineligible";
   if (documentId)
     try {
       const contexts = await browser.runtime.getContexts({ documentIds: [documentId] });
@@ -23,17 +30,25 @@ export async function allowsPaidWork(
         (context) =>
           (context as typeof context & { documentId?: string }).documentId === documentId,
       );
-      if (matches.length === 1) return matches[0]?.incognito === false;
+      if (matches.length === 1) return fromIncognito(matches[0]?.incognito);
     } catch {
       /* Toolbar popups may have no source document metadata. */
     }
-  if (!Number.isInteger(sourceWindowId) || sourceWindowId! < 0) return false;
+  if (!Number.isInteger(sourceWindowId) || sourceWindowId! < 0) return "unavailable";
   try {
     const window = await browser.windows.get(sourceWindowId!);
-    return window.id === sourceWindowId && window.incognito === false;
+    if (window.id === sourceWindowId) return fromIncognito(window.incognito);
   } catch {
-    return false;
+    /* The view may retry when its hosting window can be resolved again. */
   }
+  return "unavailable";
+}
+
+export async function allowsPaidWork(
+  sender?: browser.Runtime.MessageSender,
+  sourceWindowId?: number,
+): Promise<boolean> {
+  return (await resolvePaidContext(sender, sourceWindowId)) === "eligible";
 }
 
 /** Execute in the actual extension view, not in the service worker's last active window. */

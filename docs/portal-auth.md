@@ -1101,6 +1101,14 @@ This restores a product URL omitted while the browser window was unknown.
 Missing quota is not eligibility proof; repeated eligible observations do not
 loop. Epoch changes use the normal mount refresh, and latest-request/unmount
 guards apply to recovery replies. Checkout still validates status on each click.
+If `AUTH_STATUS` cannot resolve the current window while a purchase offer is
+configured, it returns `purchaseContextUnavailable` and omits the URL. The
+editor offers a manual status check and makes bounded automatic retries.
+An explicitly private window does not trigger those retries. A successful
+window recovery refreshes limits to replace stale context observations. Any
+accepted account or window check that blocks the purchase ends the current click.
+Checkout validation and limits reads are bound to the editor's account epoch.
+A checkout click also belongs to the identity shown when the user clicked.
 
 While account recovery is unresolved, every installation quota publication is
 partial: it can update independent counters and verification metadata, but cannot
@@ -1110,3 +1118,6 @@ Paid lookup responses and bundled paid results cannot publish balance authority
 until account recovery settles; delivered result text remains available. A healthy
 settled account status starts a new full limits request before checkout becomes
 ready. An expired or unavailable status keeps the barrier in place.
+The editor's limits retry rechecks the account while that barrier is in place,
+so it can recover after automatic retries end. When the limits read itself is
+unavailable, the same action also retries independent installation limits.

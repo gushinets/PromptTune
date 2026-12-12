@@ -13,6 +13,19 @@ interface Status {
   pending: boolean;
   userId?: string;
   purchaseUrl?: string;
+  purchaseContextUnavailable?: true;
+}
+
+function getCheckoutUrl(status: Status | null): string | undefined {
+  if (
+    status?.enabled !== true ||
+    status.pending ||
+    status.sessionUnavailable ||
+    status.purchaseContextUnavailable ||
+    (status.userId && !status.signedIn)
+  )
+    return undefined;
+  return status.purchaseUrl;
 }
 
 export function AccountControl({
@@ -33,7 +46,7 @@ export function AccountControl({
   quotaLookupPending?: boolean;
   onRetryQuota?: () => void;
   onStatusUnavailable?: () => void;
-  onStatusAvailable?: () => void;
+  onStatusAvailable?: (purchaseContextRecovered: boolean) => void;
   statusRefreshRequest?: number;
   disabled?: boolean;
   epoch?: string;
@@ -47,30 +60,40 @@ export function AccountControl({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<"AUTH_LOGIN" | "AUTH_LOGOUT" | null>(null);
   const statusRequest = useRef(0);
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
   const contextObservation = useRef({ epoch, ineligible: quota?.paid_context_ineligible });
+  const purchaseContextNeedsRecovery = useRef(false);
   const onStatusUnavailableRef = useRef(onStatusUnavailable);
   onStatusUnavailableRef.current = onStatusUnavailable;
   const onStatusAvailableRef = useRef(onStatusAvailable);
   onStatusAvailableRef.current = onStatusAvailable;
   const mounted = useRef(false);
-  const purchaseIntent = useRef<{ opening: boolean } | null>(null);
+  const purchaseIntent = useRef<{ opening: boolean; userId?: string } | null>(null);
   const [purchaseValidation, setPurchaseValidation] = useState<{
     request: number;
     intent: NonNullable<typeof purchaseIntent.current>;
-    status?: Status;
-    failed?: boolean;
+    url: string;
   } | null>(null);
-  const invalidateStatus = useCallback(() => {
-    ++statusRequest.current;
+  const clearPurchase = useCallback(() => {
     purchaseIntent.current = null;
     setOpeningPurchase(false);
   }, []);
+  const invalidateStatus = useCallback(() => {
+    ++statusRequest.current;
+    purchaseContextNeedsRecovery.current = false;
+    clearPurchase();
+  }, [clearPurchase]);
   const refresh = useCallback(async () => {
     const request = ++statusRequest.current;
+    const expectedEpoch = epochRef.current;
+    const isCurrent = () =>
+      mounted.current && request === statusRequest.current && expectedEpoch === epochRef.current;
     try {
-      const value = (await sendViewMessage({ type: "AUTH_STATUS" })) as
-        | (Partial<Status> & { ok?: boolean })
-        | undefined;
+      const value = (await sendViewMessage({
+        type: "AUTH_STATUS",
+        ...(expectedEpoch === undefined ? {} : { account_epoch: expectedEpoch }),
+      })) as (Partial<Status> & { ok?: boolean }) | undefined;
       if (
         !value ||
         value.ok === false ||
@@ -79,41 +102,56 @@ export function AccountControl({
         typeof value.pending !== "boolean" ||
         (value.userId !== undefined && typeof value.userId !== "string") ||
         (value.purchaseUrl !== undefined && typeof value.purchaseUrl !== "string") ||
+        (value.purchaseContextUnavailable !== undefined &&
+          value.purchaseContextUnavailable !== true) ||
         (value.sessionUnavailable !== undefined && typeof value.sessionUnavailable !== "boolean")
       ) {
         throw new Error("Account status unavailable");
       }
-      if (mounted.current && request === statusRequest.current) {
-        setStatus(value as Status);
+      if (isCurrent()) {
+        const next = value as Status;
+        const checkoutUrl = getCheckoutUrl(next);
+        setStatus(next);
+        if (next.purchaseContextUnavailable) purchaseContextNeedsRecovery.current = true;
         // A retained identity without a live session is not fresh paid authority.
         // Pending account publication and disabled auth do not prove session loss.
         if (
-          value.enabled === null ||
-          value.sessionUnavailable === true ||
-          (value.enabled === true && !value.pending && !value.signedIn && !!value.userId)
+          next.enabled === null ||
+          next.sessionUnavailable === true ||
+          (next.enabled === true && !next.pending && !next.signedIn && !!next.userId)
         )
           onStatusUnavailableRef.current?.();
-        else if (!value.pending) onStatusAvailableRef.current?.();
+        else if (!next.pending) {
+          const purchaseContextRecovered = purchaseContextNeedsRecovery.current && !!checkoutUrl;
+          if (purchaseContextRecovered) purchaseContextNeedsRecovery.current = false;
+          onStatusAvailableRef.current?.(purchaseContextRecovered);
+        }
         const intent = purchaseIntent.current;
-        if (intent && !intent.opening)
-          setPurchaseValidation({ request, intent, status: value as Status });
-        return value as Status;
+        if (intent && !intent.opening) {
+          if (checkoutUrl && next.userId === intent.userId)
+            setPurchaseValidation({ request, intent, url: checkoutUrl });
+          // A later recovery refresh must not complete an already rejected click.
+          else clearPurchase();
+        }
       }
-      return null;
     } catch (error) {
-      if (mounted.current && request === statusRequest.current) {
+      if (isCurrent()) {
         onStatusUnavailableRef.current?.();
         setStatus((current) => ({
           ...(current ?? { signedIn: false, pending: false }),
           enabled: null,
           purchaseUrl: undefined,
+          purchaseContextUnavailable: undefined,
         }));
         const intent = purchaseIntent.current;
-        if (intent && !intent.opening) setPurchaseValidation({ request, intent, failed: true });
+        if (intent && !intent.opening) {
+          clearPurchase();
+          setPurchaseFailed(true);
+        }
       }
       throw error;
     }
-  }, []);
+  }, [clearPurchase]);
   useEffect(() => {
     if (BACKEND_MODE !== "fastapi" || import.meta.env.FIREFOX) return;
     mounted.current = true;
@@ -146,11 +184,12 @@ export function AccountControl({
     if (
       previous.ineligible === true &&
       !ineligible &&
+      !status?.purchaseUrl &&
       BACKEND_MODE === "fastapi" &&
       !import.meta.env.FIREFOX
     )
       void refresh().catch(() => undefined);
-  }, [quota?.paid_context_ineligible, epoch, refresh]);
+  }, [quota?.paid_context_ineligible, epoch, refresh, status?.purchaseUrl]);
   useEffect(() => {
     if (!status?.pending) return;
     let canceled = false;
@@ -166,8 +205,10 @@ export function AccountControl({
     };
   }, [status?.pending, refresh]);
   const unavailable = status?.enabled === null || status?.sessionUnavailable === true;
+  const purchaseContextUnavailable = status?.purchaseContextUnavailable === true;
+  const retryStatus = !status?.pending && (unavailable || purchaseContextUnavailable);
   useEffect(() => {
-    if (!unavailable) return;
+    if (!retryStatus) return;
     let canceled = false;
     let retries = 0;
     let timer: number;
@@ -180,7 +221,7 @@ export function AccountControl({
       canceled = true;
       window.clearTimeout(timer);
     };
-  }, [unavailable, refresh]);
+  }, [epoch, retryStatus, refresh]);
   const visible = status !== null && (status.enabled !== false || !!status.userId);
   const perform = async (type: "AUTH_LOGIN" | "AUTH_LOGOUT") => {
     invalidateStatus();
@@ -202,25 +243,24 @@ export function AccountControl({
     void refresh().catch(() => undefined);
   };
   const contextIneligible = quota?.paid_context_ineligible === true;
+  const checkoutUrl = getCheckoutUrl(status);
+  const canRetryContext = contextIneligible && !!checkoutUrl && !!onRetryQuota;
   const packageUnavailable =
     quotaLookupPending ||
     quotaUnavailable ||
     !quota ||
     (quota.quota_source !== "paid" && quota.paid_capability_absent !== true);
   const canPurchase =
-    status?.enabled === true &&
+    !!checkoutUrl &&
     !contextIneligible &&
     !disabled &&
     !busy &&
-    !status.pending &&
-    !unavailable &&
     !quotaUnavailable &&
-    (!status.signedIn || !packageUnavailable) &&
-    quota?.paid_access_status !== "disabled" &&
-    (!status.userId || status.signedIn);
+    (!status?.signedIn || !packageUnavailable) &&
+    quota?.paid_access_status !== "disabled";
   const purchase = () => {
     if (!canPurchase || purchaseIntent.current) return;
-    purchaseIntent.current = { opening: false };
+    purchaseIntent.current = { opening: false, userId: status?.userId };
     setOpeningPurchase(true);
     setPurchaseFailed(false);
     // Focus/poll refreshes may supersede this request. Only the latest reply
@@ -236,28 +276,23 @@ export function AccountControl({
       purchaseValidation.intent.opening
     )
       return;
-    const { intent, status: fresh, failed } = purchaseValidation;
+    const { intent, url } = purchaseValidation;
     // Authorization must use this commit's account and editor eligibility.
     // A runtime reply can arrive before a queued parent quota update renders.
-    if (failed || !canPurchase || !fresh?.purchaseUrl) {
-      purchaseIntent.current = null;
-      setOpeningPurchase(false);
-      if (failed) setPurchaseFailed(true);
+    if (!canPurchase) {
+      clearPurchase();
       return;
     }
     intent.opening = true;
     void browser.tabs
-      .create({ url: fresh.purchaseUrl })
+      .create({ url })
       .catch(() => {
         if (mounted.current && purchaseIntent.current === intent) setPurchaseFailed(true);
       })
       .finally(() => {
-        if (mounted.current && purchaseIntent.current === intent) {
-          purchaseIntent.current = null;
-          setOpeningPurchase(false);
-        }
+        if (mounted.current && purchaseIntent.current === intent) clearPurchase();
       });
-  }, [purchaseValidation, canPurchase]);
+  }, [purchaseValidation, canPurchase, clearPurchase]);
   const showPackage = (status?.signedIn || (visible && contextIneligible)) && !unavailable && !busy;
   return (
     <div className={visible ? "account-control" : undefined}>
@@ -309,7 +344,9 @@ export function AccountControl({
       <div role="status" aria-live="polite" aria-atomic="true" className="package-status">
         {showPackage &&
           (contextIneligible ? (
-            t.packageContextIneligible
+            purchaseContextUnavailable ? null : (
+              t.packageContextIneligible
+            )
           ) : quotaLookupPending ? (
             t.packageChecking
           ) : quotaUnavailable ? (
@@ -355,6 +392,23 @@ export function AccountControl({
           {t.packageBuy}
         </button>
       )}
+      {visible &&
+        (purchaseContextUnavailable || canRetryContext) &&
+        !unavailable &&
+        !status?.pending && (
+          <>
+            {purchaseContextUnavailable && (
+              <p role="status">{t.packagePurchaseContextUnavailable}</p>
+            )}
+            <button
+              type="button"
+              disabled={disabled || busy || (canRetryContext && quotaLookupPending)}
+              onClick={canRetryContext ? retry : () => void refresh().catch(() => undefined)}
+            >
+              {t.packagePurchaseRetry}
+            </button>
+          </>
+        )}
       {visible && !status?.userId && status?.purchaseUrl && <p>{t.packageGuestBonus}</p>}
       {purchaseFailed && <p role="status">{t.packagePurchaseError}</p>}
       {status && visible && failed && (

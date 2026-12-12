@@ -272,6 +272,71 @@ it.each(
 );
 
 it.each(["popup", "sidepanel"] as const)(
+  "revalidates the account before retrying unavailable limits in %s",
+  async (viewMode) => {
+    vi.useFakeTimers();
+    let statusReads = 0;
+    let limitsReads = 0;
+    let finishStatus!: (status: unknown) => void;
+    let finishLimits!: (result: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") {
+        if (++statusReads <= 4) throw new Error("Account temporarily unavailable");
+        return new Promise((resolve) => {
+          finishStatus = resolve;
+        });
+      }
+      if (type === "GET_LIMITS") {
+        if (++limitsReads === 1) return { rate_limit: installation };
+        return new Promise((resolve) => {
+          finishLimits = resolve;
+        });
+      }
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(statusReads).toBe(4);
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("4/50");
+    await act(async () => button("Retry limits").click());
+    expect(statusReads).toBe(5);
+    expect(limitsReads).toBe(1);
+    await act(async () => finishStatus(signedIn));
+    expect(limitsReads).toBe(2);
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    await act(async () => finishLimits({ rate_limit: paid }));
+    expect(host.textContent).toContain("Available: 12 · Purchased: 15");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "recovers independent limits on demand while account status is still unavailable in %s",
+  async (viewMode) => {
+    vi.useFakeTimers();
+    let quotaAvailable = false;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
+      if (type === "AUTH_STATUS") throw new Error("Account temporarily unavailable");
+      if (type === "GET_LIMITS")
+        return quotaAvailable ? { rate_limit: installation } : { ok: false };
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(host.querySelector(".rate-limit-badge")?.textContent).not.toContain("4/50");
+    quotaAvailable = true;
+    await act(async () => button("Retry limits").click());
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("4/50");
+    expect(host.textContent).toContain("Account temporarily unavailable");
+    expect(host.textContent).not.toContain("No purchased package");
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
   "waits for pending account publication before recovering package in %s",
   async (viewMode) => {
     vi.useFakeTimers();

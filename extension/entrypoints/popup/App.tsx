@@ -405,6 +405,9 @@ function OptimizerApp({
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const accountQuotaRecoveryNeeded = useRef(false);
   const [accountStatusRefreshRequest, setAccountStatusRefreshRequest] = useState(0);
+  const requestAccountStatusRefresh = useCallback(() => {
+    setAccountStatusRefreshRequest((request) => request + 1);
+  }, []);
   const handleAccountStatusUnavailable = useCallback(() => {
     accountQuotaRecoveryNeeded.current = true;
     // Account checks invalidate paid authority, while installation quota stays usable.
@@ -419,8 +422,8 @@ function OptimizerApp({
   }, [markPackageLookupUnavailable]);
   const recheckAccountStatus = useCallback(() => {
     handleAccountStatusUnavailable();
-    setAccountStatusRefreshRequest((request) => request + 1);
-  }, [handleAccountStatusUnavailable]);
+    requestAccountStatusRefresh();
+  }, [handleAccountStatusUnavailable, requestAccountStatusRefresh]);
   const [showEmailBonus, setShowEmailBonus] = useState(
     () =>
       BACKEND_MODE === "fastapi" &&
@@ -670,7 +673,12 @@ function OptimizerApp({
       const { isCurrent, finish } = startQuotaLookup();
       const packageRevision = packageObservationRevision.current;
       try {
-        const info = extractRateLimitResponse(await sendViewMessage({ type: "GET_LIMITS" }));
+        const info = extractRateLimitResponse(
+          await sendViewMessage({
+            type: "GET_LIMITS",
+            ...(accountEpoch === undefined ? {} : { account_epoch: accountEpoch }),
+          }),
+        );
         if (!isActive() || !isCurrent()) return null;
         if (!info) throw new Error(t.tooltipUnavailable);
         if (
@@ -689,7 +697,7 @@ function OptimizerApp({
         finish();
       }
     },
-    [applyQuota, startQuotaLookup, markLimitsUnavailable, t.tooltipUnavailable],
+    [accountEpoch, applyQuota, startQuotaLookup, markLimitsUnavailable, t.tooltipUnavailable],
   );
   const recoverQuota = useCallback(
     (paidRefusal = false, refusalError?: ErrorInfo, offer = true) => {
@@ -698,13 +706,16 @@ function OptimizerApp({
     },
     [runLimitsLookup],
   );
-  const handleAccountStatusAvailable = useCallback(() => {
-    if (!accountQuotaRecoveryNeeded.current) return;
-    // One new read per recovery episode. Old absence or an ignored paid reply
-    // is not fresh package proof; keep checkout gated until this read settles.
-    accountQuotaRecoveryNeeded.current = false;
-    recoverQuota(false, undefined, false);
-  }, [recoverQuota]);
+  const handleAccountStatusAvailable = useCallback(
+    (purchaseContextRecovered: boolean) => {
+      if (!accountQuotaRecoveryNeeded.current && !purchaseContextRecovered) return;
+      // Refresh both context and package proof after recovery. Clear the account
+      // barrier before starting a read so its paid result can be accepted.
+      accountQuotaRecoveryNeeded.current = false;
+      recoverQuota(false, undefined, false);
+    },
+    [recoverQuota],
+  );
   const revalidatePackageQuota = useCallback(() => {
     // Partial publication already fences older reads. A healthy replacement is
     // pending, not failed authority; retain any independently recorded outage.
@@ -2360,7 +2371,14 @@ function OptimizerApp({
           />
         )}
         {BACKEND_MODE === "fastapi" && (limitsUnavailable || packageLookupUnavailable) && (
-          <button type="button" className="btn-secondary" onClick={() => recoverQuota()}>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              if (accountQuotaRecoveryNeeded.current) requestAccountStatusRefresh();
+              if (limitsUnavailable || !accountQuotaRecoveryNeeded.current) recoverQuota();
+            }}
+          >
             {t.rateLimitRetry}
           </button>
         )}

@@ -21,7 +21,7 @@ import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
 import { apiClient, ApiError } from "@shared/api-client";
-import { allowsPaidWork } from "@shared/paid-context";
+import { allowsPaidWork, resolvePaidContext } from "@shared/paid-context";
 import { paidImprovements, USER_CANCELLED_IMPROVEMENT } from "@shared/paid-improvements";
 import { serializeBackgroundError } from "@shared/background-error";
 import { ANALYTICS_ENABLED, BACKEND_MODE, STORAGE_KEYS, WELCOME_PAGE_URL } from "@shared/constants";
@@ -612,10 +612,16 @@ export default defineBackground(() => {
             await preparePortalView();
             return { ok: true };
           }
-          if (msg.type === "AUTH_STATUS")
-            return await portalStatus({
-              allowPurchase: await allowsPaidWork(sender, msg.source_window_id),
+          if (msg.type === "AUTH_STATUS") {
+            const epoch = msg.account_epoch;
+            if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
+            const status = await portalStatus({
+              purchaseContext: await resolvePaidContext(sender, msg.source_window_id),
             });
+            // Session and window checks can outlive an account switch in another view.
+            if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
+            return status;
+          }
           if (msg.type === "AUTH_LOGIN") {
             await loginToPortal();
             await withPortalAccountLock(async () => {
@@ -1037,6 +1043,8 @@ export default defineBackground(() => {
       case "GET_LIMITS": {
         try {
           await preparePortalView();
+          const epoch = msg.account_epoch;
+          if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
           const allowPaid =
             msg.installation_only !== true && (await allowsPaidWork(sender, msg.source_window_id));
           if (!allowPaid) await registerInstallation();
@@ -1045,6 +1053,7 @@ export default defineBackground(() => {
             allowPaid,
             ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
           });
+          if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
           return {
             type: "LIMITS_RESULT",
             payload: {

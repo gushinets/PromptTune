@@ -649,13 +649,21 @@ it("includes the hosting window when requesting account status", async () => {
     id: 17,
     incognito: false,
   } as browser.Windows.Window);
-  await act(async () => root.render(<AccountControl />));
+  await act(async () => root.render(<AccountControl epoch="current-account" />));
   expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
     type: "AUTH_STATUS",
     source_window_id: 17,
+    account_epoch: "current-account",
   });
   await act(async () => requests[0]!.resolve(guest));
   expect(host.textContent).toContain("Guest");
+});
+
+it("requires a new Buy click when the accepted account identity changes", async () => {
+  await mountPackage(paidQuota);
+  await act(async () => buyButton()!.click());
+  await act(async () => requests.at(-1)!.resolve({ ...readyToBuy, userId: "user-b" }));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
 });
 
 it("requires package readiness if guest checkout validation becomes signed in", async () => {

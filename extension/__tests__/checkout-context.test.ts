@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { apiClient } from "@shared/api-client";
+import { AUTH_EPOCH_KEY } from "@shared/portal-session";
 
 vi.mock("@shared/constants", async (original) => ({
   ...(await original<typeof import("@shared/constants")>()),
@@ -39,8 +40,10 @@ it.each([false, true])(
     for (let validation = 0; validation < 2; validation++) {
       const status = await handle({ type: "AUTH_STATUS", source_window_id: 21 }, sender);
       expect(status).toMatchObject({ enabled: true, signedIn: false });
-      if (incognito) expect(status).not.toHaveProperty("purchaseUrl");
-      else expect(status).toHaveProperty("purchaseUrl", purchaseUrl);
+      if (incognito) {
+        expect(status).not.toHaveProperty("purchaseUrl");
+        expect(status).not.toHaveProperty("purchaseContextUnavailable");
+      } else expect(status).toHaveProperty("purchaseUrl", purchaseUrl);
     }
     const limits = vi.spyOn(apiClient, "limits").mockResolvedValue({
       quota_source: "installation",
@@ -67,10 +70,74 @@ it.each([false, true])(
   },
 );
 
-it("does not offer checkout from an unresolved toolbar context", async () => {
-  expect(
-    await handle({ type: "AUTH_STATUS" }, { url: browser.runtime.getURL("popup.html") }),
-  ).not.toHaveProperty("purchaseUrl");
+it.each(["popup", "sidepanel"])(
+  "distinguishes unresolved %s checkout from a private window",
+  async (page) => {
+    const sender = { url: browser.runtime.getURL(`${page}.html`) };
+    const status = await handle({ type: "AUTH_STATUS" }, sender);
+    expect(status).not.toHaveProperty("purchaseUrl");
+    expect(status).toHaveProperty("purchaseContextUnavailable", true);
+
+    Object.assign(browser.windows, {
+      get: vi.fn().mockRejectedValueOnce(new Error("Window closed")),
+    });
+    expect(await handle({ type: "AUTH_STATUS", source_window_id: 21 }, sender)).toMatchObject({
+      purchaseContextUnavailable: true,
+    });
+  },
+);
+
+it("does not ask for a window retry when checkout is not configured", async () => {
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ enabled: true })));
+  const status = await handle(
+    { type: "AUTH_STATUS" },
+    { url: browser.runtime.getURL("popup.html") },
+  );
+  expect(status).not.toHaveProperty("purchaseUrl");
+  expect(status).not.toHaveProperty("purchaseContextUnavailable");
+});
+
+it("does not return checkout status to an editor whose account changed during validation", async () => {
+  let epoch = "old-account";
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
+    [AUTH_EPOCH_KEY]: epoch,
+  }));
+  Object.assign(browser.windows, { get: vi.fn(async (id) => ({ id, incognito: false })) });
+  vi.mocked(fetch).mockImplementationOnce(async () => {
+    epoch = "new-account";
+    return new Response(JSON.stringify({ enabled: true, purchase_url: purchaseUrl }));
+  });
+  const sender = { url: browser.runtime.getURL("sidepanel.html") };
+  const request = { type: "AUTH_STATUS", source_window_id: 21, account_epoch: "old-account" };
+  expect(await handle(request, sender)).toEqual({ ok: false });
+  expect(await handle({ ...request, account_epoch: "new-account" }, sender)).toMatchObject({
+    purchaseUrl,
+  });
+});
+
+it("does not return limits to an editor whose account changed during the lookup", async () => {
+  let epoch = "old-account";
+  vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
+    [AUTH_EPOCH_KEY]: epoch,
+  }));
+  Object.assign(browser.windows, { get: vi.fn(async (id) => ({ id, incognito: false })) });
+  vi.spyOn(apiClient, "limits").mockImplementation(async () => {
+    epoch = "new-account";
+    return {
+      quota_source: "paid",
+      per_day_remaining: 5,
+      per_day_total: 50,
+      per_minute_remaining: 5,
+      per_minute_total: 10,
+    };
+  });
+  const sender = { url: browser.runtime.getURL("sidepanel.html") };
+  const request = { type: "GET_LIMITS", source_window_id: 21, account_epoch: "old-account" };
+  expect(await handle(request, sender)).toMatchObject({ type: "LIMITS_ERROR" });
+  expect(await handle({ ...request, account_epoch: "new-account" }, sender)).toMatchObject({
+    type: "LIMITS_RESULT",
+    payload: { rate_limit: { quota_source: "paid" } },
+  });
 });
 
 it("explains fail-closed package lookup in an unresolved toolbar context", async () => {

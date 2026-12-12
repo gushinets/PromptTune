@@ -1,5 +1,6 @@
 import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
+import type { PaidContext } from "./paid-context";
 import { isPortalAuthorizeUrlAllowed, isPortalPurchaseUrlAllowed } from "./portal-url";
 import {
   getInstallationId,
@@ -434,14 +435,15 @@ export async function logoutFromPortal(): Promise<void> {
 }
 
 export async function portalStatus({
-  allowPurchase = false,
-}: { allowPurchase?: boolean } = {}): Promise<{
+  purchaseContext = "ineligible",
+}: { purchaseContext?: PaidContext } = {}): Promise<{
   enabled: boolean | null;
   signedIn: boolean;
   sessionUnavailable: boolean;
   pending: boolean;
   userId?: string;
   purchaseUrl?: string;
+  purchaseContextUnavailable?: true;
 }> {
   const config = await authRequest<{ enabled: boolean; purchase_url?: unknown }>("config").catch(
     () => ({
@@ -449,6 +451,15 @@ export async function portalStatus({
       purchase_url: undefined,
     }),
   );
+  const purchaseUrl =
+    config.enabled &&
+    isPortalPurchaseUrlAllowed(
+      config.purchase_url,
+      API_BASE_URL,
+      import.meta.env.VITE_PORTAL_ALLOW_LOOPBACK_HTTP === "true",
+    )
+      ? config.purchase_url
+      : undefined;
   // Config and validation can outlive a login/logout, including same-owner refresh.
   // Retry changed samples; under continuous publication report a pending state.
   for (let sample = 0; ; sample++) {
@@ -473,14 +484,9 @@ export async function portalStatus({
     const pending = attempt[AUTH_ATTEMPT_KEY] as PkceAttempt | undefined;
     return {
       enabled: config.enabled,
-      ...(allowPurchase &&
-      config.enabled &&
-      isPortalPurchaseUrlAllowed(
-        config.purchase_url,
-        API_BASE_URL,
-        import.meta.env.VITE_PORTAL_ALLOW_LOOPBACK_HTTP === "true",
-      )
-        ? { purchaseUrl: config.purchase_url }
+      ...(purchaseUrl && purchaseContext === "eligible" ? { purchaseUrl } : {}),
+      ...(purchaseUrl && purchaseContext === "unavailable"
+        ? { purchaseContextUnavailable: true }
         : {}),
       signedIn: !changed && signedIn && !!session && session.expires_at * 1000 > Date.now(),
       sessionUnavailable: !changed && sessionUnavailable,

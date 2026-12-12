@@ -11,7 +11,7 @@ import type { AnalyticsTrackPayload, AnalyticsTrackContext } from "./analytics-t
 export const IMPROVE_OWNER_PORT = "prompttune-improve-owner";
 
 export type Message =
-  | { type: "AUTH_STATUS"; source_window_id?: number }
+  | { type: "AUTH_STATUS"; source_window_id?: number; account_epoch?: string }
   | { type: "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
   | {
       type: "PAID_HISTORY";
@@ -66,7 +66,12 @@ export type Message =
   | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
-  | { type: "GET_LIMITS"; installation_only?: boolean; source_window_id?: number }
+  | {
+      type: "GET_LIMITS";
+      installation_only?: boolean;
+      source_window_id?: number;
+      account_epoch?: string;
+    }
   | {
       type: "SHOW_QUOTA";
       payload: {

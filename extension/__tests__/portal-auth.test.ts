@@ -1751,7 +1751,7 @@ it("exposes the product checkout URL without changing guest authority", async ()
       ),
   );
   expect(await portalStatus()).not.toHaveProperty("purchaseUrl");
-  expect(await portalStatus({ allowPurchase: true })).toMatchObject({
+  expect(await portalStatus({ purchaseContext: "eligible" })).toMatchObject({
     signedIn: false,
     purchaseUrl: "https://portal.test/ru/products/prompt_optimizer",
   });
@@ -1765,7 +1765,5 @@ it.each([
   "https://portal.test/ru/products/prompt_optimizer#paid",
 ])("does not expose invalid checkout %s", async (purchase_url) => {
   request.mockResolvedValue(new Response(JSON.stringify({ enabled: true, purchase_url })));
-  expect((await portalStatus({ allowPurchase: true })) as unknown).not.toHaveProperty(
-    "purchaseUrl",
-  );
+  expect(await portalStatus({ purchaseContext: "eligible" })).not.toHaveProperty("purchaseUrl");
 });
