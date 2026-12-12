@@ -415,17 +415,24 @@ function OptimizerApp({
     challenge: RateLimitInfo | null;
     sendState: "idle" | "sending" | "sent" | "failed";
     requestedEmail?: string;
-    failedObservation?: { observed: RateLimitInfo | null };
     stage: "email" | "code";
   } | null>(null);
   const emailSendIntent = useRef<{
     editor: NonNullable<typeof explicitEmailBonus.current>;
+    request: number;
     email: string;
     submitted: RateLimitInfo | null;
     observed: RateLimitInfo | null;
   } | null>(null);
   type EmailSendIntent = NonNullable<typeof emailSendIntent.current>;
   const unsettledEmailSends = useRef(new Set<EmailSendIntent>());
+  const failedEmailSends = useRef(
+    new Map<number, Pick<EmailSendIntent, "request" | "email" | "observed">>(),
+  );
+  const retireFailedEmailSends = useCallback((acceptedRequest: number) => {
+    for (const request of failedEmailSends.current.keys())
+      if (request <= acceptedRequest) failedEmailSends.current.delete(request);
+  }, []);
   const engageEmailBonus = (stage?: "email" | "code") => {
     automaticEmailChallenge.current = null;
     const editor = (explicitEmailBonus.current ??= {
@@ -488,24 +495,27 @@ function OptimizerApp({
         if (editor && (intent.editor === editor || editor.stage === "email"))
           editor.challenge = info;
         if (!sameEmailChallenge(intent.submitted, info)) intent.observed ??= info;
+        if (info.verification_pending === true) retireFailedEmailSends(intent.request);
       }
-      const failedObservation = editor?.failedObservation;
-      if (
-        editor?.sendState === "failed" &&
-        editor.stage === "email" &&
-        failedObservation &&
+      const failedObservation = [...failedEmailSends.current.values()]
+        .sort((left, right) => right.request - left.request)
+        .find(
+          (candidate) =>
+            emailIdentity(info.email) === candidate.email &&
+            (!candidate.observed || sameEmailChallenge(candidate.observed, info)),
+        );
+      const observesFailedCleanup =
+        failedObservation !== undefined &&
         info.verification_pending === false &&
         info.quota_source !== "paid" &&
         !info.bonus_claimed &&
-        !info.email_verified &&
-        emailIdentity(info.email) === editor.requestedEmail &&
-        (!failedObservation.observed || sameEmailChallenge(failedObservation.observed, info))
-      ) {
-        // Delivery can fail before the first read observes committed cleanup.
-        // Keep one identity fence on the still-editable failed form, rather
-        // than retaining a settled request as an active send indefinitely.
-        editor.challenge = info;
+        !info.email_verified;
+      if (observesFailedCleanup) {
+        // A rejected retry has not replaced earlier server cleanup. Freeze its
+        // identity even without a form, and preserve any editable email draft.
+        if (editor?.stage === "email") editor.challenge = info;
         failedObservation.observed ??= info;
+        retireFailedEmailSends(failedObservation.request - 1);
       }
       const explicitChallenge = editor?.challenge;
       const sameOwnedChallenge =
@@ -526,6 +536,7 @@ function OptimizerApp({
           !sameEmailChallenge(automaticEmailChallenge.current, info));
       if (
         !sameOwnedChallenge &&
+        !(observesFailedCleanup && editor?.stage === "email") &&
         ((info.remaining ?? info.per_day_remaining) > 0 ||
           info.bonus_claimed ||
           info.email_verified ||
@@ -541,7 +552,7 @@ function OptimizerApp({
       if (automaticEmailChallenge.current) automaticEmailChallenge.current = info;
       return false;
     },
-    [closeEmailBonus],
+    [closeEmailBonus, retireFailedEmailSends],
   );
   const applyQuota = useCallback(
     (
@@ -695,11 +706,13 @@ function OptimizerApp({
   useEffect(() => {
     const owner = emailRequestOwner.current;
     const unsettledSends = unsettledEmailSends.current;
+    const failedSends = failedEmailSends.current;
     owner.mounted = true;
     return () => {
       owner.mounted = false;
       owner.lifetime++;
       unsettledSends.clear();
+      failedSends.clear();
       emailSendIntent.current = null;
     };
   }, []);
@@ -711,14 +724,19 @@ function OptimizerApp({
       const submittedQuota = quotaSnapshot.current;
       const editor = explicitEmailBonus.current;
       const intent = editor
-        ? { editor, email: emailIdentity(email)!, submitted: submittedQuota, observed: null }
+        ? {
+            editor,
+            request,
+            email: emailIdentity(email)!,
+            submitted: submittedQuota,
+            observed: null,
+          }
         : null;
       emailSendIntent.current = intent;
       if (intent) unsettledEmailSends.current.add(intent);
       if (editor) {
         editor.sendState = "sending";
         editor.requestedEmail = emailIdentity(email)!;
-        editor.failedObservation = undefined;
       }
       try {
         const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
@@ -734,6 +752,7 @@ function OptimizerApp({
             pending.bonus_claimed === true && pending.email_verified === true;
           if (request < owner.acceptedRequest && !pendingConfirmsBonus) return;
           owner.acceptedRequest = Math.max(owner.acceptedRequest, request);
+          retireFailedEmailSends(request);
           const current = quotaSnapshot.current;
           const deadlineOrder = compareInstant(
             current?.verification_resend_at,
@@ -797,15 +816,31 @@ function OptimizerApp({
       } catch (error) {
         if (editor && explicitEmailBonus.current === editor && emailSendIntent.current === intent) {
           editor.sendState = "failed";
-          editor.failedObservation = { observed: intent?.observed ?? null };
         }
+        if (
+          intent &&
+          owner.mounted &&
+          lifetime === owner.lifetime &&
+          request >= owner.acceptedRequest
+        )
+          failedEmailSends.current.set(request, {
+            request,
+            email: intent.email,
+            observed: intent.observed,
+          });
         throw error;
       } finally {
         if (intent) unsettledEmailSends.current.delete(intent);
         if (emailSendIntent.current === intent) emailSendIntent.current = null;
       }
     },
-    [applyQuota, revalidatePackageQuota, reconcileEmailForm, publishVerification],
+    [
+      applyQuota,
+      revalidatePackageQuota,
+      reconcileEmailForm,
+      publishVerification,
+      retireFailedEmailSends,
+    ],
   );
   const confirmEmailBonus = useCallback(
     async (code: string) => {
@@ -823,6 +858,7 @@ function OptimizerApp({
         pendingEmailQuotaErrors.current.add(submittedError);
       // Confirmed credit is terminal even when a later challenge was published.
       owner.acceptedRequest = Math.max(owner.acceptedRequest, request);
+      retireFailedEmailSends(request);
       const current = quotaSnapshot.current;
       const periodOrder = compareInstant(info.next_reset_at, current?.next_reset_at);
       const olderPeriod = periodOrder === -1;
@@ -862,6 +898,7 @@ function OptimizerApp({
     },
     [
       applyQuota,
+      retireFailedEmailSends,
       revalidatePackageQuota,
       publishVerification,
       resolveEmailQuotaError,

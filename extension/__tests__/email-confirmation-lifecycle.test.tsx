@@ -927,7 +927,14 @@ it.each([
       "second@example.com",
     );
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("Second delivery refused");
+    // A's delivery failure clears the digest but retains this local identity.
     currentQuota = { ...currentQuota, verification_pending: false };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "second@example.com",
+    );
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("Second delivery refused");
+    currentQuota = { ...currentQuota, verification_resend_at: "2027-01-03T00:00:00Z" };
     await act(async () => window.dispatchEvent(new Event("focus")));
     expect(host.querySelector('[role="dialog"]')).toBeNull();
   },
@@ -1423,5 +1430,127 @@ it.each(
       host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]'),
     ).not.toBeNull();
     expect(host.querySelector('[role="alert"]')).toBeNull();
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["before", "after"] as const).flatMap((lookupOrder) =>
+      (["same form", "reopened", "dismissed pending"] as const).map((form) => ({
+        viewMode,
+        lookupOrder,
+        form,
+      })),
+    ),
+  ),
+)(
+  "keeps a corrected $viewMode address when earlier delivery cleanup arrives $lookupOrder retry rejection ($form)",
+  async ({ viewMode, lookupOrder, form }) => {
+    currentQuota = { ...exhausted, email: undefined, verification_pending: false };
+    const first = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("failed@example.com");
+    await submitEmailForm();
+    if (form !== "dismissed pending")
+      await act(async () => first.fail("API 503: Could not deliver email"));
+    if (form !== "same form") {
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+      await act(async () => button("Get 50 more improvements?").click());
+    }
+    await enterEmail("corrected@example.com");
+    const retry = delayEmailSend();
+    await submitEmailForm();
+    if (form === "dismissed pending")
+      await act(async () => first.fail("API 503: Could not deliver email"));
+    const cooldown = "API 429: Please wait 60 seconds";
+    if (lookupOrder === "after") await act(async () => retry.fail(cooldown));
+    currentQuota = {
+      ...currentQuota,
+      email: "failed@example.com",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "corrected@example.com",
+    );
+    if (lookupOrder === "before") await act(async () => retry.fail(cooldown));
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(cooldown);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "corrected@example.com",
+    );
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(cooldown);
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["before", "after"] as const).map((failureOrder) => ({ viewMode, failureOrder })),
+  ),
+)(
+  "retires earlier failed cleanup after an accepted replacement in $viewMode (failure=$failureOrder)",
+  async ({ viewMode, failureOrder }) => {
+    currentQuota = { ...exhausted, email: undefined, verification_pending: false };
+    const first = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("failed@example.com");
+    await submitEmailForm();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("accepted@example.com");
+    const second = delayEmailSend();
+    await submitEmailForm();
+    if (failureOrder === "before") await act(async () => first.fail("API 503: Delivery failed"));
+    currentQuota = {
+      ...currentQuota,
+      email: "accepted@example.com",
+      verification_pending: true,
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => second.succeed());
+    if (failureOrder === "after") await act(async () => first.fail("API 503: Delivery failed"));
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]'),
+    ).not.toBeNull();
+    await act(async () => button("Change email").click());
+    await enterEmail("draft@example.com");
+    currentQuota = {
+      ...currentQuota,
+      email: "failed@example.com",
+      verification_pending: false,
+      verification_resend_at: "2027-01-03T00:00:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "freezes failed cleanup identity while its %s form is dismissed",
+  async (viewMode) => {
+    currentQuota = { ...exhausted, email: undefined, verification_pending: false };
+    const first = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("failed@example.com");
+    await submitEmailForm();
+    await act(async () => first.fail("API 503: Delivery failed"));
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    currentQuota = {
+      ...currentQuota,
+      email: "failed@example.com",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("draft@example.com");
+    const retry = delayEmailSend();
+    await submitEmailForm();
+    await act(async () => retry.fail("API 429: Please wait"));
+    currentQuota = { ...currentQuota, verification_resend_at: "2027-01-03T00:00:00Z" };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
   },
 );

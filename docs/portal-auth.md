@@ -1022,13 +1022,16 @@ by the first matching address in the unsettled set: overlapping same-address
 requests can acquire the server lock in either order. The exact reply still
 respects accepted-request ordering, observed deadlines and terminal priority.
 
-A failed email-address draft retains a bounded cleanup-observation identity after
-its request settles. The first matching inactive observation for the attempted
-address can arrive after the delivery error, without losing a corrected input or
-the error. Repeated observations of that identity are harmless; a new identity,
-other address, active replacement or terminal confirmation still supersedes it.
-Starting a new send clears this failure observation. This state belongs to the
-editable form and does not keep a settled request in the unsettled-send set.
+Failed sends retain cleanup-observation identities for the editor lifetime after
+their requests settle, separately from unsettled sends and modal outcomes. A new
+attempt does not discard an earlier possible server cleanup: a cooldown rejection
+has not replaced it. Matching inactive observations can preserve an editable draft
+even across dismissed forms, while code forms cannot borrow this ownership. The
+first identity freezes even without an open form; a different identity, unknown
+address, active replacement or terminal confirmation still supersedes it. An
+accepted request/confirmation or observed local pending replacement retires older
+failed records; observing a newer failed cleanup also retires earlier records.
+Unmounting the editor clears the records without retaining dismissed form objects.
 
 A first GET_LIMITS observation for concurrent same-address sends still lacks a
 server request identifier and cannot be uniquely attributed. Exact request replies
