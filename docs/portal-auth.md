@@ -1014,3 +1014,23 @@ internally. Paid history can be expanded/collapsed with keyboard-accessible stat
 each expansion refreshes the list, and collapse invalidates pending completions.
 This preserves access to the draft and Improve through the editor's existing
 scrolling at small sidepanel sizes, including 360×480 with a 50-row history.
+
+
+Successful REQUEST_EMAIL_BONUS publication carries its producing send intent into
+reconciliation in both full-quota and metadata-only paths. It is not attributed
+by the first matching address in the unsettled set: overlapping same-address
+requests can acquire the server lock in either order. The exact reply still
+respects accepted-request ordering, observed deadlines and terminal priority.
+
+A failed email-address draft retains a bounded cleanup-observation identity after
+its request settles. The first matching inactive observation for the attempted
+address can arrive after the delivery error, without losing a corrected input or
+the error. Repeated observations of that identity are harmless; a new identity,
+other address, active replacement or terminal confirmation still supersedes it.
+Starting a new send clears this failure observation. This state belongs to the
+editable form and does not keep a settled request in the unsettled-send set.
+
+A first GET_LIMITS observation for concurrent same-address sends still lacks a
+server request identifier and cannot be uniquely attributed. Exact request replies
+carry their local producer; the existing first-observation protocol limitation
+applies to uncorrelated limits reads.

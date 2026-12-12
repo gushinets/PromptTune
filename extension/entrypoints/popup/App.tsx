@@ -415,6 +415,7 @@ function OptimizerApp({
     challenge: RateLimitInfo | null;
     sendState: "idle" | "sending" | "sent" | "failed";
     requestedEmail?: string;
+    failedObservation?: { observed: RateLimitInfo | null };
     stage: "email" | "code";
   } | null>(null);
   const emailSendIntent = useRef<{
@@ -423,7 +424,8 @@ function OptimizerApp({
     submitted: RateLimitInfo | null;
     observed: RateLimitInfo | null;
   } | null>(null);
-  const unsettledEmailSends = useRef(new Set<NonNullable<typeof emailSendIntent.current>>());
+  type EmailSendIntent = NonNullable<typeof emailSendIntent.current>;
+  const unsettledEmailSends = useRef(new Set<EmailSendIntent>());
   const engageEmailBonus = (stage?: "email" | "code") => {
     automaticEmailChallenge.current = null;
     const editor = (explicitEmailBonus.current ??= {
@@ -460,18 +462,23 @@ function OptimizerApp({
     }
   }, []);
   const reconcileEmailForm = useCallback(
-    (info: RateLimitInfo) => {
+    (info: RateLimitInfo, producingIntent?: EmailSendIntent | null) => {
       const editor = explicitEmailBonus.current;
-      const intent = [...unsettledEmailSends.current].find(
-        (candidate) =>
-          (info.verification_pending === true ||
-            (candidate.editor === editor && editor?.sendState === "sending")) &&
-          info.quota_source !== "paid" &&
-          !info.bonus_claimed &&
-          !info.email_verified &&
-          emailIdentity(info.email) === candidate.email &&
-          (!candidate.observed || sameEmailChallenge(candidate.observed, info)),
-      );
+      const matchesIntent = (candidate: EmailSendIntent) =>
+        (info.verification_pending === true ||
+          (candidate.editor === editor && editor?.sendState === "sending")) &&
+        info.quota_source !== "paid" &&
+        !info.bonus_claimed &&
+        !info.email_verified &&
+        emailIdentity(info.email) === candidate.email &&
+        (!candidate.observed || sameEmailChallenge(candidate.observed, info));
+      // A request reply has a known producer; a limits observation does not.
+      // Never let an earlier same-address send steal that explicit attribution.
+      const intent = producingIntent
+        ? matchesIntent(producingIntent)
+          ? producingIntent
+          : undefined
+        : [...unsettledEmailSends.current].find(matchesIntent);
       // A lookup and a send reply publish the same challenge metadata. Keep all
       // unsettled owners, including dismissed editors, until delivery settles so
       // either publication can advance a newer draft's baseline without changing
@@ -481,6 +488,24 @@ function OptimizerApp({
         if (editor && (intent.editor === editor || editor.stage === "email"))
           editor.challenge = info;
         if (!sameEmailChallenge(intent.submitted, info)) intent.observed ??= info;
+      }
+      const failedObservation = editor?.failedObservation;
+      if (
+        editor?.sendState === "failed" &&
+        editor.stage === "email" &&
+        failedObservation &&
+        info.verification_pending === false &&
+        info.quota_source !== "paid" &&
+        !info.bonus_claimed &&
+        !info.email_verified &&
+        emailIdentity(info.email) === editor.requestedEmail &&
+        (!failedObservation.observed || sameEmailChallenge(failedObservation.observed, info))
+      ) {
+        // Delivery can fail before the first read observes committed cleanup.
+        // Keep one identity fence on the still-editable failed form, rather
+        // than retaining a settled request as an active send indefinitely.
+        editor.challenge = info;
+        failedObservation.observed ??= info;
       }
       const explicitChallenge = editor?.challenge;
       const sameOwnedChallenge =
@@ -523,6 +548,7 @@ function OptimizerApp({
       info: RateLimitInfo,
       offer = false,
       source: "mutation" | "lookup" | "email" | "installation-result" = "mutation",
+      producingIntent?: EmailSendIntent | null,
     ) => {
       const installationOnly = source === "email" || source === "installation-result";
       if (installationOnly) {
@@ -567,7 +593,7 @@ function OptimizerApp({
         pendingPaidRefusal.current = next;
         setError((current) => (current === refusal ? next : current));
       }
-      const retiredEmailForm = reconcileEmailForm(info);
+      const retiredEmailForm = reconcileEmailForm(info, producingIntent);
       setRateLimit({ remaining, total: info.total ?? info.per_day_total });
       setQuotaInfo(info);
       setLimitsUnavailable(false);
@@ -636,7 +662,15 @@ function OptimizerApp({
           | "verification_resend_at"
         >
       >,
-      { revalidate = false, reconcile = false }: { revalidate?: boolean; reconcile?: boolean },
+      {
+        revalidate = false,
+        reconcile = false,
+        producingIntent,
+      }: {
+        revalidate?: boolean;
+        reconcile?: boolean;
+        producingIntent?: EmailSendIntent | null;
+      },
     ) => {
       // Metadata publication preserves accepted counters and outage state while
       // fencing reads that predate the challenge or confirmation.
@@ -645,7 +679,7 @@ function OptimizerApp({
       quotaStateRevision.current++;
       quotaSnapshot.current = updated;
       setQuotaInfo(updated);
-      if (reconcile) reconcileEmailForm(updated);
+      if (reconcile) reconcileEmailForm(updated, producingIntent);
       if (revalidate) revalidatePackageQuota();
     },
     [reconcileEmailForm, revalidatePackageQuota],
@@ -684,6 +718,7 @@ function OptimizerApp({
       if (editor) {
         editor.sendState = "sending";
         editor.requestedEmail = emailIdentity(email)!;
+        editor.failedObservation = undefined;
       }
       try {
         const response = await browser.runtime.sendMessage({ type: "REQUEST_EMAIL_BONUS", email });
@@ -746,21 +781,24 @@ function OptimizerApp({
               },
               {
                 reconcile: true,
+                producingIntent: intent,
                 revalidate: hadPendingLookup || pendingConfirmsBonus,
               },
             );
             return;
           }
           const previousMutation = quotaMutationVersion.current;
-          applyQuota(pending, false, "email");
+          applyQuota(pending, false, "email", intent);
           // Publishing installation data invalidates reads already in flight.
           // Replace that read so returning purchases still reach the editor.
           if (hadPendingLookup && quotaMutationVersion.current !== previousMutation)
             revalidatePackageQuota();
         }
       } catch (error) {
-        if (editor && explicitEmailBonus.current === editor && emailSendIntent.current === intent)
+        if (editor && explicitEmailBonus.current === editor && emailSendIntent.current === intent) {
           editor.sendState = "failed";
+          editor.failedObservation = { observed: intent?.observed ?? null };
+        }
         throw error;
       } finally {
         if (intent) unsettledEmailSends.current.delete(intent);

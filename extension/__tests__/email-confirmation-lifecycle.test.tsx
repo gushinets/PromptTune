@@ -1336,3 +1336,92 @@ it.each([
     expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
   },
 );
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["pending", "inactive", "other address", "confirmed"] as const).map((replacement) => ({
+      viewMode,
+      replacement,
+    })),
+  ),
+)(
+  "keeps an edited failed-delivery draft when cleanup is first observed afterward in $viewMode before $replacement",
+  async ({ viewMode, replacement }) => {
+    currentQuota = { ...exhausted, email: undefined, verification_pending: false };
+    const send = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("failed@example.com");
+    await submitEmailForm();
+    await act(async () => send.fail("API 503: Could not deliver email"));
+    await enterEmail("corrected@example.com");
+    currentQuota = {
+      ...currentQuota,
+      email: "failed@example.com",
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "corrected@example.com",
+    );
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      "API 503: Could not deliver email",
+    );
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Email"]')?.value).toBe(
+      "corrected@example.com",
+    );
+    currentQuota =
+      replacement === "confirmed"
+        ? confirmed
+        : {
+            ...currentQuota,
+            email: replacement === "other address" ? "external@example.com" : "failed@example.com",
+            verification_pending: replacement === "pending",
+            verification_resend_at: "2027-01-03T00:00:00Z",
+          };
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [false, true].map((metadataOnly) => ({ viewMode, metadataOnly })),
+  ),
+)(
+  "attributes a newer accepted same-address reply to its own form in $viewMode (metadataOnly=$metadataOnly)",
+  async ({ viewMode, metadataOnly }) => {
+    currentQuota = { ...exhausted, email: undefined, verification_pending: false };
+    const first = delayEmailSend();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("same@example.com");
+    await submitEmailForm();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-close]")!.click());
+    await act(async () => button("Get 50 more improvements?").click());
+    await enterEmail("same@example.com");
+    const second = delayEmailSend();
+    await submitEmailForm();
+    if (metadataOnly) {
+      currentQuota = { ...currentQuota };
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    }
+    currentQuota = {
+      ...currentQuota,
+      email: "same@example.com",
+      verification_pending: true,
+      verification_resend_at: "2027-01-02T00:00:00Z",
+    };
+    await act(async () => second.succeed());
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]'),
+    ).not.toBeNull();
+    expect(host.querySelector(".email-bonus-address")?.textContent).toBe("same@example.com");
+    await act(async () => first.fail("API 429: Please wait"));
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Verification code"]'),
+    ).not.toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  },
+);
