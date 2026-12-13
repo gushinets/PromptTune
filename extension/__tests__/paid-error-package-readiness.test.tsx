@@ -277,6 +277,100 @@ it.each(["popup", "sidepanel"] as const)(
   },
 );
 
+it.each(["popup", "sidepanel"] as const)(
+  "retires a late older paid balance when Improve has verified package absence in %s",
+  async (viewMode) => {
+    let quotaReads = 0;
+    let finishOlder!: (value: unknown) => void;
+    let finishImprove!: (value: unknown) => void;
+    let finishRecheck!: (value: unknown) => void;
+    messages(
+      () => {
+        if (++quotaReads === 1) return { rate_limit: paid };
+        return new Promise((resolve) => {
+          if (quotaReads === 2) finishOlder = resolve;
+          else finishRecheck = resolve;
+        });
+      },
+      () =>
+        new Promise((resolve) => {
+          finishImprove = resolve;
+        }),
+    );
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await click("Improve");
+    const badge = () => host.querySelector(".rate-limit-badge")?.textContent;
+    await act(async () =>
+      finishOlder({ rate_limit: { ...paid, remaining: 9, per_day_remaining: 9 } }),
+    );
+    expect(badge()).toContain("9/15");
+    await act(async () =>
+      finishImprove(
+        failure(cases.find((value) => value.name === "verified absence installation error")!),
+      ),
+    );
+    expect(quotaReads).toBe(3);
+    expect(badge()).not.toContain("9/15");
+    await act(async () => finishRecheck({ rate_limit: installation }));
+    expect(badge()).toContain("4/50");
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "only describes a paid refusal as reserved when limits prove it in %s",
+  async (viewMode) => {
+    let reads = 0;
+    let finish!: (value: unknown) => void;
+    messages(
+      () =>
+        ++reads === 1
+          ? { rate_limit: paid }
+          : new Promise((resolve) => {
+              finish = resolve;
+            }),
+      () => ({
+        type: "IMPROVE_ERROR",
+        error: { kind: "api", status: 429, detail: "Reserved or exhausted", quota_source: "paid" },
+      }),
+    );
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    await click("Improve");
+    const toast = () => host.querySelector(".error-toast")?.textContent;
+    const unavailable = {
+      type: "LIMITS_ERROR",
+      error: { kind: "api", status: 503, detail: "Unavailable" },
+    };
+    expect(toast()).toContain("Checking package");
+    await act(async () => finish(unavailable));
+    expect(toast()).toContain("Package data unavailable");
+    await click("Retry limits");
+    expect(reads).toBe(3);
+    await act(async () =>
+      finish({
+        rate_limit: {
+          ...paid,
+          remaining: 0,
+          per_day_remaining: 0,
+          exhausted: false,
+          pending_improvements: 1,
+        },
+      }),
+    );
+    expect(toast()).toContain("Improvements are still processing");
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => finish(unavailable));
+    expect(toast()).toContain("Package data unavailable");
+    await click("Retry limits");
+    await act(async () =>
+      finish({ rate_limit: { ...paid, remaining: 0, per_day_remaining: 0, exhausted: true } }),
+    );
+    expect(toast()).toContain("Your purchased improvements have been used");
+  },
+);
+
 it.each(
   (["popup", "sidepanel"] as const).flatMap((viewMode) =>
     (["paid", "absent", "outage"] as const).flatMap((newer) =>

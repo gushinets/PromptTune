@@ -11,6 +11,17 @@ export const sessionReplacedMessages: Record<"en" | "ru", string> = {
   ru: "Ваша сессия обновилась. Повторите попытку.",
 };
 
+export const paidHotkeyMessages = {
+  en: {
+    sessionRejected: "Your Portal session has expired. Sign in again in PromptTune.",
+    packageUnavailable: "The paid package is unavailable right now. Try again later.",
+  },
+  ru: {
+    sessionRejected: "Сессия Портала истекла. Войдите снова в расширении PromptTune.",
+    packageUnavailable: "Сейчас не удалось проверить платный пакет. Повторите попытку позже.",
+  },
+};
+
 export const paidRecoveryMessages = {
   en: {
     missing:
@@ -44,6 +55,10 @@ export function getPaidAccessMessage(): string {
 
 export function getSessionReplacedMessage(): string {
   return sessionReplacedMessages[getLanguage()];
+}
+
+export function getPaidHotkeyMessage(reason: keyof typeof paidHotkeyMessages.en): string {
+  return paidHotkeyMessages[getLanguage()][reason];
 }
 
 export function getPaidRecoveryMessage(reason: "missing" | "window" | "terminal"): string {

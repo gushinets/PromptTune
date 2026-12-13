@@ -147,6 +147,7 @@ export interface ErrorInfo {
   retryImproveKey?: string;
   paidRecoveryKey?: string;
   requirePaidContext?: boolean;
+  awaitingPaidQuota?: boolean;
 }
 
 const APP_ICON_SRC = browser.runtime.getURL("icon-32.png");
@@ -371,6 +372,15 @@ function OptimizerApp({
     compactHistory?: CompactPaidHistoryDelivery;
     committed?: boolean;
   } | null>(null);
+  const [recoverablePaidInput, setRecoverablePaidInput] = useState<{
+    input: string;
+    key: string;
+  } | null>(null);
+  const paidRecoveryProbe = useRef<Set<string> | null>(null);
+  const retirePaidRecovery = useCallback((key: string) => {
+    paidRecoveryProbe.current?.add(key);
+    setRecoverablePaidInput((current) => (current?.key === key ? null : current));
+  }, []);
   const [error, setError] = useState<ErrorInfo | null>(() =>
     selectionLaunchFailed ? { type: "generic", message: t.errorSelectionUnavailable } : null,
   );
@@ -402,6 +412,10 @@ function OptimizerApp({
   const quotaStateRevision = useRef(0);
   const paidBalanceObservation = useRef({ request: 0, package: 0 });
   const packageObservationRevision = useRef(0);
+  const hasNewerPaidBalance = useCallback((request: number) => {
+    const balance = paidBalanceObservation.current;
+    return balance.request > request && balance.package === packageObservationRevision.current;
+  }, []);
   const quotaRefreshRequest = useRef(0);
   const activeQuotaLookup = useRef<{
     mode: LimitsLookupMode;
@@ -1571,11 +1585,11 @@ function OptimizerApp({
         sessionDraft.improved !== delivery.text
       )
         return;
-      if (
-        delivery.result &&
-        !(await acknowledgePaidResult(delivery.result, sessionDraft.accountEpoch ?? ""))
-      )
-        return;
+      if (delivery.result?.paid_receipt) {
+        if (!(await acknowledgePaidResult(delivery.result, sessionDraft.accountEpoch ?? "")))
+          return;
+        retirePaidRecovery(delivery.result.paid_receipt.idempotency_key);
+      }
       if (delivery.history) {
         if (
           !(await getPopupPaidHistoryReceipt(sessionDraft)) ||
@@ -1585,13 +1599,14 @@ function OptimizerApp({
           return;
         if (!(await acknowledgePaidHistory(delivery.history, sessionDraft.accountEpoch ?? "")))
           return;
+        retirePaidRecovery(delivery.history.idempotency_key);
       }
       if (pendingPaidDelivery.current === delivery) pendingPaidDelivery.current = null;
     })();
     return () => {
       active = false;
     };
-  }, [sessionDraftLoaded, sessionDraft, saveOnEditOnly]);
+  }, [sessionDraftLoaded, sessionDraft, saveOnEditOnly, retirePaidRecovery]);
 
   useEffect(() => {
     if (BACKEND_MODE !== "fastapi") return;
@@ -1709,10 +1724,6 @@ function OptimizerApp({
     !(packageLookup === "absence-only" && limitsUnavailable) &&
     rateLimit.remaining <= 0;
   const recoveryInputKey = JSON.stringify([original.trim(), audienceMode, goal]);
-  const [recoverablePaidInput, setRecoverablePaidInput] = useState<{
-    input: string;
-    key: string;
-  } | null>(null);
   const savedRecoveryKey =
     recoverablePaidInput?.input === recoveryInputKey ? recoverablePaidInput.key : undefined;
   const errorRecoveryKey =
@@ -1735,6 +1746,9 @@ function OptimizerApp({
       setRecoverablePaidInput(null);
       return;
     }
+    // ACK can retire a key already read by the worker but not yet delivered here.
+    const retiredDuringProbe = new Set<string>();
+    paidRecoveryProbe.current = retiredDuringProbe;
     void sendViewMessage({
       type: "HAS_PAID_RECOVERY",
       account_epoch: accountEpoch ?? "",
@@ -1751,16 +1765,22 @@ function OptimizerApp({
           | undefined;
         if (active)
           setRecoverablePaidInput(
-            response?.paid_recovery_key && response.account_epoch === (accountEpoch ?? "")
+            response?.paid_recovery_key &&
+              response.account_epoch === (accountEpoch ?? "") &&
+              !retiredDuringProbe.has(response.paid_recovery_key)
               ? { input: recoveryInputKey, key: response.paid_recovery_key }
               : null,
           );
       })
       .catch(() => {
         if (active) setRecoverablePaidInput(null);
+      })
+      .finally(() => {
+        if (paidRecoveryProbe.current === retiredDuringProbe) paidRecoveryProbe.current = null;
       });
     return () => {
       active = false;
+      if (paidRecoveryProbe.current === retiredDuringProbe) paidRecoveryProbe.current = null;
     };
   }, [
     accountEpoch,
@@ -1774,6 +1794,10 @@ function OptimizerApp({
     isExhausted,
   ]);
   const isPaidQuota = quotaInfo?.quota_source === "paid";
+  const paidRefusalNeedsCheck =
+    error !== null &&
+    error === pendingPaidRefusal.current &&
+    (error.awaitingPaidQuota || packageLookupUnavailable || paidContextIneligible === true);
   const displayedQuotaUnavailable =
     limitsUnavailable ||
     (packageLookupUnavailable && (isPaidQuota || (!limitsLoaded && !quotaLookupPending)));
@@ -1830,6 +1854,9 @@ function OptimizerApp({
       if (err instanceof ApiError && err.status >= 500 && err.status < 600) {
         return { type: "generic", message: t.errorServiceUnavailable };
       }
+      if (err instanceof ApiError && err.status === 429 && err.quota_source === "paid") {
+        return { type: "rate-limit", message: t.packageChecking, awaitingPaidQuota: true };
+      }
       const errorMessage = err instanceof Error ? err.message : String(err);
       const lengthLimit = parseInputLengthError(errorMessage);
       if (
@@ -1846,9 +1873,6 @@ function OptimizerApp({
         return { type: "rate-limit", message: t.quotaPending };
       }
       if (err instanceof ApiError) {
-        if (err.status === 429 && err.quota_source === "paid") {
-          return { type: "rate-limit", message: t.quotaPending };
-        }
         if (err.status === 403 && err.code === "paid_admission_refused") {
           return { type: "paid-access", message: t.errorPaidAccessMessage };
         }
@@ -2106,9 +2130,7 @@ function OptimizerApp({
             // at submission, while a newer accepted package observation wins.
             applyQuota(result.rate_limit, true, "installation-result", undefined, {
               currentPackage: packageObservationRevision.current === submittedPackageObservation,
-              newerPaidBalance:
-                paidBalanceObservation.current.request > submittedPaidContext &&
-                paidBalanceObservation.current.package === packageObservationRevision.current,
+              newerPaidBalance: hasNewerPaidBalance(submittedPaidContext),
             });
             // Replace fenced reads without inventing failed package authority.
             // Pending gates signed-in checkout; healthy guests remain eligible.
@@ -2161,9 +2183,10 @@ function OptimizerApp({
         return;
       }
       const conflictingPaidAbsence =
+        submitted &&
         hasVerifiedPaidAbsence(err) &&
         quotaSnapshot.current?.quota_source === "paid" &&
-        packageObservationRevision.current === submittedPackageObservation;
+        !hasNewerPaidBalance(submittedPaidContext);
       const accountRecheck = requiresAccountRecheck(err);
       const markedPackageFailure = requiresPackageRecheck(err);
       const newerPackageObservation =
@@ -2232,6 +2255,7 @@ function OptimizerApp({
     attemptN,
     goal,
     enforceInstallationQuota,
+    hasNewerPaidBalance,
     runLimitsLookup,
     markPackageLookupUnavailable,
     isOriginalOverLimit,
@@ -2703,7 +2727,14 @@ function OptimizerApp({
         {error && (
           <ErrorToast
             error={
-              paidRecoveryNeedsWindow ? { ...error, message: t.errorPaidRecoveryWindow } : error
+              paidRefusalNeedsCheck
+                ? {
+                    type: "generic",
+                    message: quotaLookupPending ? t.packageChecking : t.packageUnavailable,
+                  }
+                : paidRecoveryNeedsWindow
+                  ? { ...error, message: t.errorPaidRecoveryWindow }
+                  : error
             }
             onDismiss={handleDismissError}
             retryLabel={paidRecoveryNeedsWindow ? t.checkPaidRecoveryWindow : undefined}
@@ -2726,19 +2757,26 @@ function OptimizerApp({
             }
           />
         )}
-        {BACKEND_MODE === "fastapi" && (limitsUnavailable || packageLookupUnavailable) && (
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => {
-              if (accountQuotaRecoveryNeeded.current) accountControl.current?.refreshStatus();
-              if (!limitsLoaded || displayedQuotaUnavailable || !accountQuotaRecoveryNeeded.current)
-                recoverQuota();
-            }}
-          >
-            {t.rateLimitRetry}
-          </button>
-        )}
+        {BACKEND_MODE === "fastapi" &&
+          (limitsUnavailable ||
+            packageLookupUnavailable ||
+            (paidRefusalNeedsCheck && !quotaLookupPending)) && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                if (accountQuotaRecoveryNeeded.current) accountControl.current?.refreshStatus();
+                if (
+                  !limitsLoaded ||
+                  displayedQuotaUnavailable ||
+                  !accountQuotaRecoveryNeeded.current
+                )
+                  recoverQuota();
+              }}
+            >
+              {t.rateLimitRetry}
+            </button>
+          )}
         {canResumeEmailVerification &&
           !showEmailBonus &&
           !(activeTab === "improve" && showQuotaWarnings && isExhausted && !isQuotaPending) && (

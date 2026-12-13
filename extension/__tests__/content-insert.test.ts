@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import type { Message } from "@shared/messages";
 import * as analytics from "@shared/analytics";
+import { paidHotkeyMessages } from "@shared/paid-access-message";
 import { en } from "@shared/i18n/en";
 import { ru } from "@shared/i18n/ru";
 
@@ -455,6 +456,95 @@ it.each([true, false])(
     } finally {
       await act(async () => root.unmount());
     }
+  },
+);
+
+it.each(["validation", "acknowledgment"] as const)(
+  "keeps the paid hotkey locked through result %s",
+  async (phase) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    const receipt = {
+      journal_key: "journal",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    const keys: (string | undefined)[] = [];
+    let finish!: (value: unknown) => void;
+    const gate = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const heldMessage = phase === "validation" ? "ASSERT_ACCOUNT_EPOCH" : "ACK_PAID_RESULT";
+    let held = false;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === heldMessage && !held) {
+        held = true;
+        return gate;
+      }
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST") {
+        keys.push(msg.payload.paid_recovery_key);
+        return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
+      }
+      return { ok: true };
+    });
+    const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    const first = hotkey();
+    try {
+      await vi.waitFor(() => expect(held).toBe(true));
+      if (phase === "acknowledgment") field.value = "Original";
+      await hotkey();
+      expect(keys).toEqual([undefined]);
+    } finally {
+      finish({ ok: true });
+      await first;
+    }
+    field.value = "Original";
+    await hotkey();
+    expect(keys).toEqual([undefined, undefined]);
+  },
+);
+
+it.each([401, 503])(
+  "explains marked paid hotkey HTTP %s and scopes it to the original input",
+  async (status) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    const show = vi.fn();
+    vi.stubGlobal("alert", show);
+    let validation: "current" | "edited" | "changed account" = "current";
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "IMPROVE_REQUEST")
+        return {
+          type: "IMPROVE_ERROR",
+          account_epoch: "",
+          error: { kind: "api", status, detail: "Unavailable", package_recheck_required: true },
+        };
+      if (msg.type === "ASSERT_ACCOUNT_EPOCH" && validation === "edited")
+        field.value = "Changed input";
+      return { ok: validation !== "changed account" };
+    });
+    const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    await hotkey();
+    expect(show).toHaveBeenCalledExactlyOnceWith(
+      status === 401
+        ? paidHotkeyMessages.en.sessionRejected
+        : paidHotkeyMessages.en.packageUnavailable,
+    );
+    expect(field.value).toBe("Original");
+    validation = "edited";
+    await hotkey();
+    expect(field.value).toBe("Changed input");
+    validation = "changed account";
+    await hotkey();
+    expect(show).toHaveBeenCalledTimes(1);
   },
 );
 

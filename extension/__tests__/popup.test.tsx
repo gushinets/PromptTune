@@ -626,7 +626,7 @@ describe("App", () => {
       remaining: 4,
       pending: 0,
       exhausted: false,
-      expected: "Improvements are still processing",
+      expected: "Package data unavailable",
       verified: false,
     },
   ])(
@@ -934,7 +934,7 @@ describe("App", () => {
       await setOriginalPrompt(container, "original");
       await act(async () => getImproveButton(container).click());
       expect(container.querySelector(".error-toast")?.textContent).toContain(
-        "Improvements are still processing",
+        supersede ? "Checking package" : "Improvements are still processing",
       );
       if (newerError) await act(async () => getImproveButton(container).click());
       await act(async () => {

@@ -1148,6 +1148,8 @@ the user to paid history and leaves an unresolved hotkey retry pinned.
 Confirmed package absence survives an installation limits or registration
 failure. Checkout still requires a valid account and purchase context. Free
 counters remain unavailable until an installation read succeeds.
+If an installation Improve fails after confirming package absence, the editor
+rechecks any paid balance requested before that Improve.
 Window eligibility is tracked separately from package proof and counters. A
 new window restriction takes precedence over an earlier eligible observation,
 including when a full limits lookup could not load counters.
@@ -1169,9 +1171,16 @@ counters and the email bonus without restoring checkout readiness. A failed
 follow-up read keeps the installation counters supplied by the result visible.
 
 Refreshes triggered by paid results and refusals do not open the email dialog.
+Paid refusals report a reservation or exhaustion once limits confirm it. If the
+limits lookup fails, the editor shows package unavailability and a limits retry.
 The same applies when a paid hotkey action opens the quota window. A guest offer
 from an interrupted lookup can resume if its original installation action is
 still current.
+
+Delivery acknowledgment retires the matching recovery key, including any
+pending editor probe that already read it. The hotkey keeps the same input
+locked through insertion and acknowledgment. Paid session and package failures
+show guidance while the captured field and account remain current.
 
 An unseeded guest hotkey window waits for the first usable limits response,
 including on retry. Restoring a draft leaves the launch offer pending. Editing

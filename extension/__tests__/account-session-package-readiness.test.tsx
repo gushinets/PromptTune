@@ -454,6 +454,55 @@ it.each(
   );
 });
 
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["before ACK", "after ACK", "failed ACK"] as const).map((timing) => ({ viewMode, timing })),
+  ),
+)(
+  "reconciles an exhausted paid recovery probe in $viewMode ($timing)",
+  async ({ viewMode, timing }) => {
+    let finishAck!: (value: unknown) => void;
+    let finishProbe!: (value: unknown) => void;
+    const keys: (string | undefined)[] = [];
+    const key = "delivered-operation-key";
+    const probe = { recoverable: true, account_epoch: "", paid_recovery_key: key };
+    const depleted = { ...paid, remaining: 0, per_day_remaining: 0, exhausted: true };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type, payload } = raw as { type: string; payload?: { paid_recovery_key?: string } };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") return { rate_limit: keys.length ? depleted : paid };
+      if (type === "HAS_PAID_RECOVERY")
+        return new Promise((resolve) => {
+          finishProbe = resolve;
+        });
+      if (type === "ACK_PAID_RESULT")
+        return new Promise((resolve) => {
+          finishAck = resolve;
+        });
+      if (type !== "IMPROVE_REQUEST") return { ok: true };
+      keys.push(payload?.paid_recovery_key);
+      return keys.length === 1
+        ? {
+            request_id: "paid-op",
+            improved_text: "Delivered",
+            rate_limit: depleted,
+            paid_receipt: { journal_key: "journal", idempotency_key: key, operation_id: "paid-op" },
+          }
+        : { request_id: "later", improved_text: "Next result" };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await submitImprove();
+    expect(finishAck).toBeTypeOf("function");
+    expect(finishProbe).toBeTypeOf("function");
+    if (timing !== "after ACK") await act(async () => finishProbe(probe));
+    await act(async () => finishAck({ ok: timing !== "failed ACK" }));
+    if (timing === "after ACK") await act(async () => finishProbe(probe));
+    await act(async () => button("Edit original").click());
+    await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+    expect(keys).toEqual([undefined, timing === "failed ACK" ? key : undefined]);
+  },
+);
+
 it("does not retry a replaced-token response after the view's account changed", async () => {
   let epoch = "first-account";
   vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
