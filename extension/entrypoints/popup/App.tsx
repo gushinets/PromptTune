@@ -399,11 +399,16 @@ function OptimizerApp({
   const [paidContextIneligible, setPaidContextIneligible] = useState(
     initialQuotaSnapshot?.paid_context_ineligible,
   );
-  const paidContextSequence = useRef({ dispatched: 0, accepted: 0 });
+  const paidContextSequence = useRef({
+    dispatched: 0,
+    accepted: 0,
+    restricted: initialQuotaSnapshot?.paid_context_ineligible === true ? 0 : -1,
+  });
   const observePaidContext = useCallback((request: number, ineligible: boolean | undefined) => {
     // Newer window evidence wins even if an earlier request replies first.
     if (typeof ineligible !== "boolean" || request <= paidContextSequence.current.accepted) return;
     paidContextSequence.current.accepted = request;
+    if (ineligible) paidContextSequence.current.restricted = request;
     setPaidContextIneligible(ineligible);
   }, []);
   const [pendingQuotaLookup, setPendingQuotaLookup] = useState<LimitsLookupMode | null>(null);
@@ -414,12 +419,16 @@ function OptimizerApp({
   const packageObservationRevision = useRef(0);
   const hasNewerPaidBalance = useCallback((request: number) => {
     const balance = paidBalanceObservation.current;
-    return balance.request > request && balance.package === packageObservationRevision.current;
+    return (
+      balance.request > Math.max(request, paidContextSequence.current.restricted) &&
+      balance.package === packageObservationRevision.current
+    );
   }, []);
   const quotaRefreshRequest = useRef(0);
   const activeQuotaLookup = useRef<{
     mode: LimitsLookupMode;
     installationOffer?: () => boolean;
+    paidRequest: number;
   } | null>(null);
   const quotaObservedRequest = useRef(0);
   const quotaMutationVersion = useRef(0);
@@ -438,13 +447,17 @@ function OptimizerApp({
     const previousOffer = activeQuotaLookup.current?.installationOffer;
     const installationOffer =
       mode === "installation" ? (offer ?? previousOffer ?? (() => false)) : previousOffer;
-    activeQuotaLookup.current = { mode, installationOffer };
+    const lookup = { mode, installationOffer, paidRequest: 0 };
+    activeQuotaLookup.current = lookup;
     const isLatest = () => request === quotaRefreshRequest.current;
     setPendingQuotaLookup(mode);
     return {
       isLatest,
       isCurrent: () => isLatest() && version === quotaMutationVersion.current,
       installationOffer,
+      recordPaidDispatch: (request: number) => {
+        lookup.paidRequest = request;
+      },
       finish: () => {
         if (isLatest()) {
           activeQuotaLookup.current = null;
@@ -765,10 +778,8 @@ function OptimizerApp({
       preserveInstallation?: boolean;
     } = {}): Promise<RateLimitInfo | null> {
       const shouldOffer = typeof offer === "function" ? offer : offer ? () => true : undefined;
-      const { isLatest, isCurrent, installationOffer, finish } = startQuotaLookup(
-        mode,
-        shouldOffer,
-      );
+      const { isLatest, isCurrent, installationOffer, recordPaidDispatch, finish } =
+        startQuotaLookup(mode, shouldOffer);
       const packageRevision = packageObservationRevision.current;
       let contextRequest = 0;
       const observeLookupContext = (ineligible: boolean | undefined) => {
@@ -787,7 +798,10 @@ function OptimizerApp({
           },
           () => {
             if (beforeDispatch?.() === false) return false;
-            if (mode !== "installation") contextRequest = ++paidContextSequence.current.dispatched;
+            if (mode !== "installation") {
+              contextRequest = ++paidContextSequence.current.dispatched;
+              recordPaidDispatch(contextRequest);
+            }
             return true;
           },
         );
@@ -834,6 +848,7 @@ function OptimizerApp({
         if (
           info.quota_source === "paid" &&
           (mode === "installation" ||
+            contextRequest <= paidContextSequence.current.restricted ||
             !samePackageObservation() ||
             accountQuotaRecoveryNeeded.current)
         ) {
@@ -1794,12 +1809,21 @@ function OptimizerApp({
     isExhausted,
   ]);
   const isPaidQuota = quotaInfo?.quota_source === "paid";
+  // Window recovery alone cannot restore a paid balance read before the restriction.
+  const paidBalanceRestricted =
+    isPaidQuota &&
+    (paidContextIneligible === true ||
+      paidBalanceObservation.current.request <= paidContextSequence.current.restricted);
   const paidRefusalNeedsCheck =
     error !== null &&
     error === pendingPaidRefusal.current &&
-    (error.awaitingPaidQuota || packageLookupUnavailable || paidContextIneligible === true);
+    (error.awaitingPaidQuota ||
+      packageLookupUnavailable ||
+      paidContextIneligible === true ||
+      paidBalanceRestricted);
   const displayedQuotaUnavailable =
     limitsUnavailable ||
+    paidBalanceRestricted ||
     (packageLookupUnavailable && (isPaidQuota || (!limitsLoaded && !quotaLookupPending)));
   const enforceInstallationQuota =
     isExhausted && !isPaidQuota && (!installationQuotaAdvisory || paidContextIneligible === true);
@@ -2182,10 +2206,12 @@ function OptimizerApp({
         });
         return;
       }
+      const pendingPaidRequest = activeQuotaLookup.current?.paidRequest ?? 0;
+      const earlierPaidLookup = pendingPaidRequest > 0 && pendingPaidRequest < submittedPaidContext;
       const conflictingPaidAbsence =
         submitted &&
         hasVerifiedPaidAbsence(err) &&
-        quotaSnapshot.current?.quota_source === "paid" &&
+        (quotaSnapshot.current?.quota_source === "paid" || earlierPaidLookup) &&
         !hasNewerPaidBalance(submittedPaidContext);
       const accountRecheck = requiresAccountRecheck(err);
       const markedPackageFailure = requiresPackageRecheck(err);
@@ -2605,7 +2631,7 @@ function OptimizerApp({
         onStatusUnavailable={handleAccountStatusUnavailable}
         onStatusAvailable={handleAccountStatusAvailable}
         sessionRecheckPending={accountQuotaRecoveryNeeded.current}
-        quotaUnavailable={packageLookupUnavailable}
+        quotaUnavailable={packageLookupUnavailable || paidBalanceRestricted}
         verifiedPackageAbsence={packageLookup === "absence-only"}
         quotaLookupPending={
           quotaLookupPending &&

@@ -311,6 +311,92 @@ it.each(["popup", "sidepanel"] as const)(
     expect(host.querySelector(".error-toast")?.textContent).toContain("paid improvement history");
   },
 );
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [12, 0].map((remaining) => ({ viewMode, remaining })),
+  ),
+)(
+  "hides stale paid counters and warnings after an unsuccessful window check in $viewMode ($remaining left)",
+  async ({ viewMode, remaining }) => {
+    const snapshot = {
+      ...paid,
+      remaining,
+      per_day_remaining: remaining,
+      exhausted: remaining === 0,
+      paid_context_ineligible: false,
+    };
+    let attempts = 0;
+    let limitReads = 0;
+    let finishLimits!: (value: unknown) => void;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") {
+        if (++limitReads <= 2) return { rate_limit: snapshot };
+        return new Promise((resolve) => {
+          finishLimits = resolve;
+        });
+      }
+      if (type !== "IMPROVE_REQUEST") return { ok: true };
+      if (++attempts === 1)
+        return { ...sessionReplaced, type: "IMPROVE_ERROR", paid_recovery_key: "saved-key" };
+      return {
+        type: "IMPROVE_ERROR",
+        error: {
+          kind: "api",
+          status: 409,
+          code: "paid_recovery_window_unavailable",
+          detail: "Unresolved window",
+        },
+      };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await submitImprove();
+    const retry = () => host.querySelector<HTMLButtonElement>(".error-toast-retry")!;
+    const quotaBadge = host.querySelector<HTMLButtonElement>(".rate-limit-badge")!;
+    await act(async () => quotaBadge.focus());
+    expect(badge()).toContain(`${remaining}/15`);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    const finishEarlierLimits = finishLimits;
+    await act(async () => retry().click());
+    expect(attempts).toBe(2);
+    expect(retry().textContent).toBe("Check browser window");
+    expect(host.querySelector(".package-status")?.textContent).toContain(
+      "Only installation quota is available",
+    );
+    expect(badge()).not.toContain(`${remaining}/15`);
+    expect(quotaBadge.title).not.toContain(`${remaining} improvements available`);
+    expect(host.querySelector(".rate-limit-tooltip")?.textContent).not.toContain(
+      `${remaining} improvements available`,
+    );
+    expect(quotaBadge.classList.contains("exhausted")).toBe(false);
+    expect(host.querySelector(".upgrade-banner")).toBeNull();
+    await act(async () =>
+      finishEarlierLimits({ rate_limit: { ...snapshot, remaining: 14, per_day_remaining: 14 } }),
+    );
+    expect(badge()).not.toContain("14/15");
+    expect(retry().textContent).toBe("Check browser window");
+    await act(async () => retry().click());
+    await act(async () =>
+      finishLimits({ rate_limit: { ...installation, paid_context_ineligible: true } }),
+    );
+    expect(badge()).toContain("4/50");
+    await act(async () => retry().click());
+    await act(async () =>
+      finishLimits({
+        rate_limit: {
+          ...paid,
+          remaining: 11,
+          per_day_remaining: 11,
+          paid_context_ineligible: false,
+        },
+      }),
+    );
+    expect(badge()).toContain("11/15");
+    expect(retry().textContent).toBe("Retry");
+  },
+);
+
 it.each(["text", "mode", "chosen goal"] as const)(
   "does not retry the previous Improve after changing its %s",
   async (changed) => {

@@ -318,6 +318,55 @@ it.each(["popup", "sidepanel"] as const)(
   },
 );
 
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["initial read", "earlier refresh", "later refresh"] as const).map((timing) => ({
+      viewMode,
+      timing,
+    })),
+  ),
+)(
+  "orders a pending paid lookup against failed installation Improve in $viewMode ($timing)",
+  async ({ viewMode, timing }) => {
+    const reads: ((value: unknown) => void)[] = [];
+    let finishImprove!: (value: unknown) => void;
+    messages(
+      () =>
+        new Promise((resolve) => {
+          reads.push(resolve);
+        }),
+      () =>
+        new Promise((resolve) => {
+          finishImprove = resolve;
+        }),
+    );
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    if (timing !== "initial read") await act(async () => reads[0]!({ rate_limit: installation }));
+    if (timing === "earlier refresh")
+      await act(async () => window.dispatchEvent(new Event("focus")));
+    await click("Improve");
+    if (timing === "later refresh") await act(async () => window.dispatchEvent(new Event("focus")));
+    const pending = reads.at(-1)!;
+    const count = reads.length;
+    await act(async () =>
+      finishImprove(
+        failure(cases.find((value) => value.name === "verified absence installation error")!),
+      ),
+    );
+    const later = timing === "later refresh";
+    expect(reads.length).toBe(count + (later ? 0 : 1));
+    const badge = () => host.querySelector(".rate-limit-badge")?.textContent;
+    await act(async () => pending({ rate_limit: { ...paid, paid_context_ineligible: false } }));
+    if (later) expect(badge()).toContain("12/15");
+    else {
+      expect(badge()).not.toContain("12/15");
+      await act(async () => reads.at(-1)!({ rate_limit: installation }));
+      expect(badge()).toContain("4/50");
+    }
+  },
+);
+
 it.each(["popup", "sidepanel"] as const)(
   "only describes a paid refusal as reserved when limits prove it in %s",
   async (viewMode) => {

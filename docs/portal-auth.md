@@ -1149,10 +1149,13 @@ Confirmed package absence survives an installation limits or registration
 failure. Checkout still requires a valid account and purchase context. Free
 counters remain unavailable until an installation read succeeds.
 If an installation Improve fails after confirming package absence, the editor
-rechecks any paid balance requested before that Improve.
+rechecks any paid balance requested before that Improve, including when the
+earlier lookup is still pending.
 Window eligibility is tracked separately from package proof and counters. A
 new window restriction takes precedence over an earlier eligible observation,
-including when a full limits lookup could not load counters.
+including when a full limits lookup could not load counters. Paid counters and
+their warnings stay hidden until an eligible window supplies a fresh paid
+balance. Installation counters remain available independently.
 When Improve reports that paid access was unavailable and used installation
 quota, a paid balance can take precedence only if requested after Improve. An
 older response cannot hide the installation debit or its email bonus.
