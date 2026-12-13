@@ -108,6 +108,8 @@ class PaidImprovementService:
         operation = await self._key(identity, key)
         if operation is None:
             raise HTTPException(404, "Paid improvement not found")
+        if operation.status == "pending":
+            operation = await self.get(identity, operation.id)
         return operation.status
 
     @staticmethod

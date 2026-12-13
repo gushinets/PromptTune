@@ -360,7 +360,7 @@ async def test_paid_http_success_replay_history_conflict_and_auth(
     assert (await paid_api.post("/v1/paid-improvements", json=payload)).status_code == 401
 
 
-async def test_paid_status_by_key_is_read_only_and_owner_scoped(
+async def test_paid_status_by_key_is_status_only_and_owner_scoped(
     paid_api, quota_sessions, paid_owner
 ):
     from app.db.models import PaidAllowance
@@ -385,6 +385,50 @@ async def test_paid_status_by_key_is_read_only_and_owner_scoped(
     assert (await paid_api.get(url)).status_code == 404
     app.dependency_overrides[optional_portal_identity] = lambda: None
     assert (await paid_api.get(url)).status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("seconds_until_expiry", "expected_status", "reserved"),
+    [(1, "pending", 1), (0, "expired", 0), (-1, "expired", 0)],
+)
+async def test_paid_status_by_key_releases_expired_reservations(
+    paid_api,
+    quota_sessions,
+    paid_owner,
+    monkeypatch,
+    seconds_until_expiry,
+    expected_status,
+    reserved,
+):
+    from app.db.models import PaidAllowance, PaidImprovement
+    from app.services.paid_improvements import PaidImprovementService
+
+    key = str(uuid4())
+    operation, _ = await start(quota_sessions, paid_owner, key)
+    now = datetime.now(UTC)
+
+    async def fixed_now(self):
+        return now
+
+    monkeypatch.setattr(PaidImprovementService, "_now", fixed_now)
+    async with quota_sessions() as db:
+        saved = await db.get(PaidImprovement, operation.id)
+        saved.expires_at = now + timedelta(seconds=seconds_until_expiry)
+        await db.commit()
+
+    url = f"/v1/paid-improvements/by-key/{key}/status"
+    responses = await asyncio.gather(paid_api.get(url), paid_api.get(url))
+    for response in responses:
+        assert response.status_code == 200
+        assert response.json() == {"idempotency_key": key, "status": expected_status}
+
+    async with quota_sessions() as db:
+        saved = await db.get(PaidImprovement, operation.id)
+        assert saved.status == expected_status
+        assert saved.finished_at == (now if expected_status == "expired" else None)
+        assert saved.result is None
+        bucket = await db.get(PaidAllowance, saved.bucket_id)
+        assert (bucket.consumed, bucket.reserved) == (0, reserved)
 
 
 async def test_paid_http_inflight_replay_and_cancel_fence(paid_api, monkeypatch):
