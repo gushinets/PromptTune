@@ -404,6 +404,56 @@ it.each(["popup", "sidepanel"] as const)(
   },
 );
 
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["no key", "error key", "journal key"] as const).map((source) => ({ viewMode, source })),
+  ),
+)("gates Retry on the latest input limit in $viewMode ($source)", async ({ viewMode, source }) => {
+  const key = "saved-key";
+  let maxChars = 100;
+  const attempts: unknown[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type, payload } = raw as { type: string; payload?: unknown };
+    if (type === "GET_PROMPT_LIMIT") return { max_chars: maxChars, fallback: false };
+    if (type === "AUTH_STATUS") return signedIn;
+    if (type === "GET_LIMITS") return { rate_limit: paid };
+    if (type === "HAS_PAID_RECOVERY")
+      return source === "journal key"
+        ? { recoverable: true, account_epoch: "", paid_recovery_key: key }
+        : { recoverable: false };
+    if (type !== "IMPROVE_REQUEST") return { ok: true };
+    attempts.push(payload);
+    if (attempts.length === 1)
+      return {
+        ...sessionReplaced,
+        type: "IMPROVE_ERROR",
+        ...(source === "error key" ? { paid_recovery_key: key } : { paid_context_required: true }),
+      };
+    return { type: "IMPROVE_RESULT", payload: { request_id: "ok", improved_text: "Recovered" } };
+  });
+  await act(async () => root.render(<App viewMode={viewMode} />));
+  await submitImprove();
+  const retry = () => host.querySelector<HTMLButtonElement>(".error-toast-retry");
+  expect(retry()).not.toBeNull();
+
+  maxChars = 12;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(host.querySelector(".original-textarea")?.getAttribute("aria-invalid")).toBe("true");
+  if (source === "no key") {
+    expect(retry()).toBeNull();
+    expect(host.querySelector<HTMLButtonElement>(".btn-improve")?.disabled).toBe(true);
+    expect(attempts).toHaveLength(1);
+    maxChars = 100;
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(retry()).not.toBeNull();
+  }
+  await act(async () => retry()!.click());
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toMatchObject(
+    source === "no key" ? { paid_context_required: true } : { paid_recovery_key: key },
+  );
+});
+
 it("does not retry a replaced-token response after the view's account changed", async () => {
   let epoch = "first-account";
   vi.mocked(browser.storage.local.get).mockImplementation(async () => ({
@@ -1226,7 +1276,18 @@ it.each(
 
 it.each(
   (["popup", "sidepanel"] as const).flatMap((viewMode) =>
-    (["none", "paid", "failure", "revoked paid", "session outage"] as const).flatMap((newer) =>
+    (
+      [
+        "none",
+        "paid",
+        "retried paid",
+        "earlier paid",
+        "late earlier paid",
+        "failure",
+        "revoked paid",
+        "session outage",
+      ] as const
+    ).flatMap((newer) =>
       (["absent", "disabled", "ineligible"] as const).map((fallback) => ({
         viewMode,
         newer,
@@ -1237,19 +1298,28 @@ it.each(
 )(
   "uses a $fallback installation result in $viewMode unless paid proof is newer ($newer)",
   async ({ viewMode, newer, fallback }) => {
-    const newerPaid = newer === "paid";
+    const newerPaid = newer === "paid" || newer === "retried paid";
+    const earlierRead = ["earlier paid", "late earlier paid", "retried paid"].includes(newer);
+    const observedPaid = {
+      rate_limit: { ...paid, remaining: 11, per_day_remaining: 11, paid_context_ineligible: false },
+    };
     let status: typeof signedIn & { sessionUnavailable?: boolean } = signedIn;
     let reads = 0;
     let finishImprove!: (value: unknown) => void;
     let finishRecheck!: (value: unknown) => void;
+    let finishEarlierPaid!: (value: unknown) => void;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
       const { type } = raw as { type: string };
       if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
       if (type === "AUTH_STATUS") return status;
       if (type === "GET_LIMITS") {
         if (++reads === 1) return { rate_limit: paid };
-        if ((newerPaid || newer === "revoked paid") && reads === 2)
-          return { rate_limit: { ...paid, remaining: 11, per_day_remaining: 11 } };
+        if (earlierRead && reads === 2)
+          return new Promise((resolve) => {
+            finishEarlierPaid = resolve;
+          });
+        if ((newer === "paid" || newer === "revoked paid") && reads === 2) return observedPaid;
+        if (newer === "retried paid" && reads === 3) return observedPaid;
         if ((newer === "failure" && reads === 2) || (newer === "revoked paid" && reads === 3))
           return limitsRefusal(503);
         return new Promise((resolve) => {
@@ -1263,10 +1333,18 @@ it.each(
       return { ok: true };
     });
     await act(async () => root.render(<App viewMode={viewMode} />));
+    if (earlierRead) await act(async () => window.dispatchEvent(new Event("focus")));
     await submitImprove();
+    if (newer === "earlier paid" || newer === "retried paid") {
+      await act(async () =>
+        finishEarlierPaid(newer === "retried paid" ? sessionReplaced : observedPaid),
+      );
+      expect(badge()).toContain("11/15");
+    }
     if (newer === "session outage")
       status = { ...signedIn, signedIn: false, sessionUnavailable: true };
-    if (newer !== "none") await act(async () => window.dispatchEvent(new Event("focus")));
+    if (newer !== "none" && !earlierRead)
+      await act(async () => window.dispatchEvent(new Event("focus")));
     if (newer === "revoked paid") {
       expect(badge()).toContain("11/15");
       await act(async () => window.dispatchEvent(new Event("focus")));
@@ -1289,7 +1367,8 @@ it.each(
     expect(badge()).toContain(newerPaid ? "11/15" : "0/50");
     expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
     expect(host.querySelector("[role=dialog]") !== null).toBe(!newerPaid);
-    await act(async () => finishRecheck(newerPaid ? { rate_limit: paid } : limitsRefusal(503)));
+    if (newer === "late earlier paid") await act(async () => finishEarlierPaid(observedPaid));
+    await act(async () => finishRecheck(newerPaid ? { rate_limit: paid } : limitsRefusal(429)));
     expect(badge()).toContain(newerPaid ? "12/15" : "0/50");
     if (!newerPaid) expect(button("Get 50 more improvements?")).toBeDefined();
   },

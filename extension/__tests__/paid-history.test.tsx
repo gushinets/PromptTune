@@ -190,3 +190,64 @@ it("keeps history collapsed when a pending page completes", async () => {
     await act(async () => root.unmount());
   }
 });
+
+it.each(["initial page", "older page"])(
+  "keeps history usable when Improve interrupts the %s",
+  async (page) => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const onOpen = vi.fn();
+    const render = (disabled = false) =>
+      root.render(<PaidHistory epoch="owner-epoch" disabled={disabled} onOpen={onOpen} />);
+    const saved = {
+      operation_id: "saved",
+      original_text: "Saved result",
+      status: "succeeded",
+      created_at: "2026-12-01T10:00:00Z",
+    };
+    const firstPage = {
+      account_epoch: "owner-epoch",
+      operations: Array.from({ length: 50 }, (_, index) => ({
+        ...saved,
+        operation_id: `saved-${index}`,
+        original_text: `Saved result ${index}`,
+      })),
+    };
+    let finish!: (value: unknown) => void;
+    const interrupted = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const send = vi.mocked(browser.runtime.sendMessage);
+    if (page === "older page") send.mockResolvedValueOnce(firstPage);
+    send
+      .mockReturnValueOnce(interrupted)
+      .mockResolvedValue({ account_epoch: "owner-epoch", operations: [saved] });
+    try {
+      await act(async () => render());
+      const toggle = host.querySelector("button")!;
+      await act(async () => toggle.click());
+      const next = () =>
+        [...host.querySelectorAll("button")].find((item) => item.textContent === "Older results");
+      if (page === "older page") await act(async () => next()!.click());
+      await act(async () => render(true));
+      expect(toggle.disabled).toBe(true);
+      await act(async () => render());
+      expect(toggle.disabled).toBe(false);
+      expect(toggle.getAttribute("aria-expanded")).toBe(page === "older page" ? "true" : "false");
+      await act(async () =>
+        finish({
+          account_epoch: "owner-epoch",
+          operations: [{ ...saved, original_text: "Stale result" }],
+        }),
+      );
+      expect(host.textContent).not.toContain("Stale result");
+      if (page === "older page") expect(host.textContent).toContain("Saved result 0");
+      await act(async () => (page === "older page" ? next()! : toggle).click());
+      expect(send.mock.calls.at(-1)?.[0]).toMatchObject({ type: "PAID_HISTORY" });
+      expect(host.querySelector("li:last-child")?.textContent).toBe("Saved result");
+      expect(onOpen).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  },
+);

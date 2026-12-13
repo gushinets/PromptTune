@@ -1137,7 +1137,8 @@ changes and explicit cancellation end the original request.
 
 A retry after an interrupted paid access check requires a verified paid window,
 including before an operation key exists. The editor offers a window check
-when needed. A retry with a saved key resumes only that operation. If the
+when needed. A lower input limit hides Retry for a new submission, while a
+saved key allows recovery of the original request above that limit. If the
 journal is gone or has been replaced, the extension reads the original status
 by key independently of improvements for the same text, mode, and goal.
 A confirmed failed, cancelled, or expired operation lets the user
@@ -1150,6 +1151,9 @@ counters remain unavailable until an installation read succeeds.
 Window eligibility is tracked separately from package proof and counters. A
 new window restriction takes precedence over an earlier eligible observation,
 including when a full limits lookup could not load counters.
+When Improve reports that paid access was unavailable and used installation
+quota, a paid balance can take precedence only if requested after Improve. An
+older response cannot hide the installation debit or its email bonus.
 
 An authenticated 401 from paid history or reopening a result also invalidates
 the current account check and cancels pending checkout in that view. It still

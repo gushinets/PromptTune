@@ -400,7 +400,7 @@ function OptimizerApp({
   const quotaLookupPending = pendingQuotaLookup !== null;
   const [installationQuotaAdvisory, setInstallationQuotaAdvisory] = useState(false);
   const quotaStateRevision = useRef(0);
-  const paidQuotaRevision = useRef({ quota: 0, package: 0 });
+  const paidBalanceObservation = useRef({ request: 0, package: 0 });
   const packageObservationRevision = useRef(0);
   const quotaRefreshRequest = useRef(0);
   const activeQuotaLookup = useRef<{
@@ -635,7 +635,7 @@ function OptimizerApp({
         | "email"
         | "installation-result" = "mutation",
       producingIntent?: EmailSendIntent | null,
-      observation?: { currentPackage: boolean; newerPaidBalance: boolean },
+      observation?: { currentPackage?: boolean; newerPaidBalance?: boolean; request?: number },
     ) => {
       // Quota responses cannot settle an unresolved account check. Installation
       // counters remain usable, but paid proof waits for account recovery.
@@ -685,8 +685,8 @@ function OptimizerApp({
       quotaStateRevision.current++;
       if (!installationOnly) packageObservationRevision.current++;
       if (info.quota_source === "paid") {
-        paidQuotaRevision.current = {
-          quota: quotaStateRevision.current,
+        paidBalanceObservation.current = {
+          request: observation?.request ?? 0,
           package: packageObservationRevision.current,
         };
       }
@@ -835,6 +835,8 @@ function OptimizerApp({
           info,
           offerOnLaunch || (shouldOffer ?? installationOffer)?.() === true,
           mode === "installation" ? "installation-lookup" : "lookup",
+          undefined,
+          { request: contextRequest },
         );
         accepted = true;
         return info;
@@ -1719,7 +1721,8 @@ function OptimizerApp({
     error?.retryImproveKey === recoveryInputKey && error.requirePaidContext === true;
   const paidRecoveryNeedsWindow =
     (!!errorRecoveryKey || errorRequiresPaidContext) && paidContextIneligible === true;
-  const canRecoverPaid = paidContextIneligible !== true && !!(errorRecoveryKey ?? savedRecoveryKey);
+  const hasPaidRecoveryKey = !!(errorRecoveryKey ?? savedRecoveryKey);
+  const canRecoverPaid = paidContextIneligible !== true && hasPaidRecoveryKey;
   useEffect(() => {
     let active = true;
     if (
@@ -2104,8 +2107,8 @@ function OptimizerApp({
             applyQuota(result.rate_limit, true, "installation-result", undefined, {
               currentPackage: packageObservationRevision.current === submittedPackageObservation,
               newerPaidBalance:
-                paidQuotaRevision.current.quota > submittedQuotaRevision &&
-                paidQuotaRevision.current.package === packageObservationRevision.current,
+                paidBalanceObservation.current.request > submittedPaidContext &&
+                paidBalanceObservation.current.package === packageObservationRevision.current,
             });
             // Replace fenced reads without inventing failed package authority.
             // Pending gates signed-in checkout; healthy guests remain eligible.
@@ -2116,7 +2119,9 @@ function OptimizerApp({
             )
               recoverQuota({ mode: "package-refresh" });
           } else {
-            applyQuota(result.rate_limit);
+            applyQuota(result.rate_limit, false, "mutation", undefined, {
+              request: submittedPaidContext,
+            });
           }
         }
       } else {
@@ -2705,6 +2710,9 @@ function OptimizerApp({
             onRetry={
               activeTab === "improve" &&
               sourceContextReady &&
+              !loading &&
+              !layoutTransition &&
+              (!isOriginalOverLimit || hasPaidRecoveryKey) &&
               error.retryImproveKey === recoveryInputKey
                 ? () => {
                     if (latestErrorRef.current !== error) return;

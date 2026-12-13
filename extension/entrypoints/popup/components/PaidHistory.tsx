@@ -45,12 +45,12 @@ export function PaidHistory({
     setBusy(false);
     setExpanded(false);
   }, [epoch, invalidate]);
-  useEffect(() => {
-    if (disabled) {
-      invalidate();
-      setBusy(false);
-    }
-  }, [disabled, invalidate]);
+  useLayoutEffect(() => {
+    if (!disabled || !busy) return;
+    invalidate();
+    if (operations === null) setExpanded(false);
+    setBusy(false);
+  }, [disabled, busy, operations, invalidate]);
 
   const load = async (operationId?: string, more = false) => {
     const isOpenCurrent = operationId ? onOpenIntent?.() : undefined;
