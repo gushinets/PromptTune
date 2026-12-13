@@ -530,6 +530,48 @@ it.each(["validation", "acknowledgment", "account lookup started during acknowle
   },
 );
 
+it.each(["rejected", "missing response", "disconnected"] as const)(
+  "keeps the paid hotkey key after an acknowledgment with %s",
+  async (failure) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    const receipt = {
+      journal_key: "journal",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    const keys: (string | undefined)[] = [];
+    let acknowledgments = 0;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const message = raw as Message;
+      if (message.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (message.type === "IMPROVE_REQUEST") {
+        keys.push(message.payload.paid_recovery_key);
+        return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
+      }
+      if (message.type === "ACK_PAID_RESULT" && ++acknowledgments === 1) {
+        if (failure === "rejected") return { ok: false };
+        if (failure === "missing response") return undefined;
+        throw new Error("Background disconnected");
+      }
+      return { ok: true };
+    });
+    const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    await hotkey();
+    expect(field.value).toBe("Improved");
+    expect(acknowledgments).toBe(1);
+    field.value = "Original";
+    await hotkey();
+    expect(keys).toEqual([undefined, "paid-key"]);
+    expect(acknowledgments).toBe(2);
+    field.value = "Original";
+    await hotkey();
+    expect(keys).toEqual([undefined, "paid-key", undefined]);
+  },
+);
+
 it.each(["installation", "paid access", "paid operation"] as const)(
   "keeps session guidance separate from the $source hotkey retry scope",
   async (source) => {

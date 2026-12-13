@@ -306,8 +306,7 @@ export default defineContentScript({
                   },
                   "content",
                 );
-                await acknowledgment;
-                paidRecovery.delete(input);
+                if ((await acknowledgment) || !result.paid_receipt) paidRecovery.delete(input);
               }
               const quota = result.rate_limit;
               if (

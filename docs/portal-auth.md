@@ -244,11 +244,14 @@ succeeds and while that effect remains active. Closing the view or failing the
 draft write retains recovery. Native insertion acknowledges only after successful
 insertion. `ACK_PAID_RESULT` checks the current owner/epoch and exact journal
 key, idempotency key and operation ID before removal. Draft delivery metadata
-remains pending until the background confirms `{ok:true}`. A lost or failed ACK leaves
-the receipt recoverable; an old ACK cannot clear newer work. A retry reopens the
-same operation through its authenticated owner-only GET. A new intentional
-improvement after acknowledged delivery gets a new key. Failed/cancelled/expired
-operations release their journals after the terminal outcome is confirmed.
+and the hotkey's retry key remain pending until the background confirms
+`{ok:true}`. A retry with a retained journal reopens the same operation through
+its authenticated owner-only GET. If the journal was removed and the reply was
+lost, the hotkey checks the exact operation status and directs the user to paid
+history if recovery is unavailable. An old ACK cannot clear newer work. A new
+intentional improvement after acknowledged delivery gets a new key.
+Failed/cancelled/expired operations release their journals after the terminal
+outcome is confirmed.
 The optional full operation copy in browser storage is best-effort: a rejected
 completion-cache write never prevents delivery of a result already saved and
 charged by the server. The original journal/key remains sufficient for replay.
