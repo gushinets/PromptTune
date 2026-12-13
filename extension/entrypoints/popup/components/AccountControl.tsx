@@ -61,7 +61,7 @@ export function AccountControl({
   onRetryQuota?: () => void;
   beginWindowCheck?: () => (ineligible: boolean) => boolean;
   onStatusUnavailable?: (knownAccount: boolean) => void;
-  onStatusAvailable?: (purchaseContextRecovered: boolean) => void;
+  onStatusAvailable?: (purchaseContextRecovered: boolean, signedIn: boolean) => void;
   disabled?: boolean;
   epoch?: string;
   onOpenPaid?: (operation: PaidOperation) => void;
@@ -159,7 +159,7 @@ export function AccountControl({
           const purchaseContextRecovered =
             purchaseContextNeedsRecovery.current && (ineligible === false || !!checkoutUrl);
           if (purchaseContextRecovered) purchaseContextNeedsRecovery.current = false;
-          onStatusAvailableRef.current?.(purchaseContextRecovered);
+          onStatusAvailableRef.current?.(purchaseContextRecovered, next.signedIn);
         }
         const intent = purchaseIntent.current;
         if (intent && !intent.opening) {

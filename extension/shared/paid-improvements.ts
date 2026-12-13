@@ -31,8 +31,29 @@ interface Journal {
   operation?: PaidOperation;
 }
 
-function historyDeliveryKey(epoch: string, idempotencyKey: string): string {
+function paidDeliveryKey(epoch: string, idempotencyKey: string): string {
   return `paid_history_delivery_${JSON.stringify([epoch, idempotencyKey])}`;
+}
+
+async function confirmPaidDelivery(
+  journalKey: string,
+  receipt: Pick<PaidReceipt, "idempotency_key" | "operation_id">,
+  epoch: string,
+): Promise<void> {
+  await withPortalAccountLock(async () => {
+    await assertAccountEpoch(epoch);
+    const saved = (await browser.storage.local.get(journalKey))[journalKey] as Journal | undefined;
+    const matches = saved?.key === receipt.idempotency_key;
+    if (matches && saved.operation && saved.operation.operation_id !== receipt.operation_id)
+      throw new Error("Paid receipt does not match the saved operation");
+
+    // Keep exact recovery available if recording delivery fails. A marker
+    // only completes delivery once the matching journal has been removed.
+    await browser.storage.session.set({
+      [paidDeliveryKey(epoch, receipt.idempotency_key)]: journalKey,
+    });
+    if (matches) await browser.storage.local.remove(journalKey);
+  });
 }
 
 class AdmissionRefused extends ApiError {
@@ -691,26 +712,22 @@ export const paidImprovements = {
       audience_mode: receipt.audience_mode,
       goal: receipt.goal,
     });
-    await withPortalAccountLock(async () => {
-      await assertAccountEpoch(epoch);
-      const saved = (await browser.storage.local.get(key))[key] as Journal | undefined;
-      if (saved?.key === receipt.idempotency_key) {
-        if (saved.operation && saved.operation.operation_id !== receipt.operation_id)
-          throw new Error("Paid history receipt does not match the saved operation");
-        await browser.storage.local.remove(key);
-      }
-      // The content script can outlive the worker and keep an exact recovery key.
-      // Record only delivery that the editor has acknowledged, including when a
-      // previous acknowledgment already removed this journal.
-      await browser.storage.session.set({
-        [historyDeliveryKey(epoch, receipt.idempotency_key)]: true,
-      });
-    });
+    await confirmPaidDelivery(key, receipt, epoch);
   },
-  async wasHistoryDelivered(epoch: string, idempotencyKey: string): Promise<boolean> {
-    const key = historyDeliveryKey(epoch, idempotencyKey);
-    const data = await browser.storage.session.get(key).catch(() => undefined);
-    return data?.[key] === true;
+  async wasDelivered(epoch: string, idempotencyKey: string): Promise<boolean> {
+    const key = paidDeliveryKey(epoch, idempotencyKey);
+    try {
+      const journalKey: unknown = (await browser.storage.session.get(key))[key];
+      // Earlier history confirmations wrote true after removing the journal.
+      if (journalKey === true) return true;
+      if (typeof journalKey !== "string") return false;
+      const saved = (await browser.storage.local.get(journalKey))[journalKey] as
+        | Journal
+        | undefined;
+      return saved?.key !== idempotencyKey;
+    } catch {
+      return false;
+    }
   },
   async limits(
     epoch?: string,
@@ -752,21 +769,13 @@ export const paidImprovements = {
     const prefix = `paid_operation_${await digest(auth.owner)}_`;
     if (
       !receipt ||
+      !receipt.idempotency_key ||
+      !receipt.operation_id ||
       !receipt.journal_key.startsWith(prefix) ||
       !/^[a-f0-9]{64}$/.test(receipt.journal_key.slice(prefix.length))
     )
       throw new Error("Invalid paid receipt");
-    await withPortalAccountLock(async () => {
-      await assertAccountEpoch(epoch);
-      const saved = (await browser.storage.local.get(receipt.journal_key))[receipt.journal_key] as
-        | Journal
-        | undefined;
-      if (
-        saved?.key === receipt.idempotency_key &&
-        (!saved.operation || saved.operation.operation_id === receipt.operation_id)
-      )
-        await browser.storage.local.remove(receipt.journal_key);
-    });
+    await confirmPaidDelivery(receipt.journal_key, receipt, epoch);
   },
 
   async improve(

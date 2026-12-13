@@ -706,7 +706,7 @@ export default defineBackground(() => {
           const delivered =
             typeof recoveryKey === "string" &&
             !!recoveryKey &&
-            (await paidImprovements.wasHistoryDelivered(msg.account_epoch, recoveryKey));
+            (await paidImprovements.wasDelivered(msg.account_epoch, recoveryKey));
           return {
             account_epoch: msg.account_epoch,
             ...(delivered ? { paid_recovery_delivered: true } : {}),

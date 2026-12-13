@@ -389,6 +389,77 @@ it("preserves a paid balance sampled by a later lookup when Buy's window reply i
   expect(browser.tabs.create).not.toHaveBeenCalled();
 });
 
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["installation counters", "limits error", "limits reply first"] as const).map((outcome) => ({
+      viewMode,
+      outcome,
+    })),
+  ),
+)(
+  "rechecks a window mismatch during Refresh in $viewMode ($outcome)",
+  async ({ viewMode, outcome }) => {
+    const { statuses, limits } = deferEditorReads();
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      statuses[0]!.resolve({ ...signedInOffer, paid_context_ineligible: false });
+      limits[0]!.resolve({ rate_limit: paidQuota });
+    });
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        "Improve this",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      [...host.querySelectorAll("button")]
+        .find((button) => button.textContent === "Refresh")!
+        .click(),
+    );
+    const resolveStatus = () =>
+      statuses[1]!.resolve({ ...signedInOffer, paid_context_ineligible: false });
+    const resolveLimits = () =>
+      limits[1]!.resolve(
+        outcome === "limits error"
+          ? {
+              ...packageOutage,
+              paid_context_ineligible: true,
+            }
+          : {
+              rate_limit: {
+                ...quota,
+                remaining: 0,
+                per_day_remaining: 0,
+                exhausted: true,
+                paid_access_status: undefined,
+                paid_capability_absent: false,
+              },
+            },
+      );
+    if (outcome === "limits reply first") {
+      await act(async () => resolveLimits());
+      await act(async () => resolveStatus());
+    } else {
+      await act(async () => resolveStatus());
+      await act(async () => resolveLimits());
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("12/15");
+      expect(host.textContent).not.toContain("Package data unavailable");
+    }
+    expect(host.querySelector<HTMLButtonElement>(".btn-improve")?.disabled).toBe(false);
+    expect(limits).toHaveLength(3);
+    await act(async () =>
+      limits[2]!.resolve({
+        rate_limit: { ...paidQuota, remaining: 9, per_day_remaining: 9 },
+      }),
+    );
+    expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("9/15");
+    expect(buyButton()?.disabled).toBe(false);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
 const checkoutBlocks = [
   {
     signal: "window restriction",

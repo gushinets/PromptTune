@@ -245,13 +245,15 @@ draft write retains recovery. Native insertion acknowledges only after successfu
 insertion. `ACK_PAID_RESULT` checks the current owner/epoch and exact journal
 key, idempotency key and operation ID before removal. Draft delivery metadata
 and the hotkey's retry key remain pending until the background confirms
-`{ok:true}`. A retry with a retained journal reopens the same operation through
-its authenticated owner-only GET. If the journal was removed and the reply was
-lost, the hotkey checks the exact operation status and directs the user to paid
-history if recovery is unavailable. A verified delivery from history records the
-exact key for the account epoch in browser session storage. The next hotkey
-checks that confirmation before deciding whether to reuse the key. An old ACK
-cannot clear a newer journal. A new intentional improvement after acknowledged
+`{ok:true}`. Both result and history acknowledgments record delivery for the
+exact key and account epoch in browser session storage before removing its
+journal. If recording or removal fails, a retry with the retained journal
+reopens the same operation through its authenticated owner-only GET. The
+hotkey checks the delivery record and journal before releasing its retry key,
+including when the acknowledgment reply was lost. If neither a journal nor a
+delivery record is available, the hotkey checks the exact operation status and
+directs the user to paid history if recovery is unavailable. An old ACK cannot
+clear a newer journal. A new intentional improvement after acknowledged
 delivery gets a new key.
 Failed/cancelled/expired operations release their journals after the terminal
 outcome is confirmed.
@@ -1119,6 +1121,10 @@ checkout is unavailable, and a later successful window check still needs fresh
 limits before showing paid units. Account publication must settle before that
 recovery lookup starts. An accepted account or window check that blocks the
 purchase ends the current click.
+When a full limits response disagrees with a window check dispatched after it,
+the editor discards the response and retries the lookup. If installation quota
+arrived first, its zero balance does not gate signed-in Improve once account
+status confirms window recovery.
 An accepted installation-only window response cancels checkout before tab
 creation is requested, including while the account check is pending. Recovery
 restores the Buy button and requires a fresh click to open checkout.

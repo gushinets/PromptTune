@@ -824,6 +824,15 @@ function OptimizerApp({
       };
       const currentRead = () => isActive() && isCurrent();
       const samePackageObservation = () => packageRevision === packageObservationRevision.current;
+      const staleLookupWindow = (ineligible: boolean | undefined) => {
+        const { accepted, restricted } = paidContextSequence.current;
+        return (
+          contextRequest > 0 &&
+          contextRequest < accepted &&
+          typeof ineligible === "boolean" &&
+          ineligible !== (accepted === restricted)
+        );
+      };
       let failedLookupContext: boolean | undefined;
       const readQuota = async (beforeDispatch?: () => boolean) => {
         failedLookupContext = undefined;
@@ -849,6 +858,7 @@ function OptimizerApp({
         return info;
       };
       let accepted = false;
+      let retryWithCurrentWindow = false;
       try {
         let info: RateLimitInfo | null;
         try {
@@ -873,6 +883,10 @@ function OptimizerApp({
           info = await readQuota(canRetry);
         }
         if (!info || !currentRead()) return null;
+        if (staleLookupWindow(info.paid_context_ineligible)) {
+          retryWithCurrentWindow = true;
+          return null;
+        }
         quotaObservedRequest.current = quotaRefreshRequest.current;
         if (
           info.quota_source === "paid" &&
@@ -902,13 +916,18 @@ function OptimizerApp({
         if (!currentRead() || (error instanceof DOMException && error.name === "AbortError"))
           return null;
         if (error instanceof PortalSessionReplacedError && !samePackageObservation()) return null;
-        if (!hasVerifiedPaidAbsence(error)) observeLookupContext(failedLookupContext);
+        const verifiedAbsence = hasVerifiedPaidAbsence(error);
+        if (staleLookupWindow(verifiedAbsence ? false : failedLookupContext)) {
+          retryWithCurrentWindow = true;
+          return null;
+        }
+        if (!verifiedAbsence) observeLookupContext(failedLookupContext);
         quotaObservedRequest.current = quotaRefreshRequest.current;
         const current = quotaSnapshot.current;
         if (mode === "installation") {
           if (!preserveInstallation || !current || current.quota_source === "paid")
             setLimitsUnavailable(true);
-        } else if (hasVerifiedPaidAbsence(error)) {
+        } else if (verifiedAbsence) {
           if (!samePackageObservation() || accountQuotaRecoveryNeeded.current) return null;
           recordPackageObservation(contextRequest);
           quotaStateRevision.current++;
@@ -944,15 +963,20 @@ function OptimizerApp({
         }
         throw error;
       } finally {
-        // A full read takes over an unfinished installation read only if it
-        // publishes usable quota. Failed and discarded replies both restore it.
-        if (mode !== "installation" && installationOffer && !accepted && isActive() && isLatest())
-          void lookupLimits({
-            mode: "installation",
-            offer: installationOffer,
-            isActive,
-            preserveInstallation,
-          }).catch(() => undefined);
+        if (isActive() && isLatest()) {
+          if (retryWithCurrentWindow)
+            void lookupLimits({ mode, offer, isActive, preserveInstallation }).catch(
+              () => undefined,
+            );
+          else if (mode !== "installation" && installationOffer && !accepted)
+            // A full read replaces an unfinished installation read only if it publishes quota.
+            void lookupLimits({
+              mode: "installation",
+              offer: installationOffer,
+              isActive,
+              preserveInstallation,
+            }).catch(() => undefined);
+        }
         finish();
       }
     },
@@ -988,11 +1012,12 @@ function OptimizerApp({
     [runLimitsLookup],
   );
   const handleAccountStatusAvailable = useCallback(
-    (purchaseContextRecovered: boolean) => {
+    (purchaseContextRecovered: boolean, signedIn: boolean) => {
       if (!accountQuotaRecoveryNeeded.current && !purchaseContextRecovered) return;
       // Refresh both context and package proof after recovery. Clear the account
       // barrier before starting a read so its paid result can be accepted.
       accountQuotaRecoveryNeeded.current = false;
+      if (purchaseContextRecovered && signedIn) setInstallationQuotaAdvisory(true);
       recoverQuota({ mode: "account-recovery" });
     },
     [recoverQuota],

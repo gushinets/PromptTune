@@ -809,17 +809,34 @@ it("acknowledges history delivery by owner and key even when the POST reply was 
   expect(keys[1]).not.toBe(key);
 });
 
-it.each(["retained", "already removed", "replaced", "operation mismatch", "failed write"] as const)(
-  "confirms a history delivery to the hotkey with a %s journal",
-  async (state) => {
+it.each(
+  (["ACK_PAID_RESULT", "ACK_PAID_HISTORY"] as const).flatMap((type) =>
+    (
+      [
+        "retained",
+        "already removed",
+        "replaced",
+        "operation mismatch",
+        "failed write",
+        "failed removal",
+      ] as const
+    ).map((state) => ({ type, state })),
+  ),
+)(
+  "confirms a delivery to the hotkey through $type with a $state journal",
+  async ({ type, state }) => {
     network(async (key) => reply(operation(key)));
     const result = await apiClient.improve(req, undefined, "epoch-a");
     const journal = result.paid_receipt!;
-    if (state === "already removed") await paidImprovements.acknowledge(journal, "epoch-a");
+    if (state === "already removed") delete local[journal.journal_key];
     if (state === "replaced") local[journal.journal_key] = { key: "unrelated-key", request: req };
     if (state === "failed write")
       vi.mocked(browser.storage.session.set).mockRejectedValueOnce(
         new Error("Session storage failed"),
+      );
+    if (state === "failed removal")
+      vi.mocked(browser.storage.local.remove).mockRejectedValueOnce(
+        new Error("Local storage failed"),
       );
 
     vi.stubGlobal("defineBackground", (main: () => void) => main);
@@ -840,23 +857,33 @@ it.each(["retained", "already removed", "replaced", "operation mismatch", "faile
         },
         source,
       );
+    const receipt = {
+      ...journal,
+      operation_id: state === "operation mismatch" ? "unrelated-operation" : journal.operation_id,
+    };
     const ack = {
-      type: "ACK_PAID_HISTORY",
+      type,
       account_epoch: "epoch-a",
-      receipt: {
-        operation_id: state === "operation mismatch" ? "unrelated-operation" : journal.operation_id,
-        idempotency_key: journal.idempotency_key,
-        original_text: req.text,
-        goal: req.goal,
-        audience_mode: req.audience_mode,
-        status: "succeeded",
-      },
+      receipt:
+        type === "ACK_PAID_RESULT"
+          ? receipt
+          : {
+              ...receipt,
+              original_text: req.text,
+              goal: req.goal,
+              audience_mode: req.audience_mode,
+              status: "succeeded",
+            },
     };
     expect(await check()).toEqual({ account_epoch: "epoch-a" });
-    expect(await handle(ack, source)).toEqual({ ok: false });
-    expect(await check()).toEqual({ account_epoch: "epoch-a" });
-    const confirmed = state !== "operation mismatch" && state !== "failed write";
-    expect(await handle(ack, { url: browser.runtime.getURL("sidepanel.html") })).toEqual({
+    if (type === "ACK_PAID_HISTORY") {
+      expect(await handle(ack, source)).toEqual({ ok: false });
+      expect(await check()).toEqual({ account_epoch: "epoch-a" });
+    }
+    const confirmed =
+      state !== "operation mismatch" && state !== "failed write" && state !== "failed removal";
+    const acknowledge = () => handle(ack, { url: browser.runtime.getURL("sidepanel.html") });
+    expect(await acknowledge()).toEqual({
       ok: confirmed,
     });
     expect(await check()).toEqual({
@@ -866,6 +893,17 @@ it.each(["retained", "already removed", "replaced", "operation mismatch", "faile
     if (state === "replaced")
       expect(local[journal.journal_key]).toMatchObject({ key: "unrelated-key" });
     if (state === "operation mismatch") expect(local[journal.journal_key]).toBeDefined();
+    if (state === "failed removal" || state === "failed write") {
+      expect(local[journal.journal_key]).toBeDefined();
+      const replay = await apiClient.improve(req, undefined, "epoch-a", {
+        paidRecoveryKey: journal.idempotency_key,
+      });
+      expect(replay.request_id).toBe(result.request_id);
+      expect(keys).toEqual([journal.idempotency_key]);
+      expect(await acknowledge()).toEqual({ ok: true });
+      expect(await check()).toEqual({ account_epoch: "epoch-a", paid_recovery_delivered: true });
+      expect(local[journal.journal_key]).toBeUndefined();
+    }
     local[AUTH_EPOCH_KEY] = "epoch-b";
     expect(
       await handle(
