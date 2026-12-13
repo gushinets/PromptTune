@@ -65,7 +65,7 @@ export type Message =
       payload: { client_request_id: string; cancel_paid?: boolean };
     }
   | { type: "IMPROVE_RESULT"; payload: ImproveResponse; paid_context_ineligible?: boolean }
-  | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
+  | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string; paid_recovery_key?: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
   | {

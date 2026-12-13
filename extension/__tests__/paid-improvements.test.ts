@@ -145,6 +145,9 @@ beforeEach(() => {
   vi.mocked(browser.storage.local.set).mockImplementation(async (value) => {
     Object.assign(local, value);
   });
+  vi.mocked(browser.storage.session.set).mockImplementation(async (value) => {
+    Object.assign(session, value);
+  });
   vi.mocked(browser.storage.local.remove).mockImplementation(async (keys) => {
     for (const key of [keys].flat()) delete local[key];
   });
@@ -805,6 +808,77 @@ it("acknowledges history delivery by owner and key even when the POST reply was 
   expect(keys).toHaveLength(2);
   expect(keys[1]).not.toBe(key);
 });
+
+it.each(["retained", "already removed", "replaced", "operation mismatch", "failed write"] as const)(
+  "confirms a history delivery to the hotkey with a %s journal",
+  async (state) => {
+    network(async (key) => reply(operation(key)));
+    const result = await apiClient.improve(req, undefined, "epoch-a");
+    const journal = result.paid_receipt!;
+    if (state === "already removed") await paidImprovements.acknowledge(journal, "epoch-a");
+    if (state === "replaced") local[journal.journal_key] = { key: "unrelated-key", request: req };
+    if (state === "failed write")
+      vi.mocked(browser.storage.session.set).mockRejectedValueOnce(
+        new Error("Session storage failed"),
+      );
+
+    vi.stubGlobal("defineBackground", (main: () => void) => main);
+    Object.assign(browser, { permissions: { onRemoved: { addListener: vi.fn() } } });
+    Object.assign(browser.runtime, { onInstalled: { addListener: vi.fn() } });
+    const { default: main } = await import("../entrypoints/background/index");
+    (main as unknown as () => void)();
+    const handle = vi
+      .mocked(browser.runtime.onMessage.addListener)
+      .mock.calls.at(-1)![0] as unknown as (message: unknown, sender: unknown) => Promise<unknown>;
+    const source = { url: "https://chatgpt.com/" };
+    const check = () =>
+      handle(
+        {
+          type: "GET_ACCOUNT_EPOCH",
+          account_epoch: "epoch-a",
+          paid_recovery_key: journal.idempotency_key,
+        },
+        source,
+      );
+    const ack = {
+      type: "ACK_PAID_HISTORY",
+      account_epoch: "epoch-a",
+      receipt: {
+        operation_id: state === "operation mismatch" ? "unrelated-operation" : journal.operation_id,
+        idempotency_key: journal.idempotency_key,
+        original_text: req.text,
+        goal: req.goal,
+        audience_mode: req.audience_mode,
+        status: "succeeded",
+      },
+    };
+    expect(await check()).toEqual({ account_epoch: "epoch-a" });
+    expect(await handle(ack, source)).toEqual({ ok: false });
+    expect(await check()).toEqual({ account_epoch: "epoch-a" });
+    const confirmed = state !== "operation mismatch" && state !== "failed write";
+    expect(await handle(ack, { url: browser.runtime.getURL("sidepanel.html") })).toEqual({
+      ok: confirmed,
+    });
+    expect(await check()).toEqual({
+      account_epoch: "epoch-a",
+      ...(confirmed ? { paid_recovery_delivered: true } : {}),
+    });
+    if (state === "replaced")
+      expect(local[journal.journal_key]).toMatchObject({ key: "unrelated-key" });
+    if (state === "operation mismatch") expect(local[journal.journal_key]).toBeDefined();
+    local[AUTH_EPOCH_KEY] = "epoch-b";
+    expect(
+      await handle(
+        {
+          type: "GET_ACCOUNT_EPOCH",
+          account_epoch: "epoch-b",
+          paid_recovery_key: journal.idempotency_key,
+        },
+        source,
+      ),
+    ).toEqual({ account_epoch: "epoch-b" });
+  },
+);
 
 it.each([
   { action: "list", status: 401 },

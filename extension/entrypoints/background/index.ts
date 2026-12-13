@@ -625,12 +625,11 @@ export default defineBackground(() => {
           if (msg.type === "AUTH_STATUS") {
             const epoch = msg.account_epoch;
             if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
-            const status = await portalStatus({
-              purchaseContext: await resolvePaidContext(sender, msg.source_window_id),
-            });
+            const purchaseContext = await resolvePaidContext(sender, msg.source_window_id);
+            const status = await portalStatus({ purchaseContext });
             // Session and window checks can outlive an account switch in another view.
             if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
-            return status;
+            return { ...status, paid_context_ineligible: purchaseContext !== "eligible" };
           }
           if (msg.type === "AUTH_LOGIN") {
             await loginToPortal();
@@ -703,7 +702,15 @@ export default defineBackground(() => {
         return withPortalAccountLock(async () => {
           if (typeof msg.account_epoch !== "string") throw new Error("Account state unavailable");
           await assertAccountEpoch(msg.account_epoch);
-          return { account_epoch: msg.account_epoch };
+          const recoveryKey = msg.paid_recovery_key;
+          const delivered =
+            typeof recoveryKey === "string" &&
+            !!recoveryKey &&
+            (await paidImprovements.wasHistoryDelivered(msg.account_epoch, recoveryKey));
+          return {
+            account_epoch: msg.account_epoch,
+            ...(delivered ? { paid_recovery_delivered: true } : {}),
+          };
         });
       }
 
@@ -788,6 +795,12 @@ export default defineBackground(() => {
       }
 
       case "ACK_PAID_HISTORY": {
+        const source = sender.url?.split(/[?#]/)[0];
+        if (
+          source !== browser.runtime.getURL("popup.html") &&
+          source !== browser.runtime.getURL("sidepanel.html")
+        )
+          return { ok: false };
         try {
           await paidImprovements.acknowledgeHistory(msg.receipt, msg.account_epoch);
           return { ok: true };

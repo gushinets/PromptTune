@@ -147,15 +147,19 @@ export default defineContentScript({
           if (activeInputs.has(input)) return;
           activeInputs.add(input);
           try {
+            const pendingRecoveryKey = paidRecovery.get(input)?.key;
             const account = (await browser.runtime.sendMessage({
               type: "GET_ACCOUNT_EPOCH",
               account_epoch: submittedEpoch,
-            })) as { account_epoch?: string } | undefined;
+              ...(pendingRecoveryKey ? { paid_recovery_key: pendingRecoveryKey } : {}),
+            })) as { account_epoch?: string; paid_recovery_delivered?: true } | undefined;
             throwIfBackgroundFailed(account);
             if (account?.account_epoch !== submittedEpoch)
               throw new Error("Account state unavailable");
             if (!canInsertIntoField(field)) return;
 
+            if (pendingRecoveryKey && account.paid_recovery_delivered === true)
+              paidRecovery.delete(input);
             const paidRetry = paidRecovery.get(input);
             const recoveryKey = paidRetry?.key;
             let response: unknown;

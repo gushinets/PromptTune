@@ -407,7 +407,8 @@ function OptimizerApp({
   });
   const observePaidContext = useCallback((request: number, ineligible: boolean | undefined) => {
     // Newer window evidence wins even if an earlier request replies first.
-    if (typeof ineligible !== "boolean" || request <= paidContextSequence.current.accepted) return;
+    if (typeof ineligible !== "boolean" || request <= paidContextSequence.current.accepted)
+      return false;
     paidContextSequence.current.accepted = request;
     if (ineligible) {
       paidContextSequence.current.restricted = request;
@@ -415,7 +416,16 @@ function OptimizerApp({
       accountControl.current?.cancelPendingPurchase();
     }
     setPaidContextIneligible(ineligible);
+    return true;
   }, []);
+  const beginAccountWindowCheck = useCallback(() => {
+    const request = ++paidContextSequence.current.dispatched;
+    return (ineligible: boolean) => {
+      const wasRestricted =
+        paidContextSequence.current.accepted === paidContextSequence.current.restricted;
+      return observePaidContext(request, ineligible) && wasRestricted && !ineligible;
+    };
+  }, [observePaidContext]);
   const [pendingQuotaLookup, setPendingQuotaLookup] = useState<LimitsLookupMode | null>(null);
   const quotaLookupPending = pendingQuotaLookup !== null;
   const [installationQuotaAdvisory, setInstallationQuotaAdvisory] = useState(false);
@@ -2663,6 +2673,7 @@ function OptimizerApp({
         epoch={accountEpoch}
         quota={quotaInfo}
         paidContextIneligible={paidContextIneligible ?? null}
+        beginWindowCheck={beginAccountWindowCheck}
         onStatusUnavailable={handleAccountStatusUnavailable}
         onStatusAvailable={handleAccountStatusAvailable}
         sessionRecheckPending={accountQuotaRecoveryNeeded.current}

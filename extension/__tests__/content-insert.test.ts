@@ -572,6 +572,43 @@ it.each(["rejected", "missing response", "disconnected"] as const)(
   },
 );
 
+it.each([false, true])(
+  "uses exact recovery until the history delivery is confirmed (confirmed=%s)",
+  async (confirmed) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    const receipt = {
+      journal_key: "journal",
+      idempotency_key: "paid-key",
+      operation_id: "paid-op",
+    };
+    const requests: (string | undefined)[] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const message = raw as Message;
+      if (message.type === "GET_ACCOUNT_EPOCH")
+        return {
+          account_epoch: "",
+          paid_recovery_delivered:
+            confirmed && message.paid_recovery_key === receipt.idempotency_key,
+        };
+      if (message.type === "IMPROVE_REQUEST") {
+        requests.push(message.payload.paid_recovery_key);
+        return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
+      }
+      if (message.type === "ACK_PAID_RESULT") return { ok: false };
+      return { ok: true };
+    });
+    const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    await hotkey();
+    expect(field.value).toBe("Improved");
+    field.value = "Original";
+    await hotkey();
+    expect(requests).toEqual([undefined, confirmed ? undefined : "paid-key"]);
+  },
+);
+
 it.each(["installation", "paid access", "paid operation"] as const)(
   "keeps session guidance separate from the $source hotkey retry scope",
   async (source) => {

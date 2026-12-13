@@ -39,7 +39,11 @@ it.each([false, true])(
     const sender = { url: browser.runtime.getURL("popup.html") };
     for (let validation = 0; validation < 2; validation++) {
       const status = await handle({ type: "AUTH_STATUS", source_window_id: 21 }, sender);
-      expect(status).toMatchObject({ enabled: true, signedIn: false });
+      expect(status).toMatchObject({
+        enabled: true,
+        signedIn: false,
+        paid_context_ineligible: incognito,
+      });
       if (incognito) {
         expect(status).not.toHaveProperty("purchaseUrl");
         expect(status).not.toHaveProperty("purchaseContextUnavailable");
@@ -77,6 +81,7 @@ it.each(["popup", "sidepanel"])(
     const status = await handle({ type: "AUTH_STATUS" }, sender);
     expect(status).not.toHaveProperty("purchaseUrl");
     expect(status).toHaveProperty("purchaseContextUnavailable", true);
+    expect(status).toHaveProperty("paid_context_ineligible", true);
 
     Object.assign(browser.windows, {
       get: vi.fn().mockRejectedValueOnce(new Error("Window closed")),
@@ -95,6 +100,7 @@ it("does not ask for a window retry when checkout is not configured", async () =
   );
   expect(status).not.toHaveProperty("purchaseUrl");
   expect(status).not.toHaveProperty("purchaseContextUnavailable");
+  expect(status).toHaveProperty("paid_context_ineligible", true);
 });
 
 it("does not return checkout status to an editor whose account changed during validation", async () => {

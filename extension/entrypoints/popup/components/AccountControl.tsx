@@ -14,6 +14,7 @@ interface Status {
   userId?: string;
   purchaseUrl?: string;
   purchaseContextUnavailable?: true;
+  paid_context_ineligible?: boolean;
 }
 
 function getCheckoutUrl(status: Status | null): string | undefined {
@@ -47,6 +48,7 @@ export function AccountControl({
   quotaUnavailable = false,
   quotaLookupPending = false,
   onRetryQuota,
+  beginWindowCheck,
   onStatusUnavailable,
   onStatusAvailable,
 }: {
@@ -57,6 +59,7 @@ export function AccountControl({
   quotaUnavailable?: boolean;
   quotaLookupPending?: boolean;
   onRetryQuota?: () => void;
+  beginWindowCheck?: () => (ineligible: boolean) => boolean;
   onStatusUnavailable?: (knownAccount: boolean) => void;
   onStatusAvailable?: (purchaseContextRecovered: boolean) => void;
   disabled?: boolean;
@@ -77,6 +80,8 @@ export function AccountControl({
   const contextObservation = useRef({ epoch, ineligible: paidContextIneligible });
   const purchaseContextNeedsRecovery = useRef(false);
   const knownAccount = useRef(false);
+  const beginWindowCheckRef = useRef(beginWindowCheck);
+  beginWindowCheckRef.current = beginWindowCheck;
   const onStatusUnavailableRef = useRef(onStatusUnavailable);
   onStatusUnavailableRef.current = onStatusUnavailable;
   const onStatusAvailableRef = useRef(onStatusAvailable);
@@ -106,10 +111,17 @@ export function AccountControl({
     const isCurrent = () =>
       mounted.current && request === statusRequest.current && expectedEpoch === epochRef.current;
     try {
-      const value = (await sendViewMessage({
-        type: "AUTH_STATUS",
-        ...(expectedEpoch === undefined ? {} : { account_epoch: expectedEpoch }),
-      })) as (Partial<Status> & { ok?: boolean }) | undefined;
+      let observeWindow: ReturnType<NonNullable<typeof beginWindowCheck>> | undefined;
+      const value = (await sendViewMessage(
+        {
+          type: "AUTH_STATUS",
+          ...(expectedEpoch === undefined ? {} : { account_epoch: expectedEpoch }),
+        },
+        () => {
+          observeWindow = beginWindowCheckRef.current?.();
+          return true;
+        },
+      )) as (Partial<Status> & { ok?: boolean }) | undefined;
       if (
         !value ||
         value.ok === false ||
@@ -120,6 +132,8 @@ export function AccountControl({
         (value.purchaseUrl !== undefined && typeof value.purchaseUrl !== "string") ||
         (value.purchaseContextUnavailable !== undefined &&
           value.purchaseContextUnavailable !== true) ||
+        (value.paid_context_ineligible !== undefined &&
+          typeof value.paid_context_ineligible !== "boolean") ||
         (value.sessionUnavailable !== undefined && typeof value.sessionUnavailable !== "boolean")
       ) {
         throw new Error("Account status unavailable");
@@ -127,9 +141,12 @@ export function AccountControl({
       if (isCurrent()) {
         const next = value as Status;
         const checkoutUrl = getCheckoutUrl(next);
+        const ineligible = next.purchaseContextUnavailable ? true : next.paid_context_ineligible;
+        const windowRecovered = ineligible !== undefined && observeWindow?.(ineligible) === true;
         setStatus(next);
         knownAccount.current = next.signedIn || !!next.userId;
-        if (next.purchaseContextUnavailable) purchaseContextNeedsRecovery.current = true;
+        if (next.purchaseContextUnavailable || windowRecovered)
+          purchaseContextNeedsRecovery.current = true;
         // A retained identity without a live session is not fresh paid authority.
         // Pending account publication and disabled auth do not prove session loss.
         if (
@@ -139,7 +156,8 @@ export function AccountControl({
         )
           onStatusUnavailableRef.current?.(knownAccount.current);
         else if (!next.pending) {
-          const purchaseContextRecovered = purchaseContextNeedsRecovery.current && !!checkoutUrl;
+          const purchaseContextRecovered =
+            purchaseContextNeedsRecovery.current && (ineligible === false || !!checkoutUrl);
           if (purchaseContextRecovered) purchaseContextNeedsRecovery.current = false;
           onStatusAvailableRef.current?.(purchaseContextRecovered);
         }

@@ -31,6 +31,10 @@ interface Journal {
   operation?: PaidOperation;
 }
 
+function historyDeliveryKey(epoch: string, idempotencyKey: string): string {
+  return `paid_history_delivery_${JSON.stringify([epoch, idempotencyKey])}`;
+}
+
 class AdmissionRefused extends ApiError {
   constructor(
     status: number,
@@ -675,7 +679,13 @@ export const paidImprovements = {
   },
   async acknowledgeHistory(receipt: PaidHistoryReceipt, epoch: string): Promise<void> {
     const auth = await credentials(epoch);
-    if (!auth || receipt.status !== "succeeded") return;
+    if (
+      !auth ||
+      receipt.status !== "succeeded" ||
+      !receipt.idempotency_key ||
+      !receipt.operation_id
+    )
+      throw new Error("Invalid paid history receipt");
     const key = await journalKey(auth.owner, {
       text: receipt.original_text,
       audience_mode: receipt.audience_mode,
@@ -684,12 +694,23 @@ export const paidImprovements = {
     await withPortalAccountLock(async () => {
       await assertAccountEpoch(epoch);
       const saved = (await browser.storage.local.get(key))[key] as Journal | undefined;
-      if (
-        saved?.key === receipt.idempotency_key &&
-        (!saved.operation || saved.operation.operation_id === receipt.operation_id)
-      )
+      if (saved?.key === receipt.idempotency_key) {
+        if (saved.operation && saved.operation.operation_id !== receipt.operation_id)
+          throw new Error("Paid history receipt does not match the saved operation");
         await browser.storage.local.remove(key);
+      }
+      // The content script can outlive the worker and keep an exact recovery key.
+      // Record only delivery that the editor has acknowledged, including when a
+      // previous acknowledgment already removed this journal.
+      await browser.storage.session.set({
+        [historyDeliveryKey(epoch, receipt.idempotency_key)]: true,
+      });
     });
+  },
+  async wasHistoryDelivered(epoch: string, idempotencyKey: string): Promise<boolean> {
+    const key = historyDeliveryKey(epoch, idempotencyKey);
+    const data = await browser.storage.session.get(key).catch(() => undefined);
+    return data?.[key] === true;
   },
   async limits(
     epoch?: string,

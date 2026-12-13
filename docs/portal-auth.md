@@ -248,8 +248,11 @@ and the hotkey's retry key remain pending until the background confirms
 `{ok:true}`. A retry with a retained journal reopens the same operation through
 its authenticated owner-only GET. If the journal was removed and the reply was
 lost, the hotkey checks the exact operation status and directs the user to paid
-history if recovery is unavailable. An old ACK cannot clear newer work. A new
-intentional improvement after acknowledged delivery gets a new key.
+history if recovery is unavailable. A verified delivery from history records the
+exact key for the account epoch in browser session storage. The next hotkey
+checks that confirmation before deciding whether to reuse the key. An old ACK
+cannot clear a newer journal. A new intentional improvement after acknowledged
+delivery gets a new key.
 Failed/cancelled/expired operations release their journals after the terminal
 outcome is confirmed.
 The optional full operation copy in browser storage is best-effort: a rejected
@@ -1109,8 +1112,13 @@ If `AUTH_STATUS` cannot resolve the current window while a purchase offer is
 configured, it returns `purchaseContextUnavailable` and omits the URL. The
 editor offers a manual status check and makes bounded automatic retries.
 An explicitly private window does not trigger those retries. A successful
-window recovery refreshes limits to replace stale context observations. Any
-accepted account or window check that blocks the purchase ends the current click.
+window recovery refreshes limits to replace stale context observations.
+Window evidence from account status, limits and Improve shares one dispatch
+order. A current account check can hide the cached paid balance even when
+checkout is unavailable, and a later successful window check still needs fresh
+limits before showing paid units. Account publication must settle before that
+recovery lookup starts. An accepted account or window check that blocks the
+purchase ends the current click.
 An accepted installation-only window response cancels checkout before tab
 creation is requested, including while the account check is pending. Recovery
 restores the Buy button and requires a fresh click to open checkout.

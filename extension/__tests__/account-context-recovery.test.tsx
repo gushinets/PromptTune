@@ -76,7 +76,7 @@ it.each([
       const { type } = raw as { type: string };
       if (type === "GET_PROMPT_LIMIT") return { max_chars: 30000, fallback: false };
       if (type === "GET_LIMITS")
-        return { rate_limit: { ...quota, paid_context_ineligible: false } };
+        return { rate_limit: { ...quota, paid_context_ineligible: !windowAvailable } };
       if (type === "AUTH_STATUS") {
         ++statusReads;
         return windowAvailable
@@ -242,6 +242,16 @@ function deferred() {
 }
 const guest = { enabled: true, signedIn: false, pending: false };
 const eligible = { ...quota, paid_context_ineligible: false };
+const paidQuota: RateLimitInfo = {
+  ...eligible,
+  quota_source: "paid",
+  paid_access_status: undefined,
+  paid_capability_absent: false,
+  remaining: 12,
+  total: 15,
+  per_day_remaining: 12,
+  per_day_total: 15,
+};
 const packageOutage = {
   type: "LIMITS_ERROR",
   paid_context_ineligible: false,
@@ -278,6 +288,106 @@ function deferEditorReads() {
   });
   return { statuses, limits };
 }
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["unresolved", "private", "private while pending"] as const).map((restriction) => ({
+      viewMode,
+      restriction,
+    })),
+  ),
+)(
+  "hides the paid balance when Buy discovers a $restriction window in $viewMode",
+  async ({ viewMode, restriction }) => {
+    const { statuses, limits } = deferEditorReads();
+    const paid = paidQuota;
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      statuses[0]!.resolve({ ...signedInOffer, paid_context_ineligible: false });
+      limits[0]!.resolve({ rate_limit: paid });
+    });
+    const badge = () => host.querySelector<HTMLButtonElement>(".rate-limit-badge")!;
+    expect(badge().textContent).toContain("12/15");
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    // The pending pre-loss quota read prevents a new signed-in Buy, so settle it
+    // before making the request whose window check discovers the restriction.
+    await act(async () => limits[1]!.resolve({ rate_limit: paid }));
+    await act(async () => buyButton()!.click());
+    await act(async () =>
+      statuses[1]!.resolve({
+        ...signedInOffer,
+        purchaseUrl: undefined,
+        ...(restriction === "unresolved"
+          ? { purchaseContextUnavailable: true }
+          : { paid_context_ineligible: true }),
+      }),
+    );
+    expect(badge().textContent).not.toContain("12/15");
+    expect(badge().title).not.toContain("12 improvements");
+    expect(host.textContent).not.toContain("Available: 12 · Purchased: 15");
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+
+    if (restriction === "unresolved")
+      await act(async () =>
+        [...host.querySelectorAll("button")]
+          .find((button) => button.textContent === "Check purchase availability")!
+          .click(),
+      );
+    else await act(async () => window.dispatchEvent(new Event("focus")));
+    const pending = restriction === "private while pending";
+    await act(async () =>
+      statuses[2]!.resolve({ ...signedInOffer, pending, paid_context_ineligible: false }),
+    );
+    expect(badge().textContent).not.toContain("12/15");
+    expect(buyButton()?.disabled).toBe(true);
+    if (pending) {
+      expect(limits).toHaveLength(3);
+      await act(async () => vi.advanceTimersByTimeAsync(1500));
+      await act(async () =>
+        statuses[3]!.resolve({ ...signedInOffer, paid_context_ineligible: false }),
+      );
+    }
+    if (restriction !== "unresolved") {
+      expect(limits).toHaveLength(4);
+      await act(async () => limits[2]!.resolve({ rate_limit: paid }));
+      expect(badge().textContent).not.toContain("12/15");
+    }
+    await act(async () =>
+      limits.at(-1)!.resolve({
+        rate_limit: { ...paid, remaining: 8, per_day_remaining: 8 },
+      }),
+    );
+    expect(badge().textContent).toContain("8/15");
+    expect(buyButton()?.disabled).toBe(false);
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+  },
+);
+
+it("preserves a paid balance sampled by a later lookup when Buy's window reply is stale", async () => {
+  const { statuses, limits } = deferEditorReads();
+  await act(async () => root.render(<App viewMode="sidepanel" />));
+  await act(async () => {
+    statuses[0]!.resolve(signedInOffer);
+    limits[0]!.resolve({ rate_limit: paidQuota });
+  });
+  await act(async () => buyButton()!.click());
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  await act(async () =>
+    limits[1]!.resolve({
+      rate_limit: { ...paidQuota, remaining: 8, per_day_remaining: 8 },
+    }),
+  );
+  await act(async () =>
+    statuses[1]!.resolve({
+      ...signedInOffer,
+      purchaseUrl: undefined,
+      purchaseContextUnavailable: true,
+      paid_context_ineligible: true,
+    }),
+  );
+  expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("8/15");
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+});
 
 const checkoutBlocks = [
   {
