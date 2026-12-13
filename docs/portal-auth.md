@@ -937,7 +937,8 @@ offers may close when quota returns; terminal confirmation, dismissal or a
 superseding challenge still close the form.
 
 Installation-only sender contexts carry `paid_context_ineligible` through limits
-and improvement results. The account panel explains that only installation quota
+and Improve replies, including errors and results without quota counters.
+The account panel explains that only installation quota
 is available in that context rather than reporting a package outage or offering
 a package retry. Authentication controls remain available; private/unresolved
 contexts still cannot expose checkout.
@@ -1184,6 +1185,9 @@ Delivery acknowledgment retires the matching recovery key, including any
 pending editor probe that already read it. The hotkey keeps the same input
 locked through insertion and acknowledgment. Paid session and package failures
 show guidance while the captured field and account remain current.
+The hotkey takes its input lock before checking the account. A sign-in prompt
+alone does not require a paid window on the next attempt. That requirement comes
+from an interrupted paid request or its saved operation key.
 
 An unseeded guest hotkey window waits for the first usable limits response,
 including on retry. Restoring a draft leaves the launch offer pending. Editing

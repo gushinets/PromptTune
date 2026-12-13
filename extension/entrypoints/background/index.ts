@@ -842,8 +842,10 @@ export default defineBackground(() => {
         pendingRequests.set(requestKey, controller);
         const authEpoch = msg.payload.account_epoch ?? "";
         pendingRequestEpochs.set(requestKey, authEpoch);
+        let contextIneligible: boolean | undefined;
         try {
           const allowPaid = await allowsPaidWork(sender, msg.source_window_id);
+          if (BACKEND_MODE === "fastapi") contextIneligible = !allowPaid;
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
           if ((recoveryKey || requirePaidContext) && (!allowPaid || BACKEND_MODE !== "fastapi"))
@@ -973,7 +975,13 @@ export default defineBackground(() => {
               result.latency_ms = Date.now() - startedAt;
             }
 
-            return { type: "IMPROVE_RESULT", payload: result };
+            return {
+              type: "IMPROVE_RESULT",
+              payload: result,
+              ...(!result.rate_limit && contextIneligible !== undefined
+                ? { paid_context_ineligible: contextIneligible }
+                : {}),
+            };
           } catch (error: unknown) {
             if ((await canTrackAnalytics()) && error instanceof ApiError) {
               try {
@@ -1023,9 +1031,16 @@ export default defineBackground(() => {
             }
           }
           const response = serializeBackgroundError(error);
-          return error instanceof ApiError && error.status === 429 && authEpoch !== undefined
-            ? { ...response, account_epoch: authEpoch }
-            : response;
+          if (response.error.kind === "aborted") return response;
+          return {
+            ...response,
+            ...(contextIneligible === undefined
+              ? {}
+              : { paid_context_ineligible: contextIneligible }),
+            ...(error instanceof ApiError && error.status === 429
+              ? { account_epoch: authEpoch }
+              : {}),
+          };
         } finally {
           pendingRequests.delete(requestKey);
           pendingRequestEpochs.delete(requestKey);

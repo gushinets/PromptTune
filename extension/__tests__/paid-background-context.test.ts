@@ -132,6 +132,53 @@ it.each(["private", "unresolved", "eligible"])(
   },
 );
 
+it.each(["private", "unresolved", "eligible", "aborted", "changed account"] as const)(
+  "reports window eligibility on failed Improve in %s",
+  async (context) => {
+    vi.spyOn(apiClient, "improve").mockImplementation(async () => {
+      if (context === "aborted") throw new DOMException("Cancelled", "AbortError");
+      if (context === "changed account")
+        vi.mocked(assertAccountEpoch).mockRejectedValueOnce(new Error("Account changed"));
+      throw new ApiError(503, "Unavailable");
+    });
+    const response = await handle(
+      {
+        type: "IMPROVE_REQUEST",
+        ...(context === "unresolved" ? {} : { source_window_id: 21 }),
+        payload: { text: "Original", account_epoch: "epoch-a" },
+      },
+      context === "private" ? { tab: { incognito: true } } : sender,
+    );
+    if (context === "aborted" || context === "changed account") {
+      expect(response).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+      expect(response).not.toHaveProperty("paid_context_ineligible");
+    } else {
+      expect(response).toMatchObject({
+        type: "IMPROVE_ERROR",
+        paid_context_ineligible: context !== "eligible",
+        error: { kind: "api", status: 503 },
+      });
+    }
+  },
+);
+
+it("keeps window evidence when a successful installation Improve omits quota", async () => {
+  vi.spyOn(apiClient, "improve").mockResolvedValue({
+    request_id: "improved",
+    improved_text: "Result",
+  });
+  await expect(
+    handle(
+      { type: "IMPROVE_REQUEST", payload: { text: "Original", account_epoch: "epoch-a" } },
+      { tab: { incognito: true } },
+    ),
+  ).resolves.toMatchObject({
+    type: "IMPROVE_RESULT",
+    paid_context_ineligible: true,
+    payload: { improved_text: "Result" },
+  });
+});
+
 it("reports missing exact recovery even if a new request would exceed the input limit", async () => {
   const validate = vi.spyOn(apiClient, "validateImproveInput").mockImplementation(() => {
     throw new ApiError(422, "Input length limit changed");

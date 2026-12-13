@@ -459,7 +459,7 @@ it.each([true, false])(
   },
 );
 
-it.each(["validation", "acknowledgment"] as const)(
+it.each(["validation", "acknowledgment", "account lookup started during acknowledgment"] as const)(
   "keeps the paid hotkey locked through result %s",
   async (phase) => {
     const field = document.createElement("textarea");
@@ -478,13 +478,27 @@ it.each(["validation", "acknowledgment"] as const)(
     });
     const heldMessage = phase === "validation" ? "ASSERT_ACCOUNT_EPOCH" : "ACK_PAID_RESULT";
     let held = false;
+    let ackReleased = false;
+    let accountChecks = 0;
+    let finishSecondLookup: ((value: unknown) => void) | undefined;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
       const msg = raw as Message;
       if (msg.type === heldMessage && !held) {
         held = true;
         return gate;
       }
-      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type === "GET_ACCOUNT_EPOCH") {
+        accountChecks++;
+        if (
+          phase === "account lookup started during acknowledgment" &&
+          accountChecks === 2 &&
+          !ackReleased
+        )
+          return new Promise((resolve) => {
+            finishSecondLookup = resolve;
+          });
+        return { account_epoch: "" };
+      }
       if (msg.type === "IMPROVE_REQUEST") {
         keys.push(msg.payload.paid_recovery_key);
         return { request_id: "paid-op", improved_text: "Improved", paid_receipt: receipt };
@@ -495,18 +509,102 @@ it.each(["validation", "acknowledgment"] as const)(
     const first = hotkey();
     try {
       await vi.waitFor(() => expect(held).toBe(true));
-      if (phase === "acknowledgment") field.value = "Original";
-      await hotkey();
+      if (phase !== "validation") field.value = "Original";
+      const duplicate = hotkey();
+      if (phase === "account lookup started during acknowledgment") {
+        ackReleased = true;
+        finish({ ok: true });
+        await first;
+        finishSecondLookup?.({ account_epoch: "" });
+      }
+      await duplicate;
       expect(keys).toEqual([undefined]);
     } finally {
       finish({ ok: true });
       await first;
     }
+    expect(accountChecks).toBe(1);
     field.value = "Original";
     await hotkey();
     expect(keys).toEqual([undefined, undefined]);
   },
 );
+
+it.each(["installation", "paid access", "paid operation"] as const)(
+  "keeps session guidance separate from the $source hotkey retry scope",
+  async (source) => {
+    const field = document.createElement("textarea");
+    field.id = "prompt-textarea";
+    field.value = "Original";
+    document.body.append(field);
+    const show = vi.fn();
+    vi.stubGlobal("alert", show);
+    const attempts: Extract<Message, { type: "IMPROVE_REQUEST" }>["payload"][] = [];
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const msg = raw as Message;
+      if (msg.type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (msg.type !== "IMPROVE_REQUEST") return { ok: true };
+      attempts.push(msg.payload);
+      if (attempts.length === 1)
+        return {
+          type: "IMPROVE_ERROR",
+          paid_context_ineligible: source === "installation",
+          ...(source === "paid access" ? { paid_context_required: true } : {}),
+          ...(source === "paid operation" ? { paid_recovery_key: "saved-key" } : {}),
+          error: {
+            kind: "api",
+            status: 401,
+            detail: "Session rejected",
+            package_recheck_required: true,
+          },
+        };
+      if (source === "installation" && msg.payload.paid_context_required)
+        return {
+          type: "IMPROVE_ERROR",
+          error: {
+            kind: "api",
+            status: 409,
+            code: "paid_recovery_window_unavailable",
+            detail: "Private window",
+          },
+        };
+      return { request_id: "improved", improved_text: "Recovered result" };
+    });
+    const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+    await hotkey();
+    expect(show).toHaveBeenCalledExactlyOnceWith(paidHotkeyMessages.en.sessionRejected);
+    expect(field.value).toBe("Original");
+    await hotkey();
+    expect(attempts.at(-1)?.paid_context_required).toBe(
+      source === "paid access" ? true : undefined,
+    );
+    expect(attempts.at(-1)?.paid_recovery_key).toBe(
+      source === "paid operation" ? "saved-key" : undefined,
+    );
+    expect(field.value).toBe("Recovered result");
+  },
+);
+
+it("releases a hotkey after its account check rejects", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "Original";
+  document.body.append(field);
+  const send = vi.mocked(browser.runtime.sendMessage);
+  send
+    .mockRejectedValueOnce(new Error("Account check unavailable"))
+    .mockImplementation(async (raw) => {
+      const { type } = raw as Message;
+      if (type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+      if (type === "IMPROVE_REQUEST")
+        return { request_id: "improved", improved_text: "Recovered result" };
+      return { ok: true };
+    });
+  const hotkey = () => handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  await expect(hotkey()).rejects.toThrow("Account check unavailable");
+  await hotkey();
+  expect(field.value).toBe("Recovered result");
+});
 
 it.each([401, 503])(
   "explains marked paid hotkey HTTP %s and scopes it to the original input",

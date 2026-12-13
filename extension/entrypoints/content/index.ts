@@ -144,19 +144,20 @@ export default defineContentScript({
           if (!text.trim()) return;
           const goal = detectAiGoalFromHostname(location.hostname);
           const input = JSON.stringify([submittedEpoch, text.trim(), goal]);
-          const account = (await browser.runtime.sendMessage({
-            type: "GET_ACCOUNT_EPOCH",
-            account_epoch: submittedEpoch,
-          })) as { account_epoch?: string } | undefined;
-          throwIfBackgroundFailed(account);
-          if (account?.account_epoch !== submittedEpoch)
-            throw new Error("Account state unavailable");
-          if (!canInsertIntoField(field) || activeInputs.has(input)) return;
-
-          const paidRetry = paidRecovery.get(input);
-          const recoveryKey = paidRetry?.key;
+          if (activeInputs.has(input)) return;
           activeInputs.add(input);
           try {
+            const account = (await browser.runtime.sendMessage({
+              type: "GET_ACCOUNT_EPOCH",
+              account_epoch: submittedEpoch,
+            })) as { account_epoch?: string } | undefined;
+            throwIfBackgroundFailed(account);
+            if (account?.account_epoch !== submittedEpoch)
+              throw new Error("Account state unavailable");
+            if (!canInsertIntoField(field)) return;
+
+            const paidRetry = paidRecovery.get(input);
+            const recoveryKey = paidRetry?.key;
             let response: unknown;
             try {
               response = await browser.runtime.sendMessage({
@@ -186,13 +187,7 @@ export default defineContentScript({
               const terminal = code === "paid_operation_terminal";
               if (terminal || code === "paid_admission_refused") {
                 paidRecovery.delete(input);
-              } else if (
-                retryKey ||
-                paidRetry ||
-                requiresPaidContext(error) ||
-                rejectedSession ||
-                unavailablePackage
-              ) {
+              } else if (retryKey || paidRetry || requiresPaidContext(error)) {
                 paidRecovery.set(input, { key: retryKey });
               }
               const recoveryMessage = terminal

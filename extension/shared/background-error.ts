@@ -114,3 +114,17 @@ export function backgroundAccountEpoch(response: unknown): string | undefined {
   if (!response || typeof response !== "object" || !("account_epoch" in response)) return;
   return typeof response.account_epoch === "string" ? response.account_epoch : undefined;
 }
+
+export function backgroundPaidContextIneligible(response: unknown): boolean | undefined {
+  if (
+    response &&
+    typeof response === "object" &&
+    "type" in response &&
+    (response.type === "IMPROVE_ERROR" ||
+      response.type === "LIMITS_ERROR" ||
+      response.type === "IMPROVE_RESULT") &&
+    "paid_context_ineligible" in response &&
+    typeof response.paid_context_ineligible === "boolean"
+  )
+    return response.paid_context_ineligible;
+}

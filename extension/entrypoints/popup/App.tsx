@@ -43,7 +43,7 @@ import {
   requiresPaidContext,
 } from "@shared/api-error";
 import { assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
-import { throwIfBackgroundFailed } from "@shared/background-error";
+import { backgroundPaidContextIneligible, throwIfBackgroundFailed } from "@shared/background-error";
 import {
   canOfferInstallationEmailBonus,
   describeUnexpectedBackgroundResponse,
@@ -806,15 +806,7 @@ function OptimizerApp({
           },
         );
         if (!currentRead()) return null;
-        if (
-          reply &&
-          typeof reply === "object" &&
-          "type" in reply &&
-          reply.type === "LIMITS_ERROR" &&
-          "paid_context_ineligible" in reply &&
-          typeof reply.paid_context_ineligible === "boolean"
-        )
-          failedLookupContext = reply.paid_context_ineligible;
+        failedLookupContext = backgroundPaidContextIneligible(reply);
         const info = extractRateLimitResponse(reply);
         if (!info) throw new Error(t.tooltipUnavailable);
         return info;
@@ -2049,6 +2041,7 @@ function OptimizerApp({
         },
       );
       if (activeRequestRef.current !== requestKey) return;
+      observePaidContext(submittedPaidContext, backgroundPaidContextIneligible(response));
       throwIfBackgroundFailed(response);
       const result = extractImproveResponse(response);
 

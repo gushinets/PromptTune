@@ -397,6 +397,81 @@ it.each(
   },
 );
 
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["earlier paid reply", "later paid reply", "result without quota"] as const).map((timing) => ({
+      viewMode,
+      timing,
+    })),
+  ),
+)(
+  "applies Improve window evidence in dispatch order in $viewMode ($timing)",
+  async ({ viewMode, timing }) => {
+    let firstRead = true;
+    const reads: ((value: unknown) => void)[] = [];
+    let finishImprove!: (value: unknown) => void;
+    const contextualPaid = { rate_limit: { ...paid, paid_context_ineligible: false } };
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+      const { type } = raw as { type: string };
+      if (type === "AUTH_STATUS") return signedIn;
+      if (type === "GET_LIMITS") {
+        if (firstRead) {
+          firstRead = false;
+          return contextualPaid;
+        }
+        return new Promise((resolve) => {
+          reads.push(resolve);
+        });
+      }
+      if (type === "IMPROVE_REQUEST")
+        return new Promise((resolve) => {
+          finishImprove = resolve;
+        });
+      return { ok: true };
+    });
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    const refresh = () => act(async () => window.dispatchEvent(new Event("focus")));
+    const later = timing === "later paid reply";
+    if (!later) await refresh();
+    await submitImprove();
+    if (later) {
+      await refresh();
+      await act(async () => reads[0]!(contextualPaid));
+    }
+    await act(async () =>
+      finishImprove(
+        timing === "result without quota"
+          ? {
+              type: "IMPROVE_RESULT",
+              paid_context_ineligible: true,
+              payload: { request_id: "result", improved_text: "Delivered" },
+            }
+          : {
+              type: "IMPROVE_ERROR",
+              paid_context_ineligible: true,
+              error: { kind: "api", status: 503, detail: "Installation failed" },
+            },
+      ),
+    );
+    if (!later) await act(async () => reads[0]!(contextualPaid));
+    expect(badge()?.includes("12/15")).toBe(later);
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(!later);
+    expect(
+      host
+        .querySelector(".package-status")
+        ?.textContent?.includes("Only installation quota is available"),
+    ).toBe(!later);
+    if (timing === "result without quota")
+      expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe(
+        "Delivered",
+      );
+    else
+      expect(host.querySelector(".error-toast")?.textContent).toContain(
+        "service is temporarily unavailable",
+      );
+  },
+);
+
 it.each(["text", "mode", "chosen goal"] as const)(
   "does not retry the previous Improve after changing its %s",
   async (changed) => {
