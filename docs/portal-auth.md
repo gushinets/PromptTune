@@ -1111,6 +1111,11 @@ accepted account or window check that blocks the purchase ends the current click
 An accepted installation-only window response cancels checkout before tab
 creation is requested, including while the account check is pending. Recovery
 restores the Buy button and requires a fresh click to open checkout.
+An accepted package lookup failure or disabled package check also cancels that
+click, even if a recovery response arrives before the editor renders the
+failure. A lookup starting while account validation is pending does not by
+itself cancel the click. Failure to load installation counters after confirming
+package absence leaves the package check valid.
 Checkout validation and limits reads are bound to the editor's account epoch.
 A checkout click also belongs to the identity shown when the user clicked.
 

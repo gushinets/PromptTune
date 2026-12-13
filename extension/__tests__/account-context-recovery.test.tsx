@@ -242,6 +242,19 @@ function deferred() {
 }
 const guest = { enabled: true, signedIn: false, pending: false };
 const eligible = { ...quota, paid_context_ineligible: false };
+const packageOutage = {
+  type: "LIMITS_ERROR",
+  paid_context_ineligible: false,
+  error: { kind: "api", status: 503, detail: "Paid limits unavailable" },
+};
+const packageDisabled = {
+  rate_limit: {
+    ...eligible,
+    paid_access_status: "disabled",
+    paid_capability_absent: false,
+  },
+} satisfies { rate_limit: RateLimitInfo };
+const signedInOffer = { ...guest, signedIn: true, userId: "owner", purchaseUrl: url };
 function deferStatuses() {
   const requests: ReturnType<typeof deferred>[] = [];
   vi.mocked(browser.runtime.sendMessage).mockImplementation((raw) => {
@@ -266,26 +279,48 @@ function deferEditorReads() {
   return { statuses, limits };
 }
 
+const checkoutBlocks = [
+  {
+    signal: "window restriction",
+    response: { rate_limit: quota },
+    notice: "Only installation quota is available",
+    retry: "Check purchase availability",
+    accounts: [false, true],
+  },
+  {
+    signal: "package outage",
+    response: packageOutage,
+    notice: "Package data unavailable",
+    retry: "Retry",
+    accounts: [true],
+  },
+  {
+    signal: "disabled package check",
+    response: packageDisabled,
+    notice: "The paid package cannot be checked right now",
+    retry: "Retry",
+    accounts: [true],
+  },
+] as const;
+
 it.each(
   (["popup", "sidepanel"] as const).flatMap((viewMode) =>
-    [false, true].flatMap((signedIn) =>
-      (["focus", "manual check", "one commit"] as const).map((recovery) => ({
-        viewMode,
-        signedIn,
-        recovery,
-      })),
+    checkoutBlocks.flatMap(({ accounts, ...block }) =>
+      accounts.flatMap((signedIn) =>
+        (["focus", "manual check", "one commit"] as const).map((recovery) => ({
+          ...block,
+          viewMode,
+          signedIn,
+          recovery,
+        })),
+      ),
     ),
   ),
 )(
-  "requires a fresh Buy after window access is lost in $viewMode ($recovery, signedIn=$signedIn)",
-  async ({ viewMode, signedIn, recovery }) => {
+  "requires a fresh Buy after $signal in $viewMode ($recovery, signedIn=$signedIn)",
+  async ({ response, notice, retry, viewMode, signedIn, recovery }) => {
     const { statuses, limits } = deferEditorReads();
-    const offer = {
-      ...guest,
-      signedIn,
-      ...(signedIn ? { userId: "owner" } : {}),
-      purchaseUrl: url,
-    };
+    const offer = signedIn ? signedInOffer : { ...guest, purchaseUrl: url };
     await act(async () => root.render(<App viewMode={viewMode} />));
     await act(async () => {
       statuses[0]!.resolve(offer);
@@ -296,32 +331,28 @@ it.each(
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(limits).toHaveLength(2);
 
-    const resolveRecovery = () => {
-      limits[2]!.resolve({ rate_limit: eligible });
-      statuses[2]!.resolve({ ...offer, purchaseUrl: `${url}?recovery=1` });
-    };
     if (recovery === "one commit") {
       await act(async () => {
-        limits[1]!.resolve({ rate_limit: quota });
+        limits[1]!.resolve(response);
         await vi.advanceTimersByTimeAsync(0);
         window.dispatchEvent(new Event("focus"));
         await vi.advanceTimersByTimeAsync(0);
-        resolveRecovery();
+        limits[2]!.resolve({ rate_limit: eligible });
+        statuses[2]!.resolve(offer);
       });
     } else {
-      await act(async () => limits[1]!.resolve({ rate_limit: quota }));
-      expect(host.querySelector(".package-status")?.textContent).toContain(
-        "Only installation quota is available",
-      );
+      await act(async () => limits[1]!.resolve(response));
+      expect(host.querySelector(".package-status")?.textContent).toContain(notice);
       expect(buyButton()?.disabled).toBe(true);
       await act(async () => {
         if (recovery === "focus") window.dispatchEvent(new Event("focus"));
         else
           [...host.querySelectorAll("button")]
-            .find((button) => button.textContent === "Check purchase availability")!
+            .find((button) => button.textContent === retry)!
             .click();
       });
-      await act(async () => resolveRecovery());
+      await act(async () => limits[2]!.resolve({ rate_limit: eligible }));
+      await act(async () => statuses[2]!.resolve(offer));
     }
     await act(async () => statuses[1]!.resolve(offer));
     expect(browser.tabs.create).not.toHaveBeenCalled();
@@ -332,24 +363,95 @@ it.each(
   },
 );
 
-it.each(["popup", "sidepanel"] as const)(
-  "keeps a current Buy when an older lookup reports window loss in %s",
-  async (viewMode) => {
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    checkoutBlocks.map(({ signal, response }) => ({ viewMode, signal, response })),
+  ),
+)(
+  "keeps a current Buy when an older lookup reports $signal in $viewMode",
+  async ({ viewMode, response }) => {
     const { statuses, limits } = deferEditorReads();
-    const offer = { ...guest, signedIn: true, userId: "owner", purchaseUrl: url };
     await act(async () => root.render(<App viewMode={viewMode} />));
     await act(async () => {
-      statuses[0]!.resolve(offer);
+      statuses[0]!.resolve(signedInOffer);
       limits[0]!.resolve({ rate_limit: eligible });
     });
     await act(async () => buyButton()!.click());
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     await act(async () => window.dispatchEvent(new Event("focus")));
     await act(async () => limits[2]!.resolve({ rate_limit: eligible }));
-    await act(async () => limits[1]!.resolve({ rate_limit: quota }));
-    await act(async () => statuses[2]!.resolve(offer));
-    await act(async () => statuses[1]!.resolve(offer));
+    await act(async () => limits[1]!.resolve(response));
+    await act(async () => statuses[2]!.resolve(signedInOffer));
+    await act(async () => statuses[1]!.resolve(signedInOffer));
     expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
+  },
+);
+
+it.each([
+  ["the limits lookup is still pending", undefined],
+  [
+    "only installation counters failed after confirmed package absence",
+    { ...packageOutage, error: { ...packageOutage.error, verified_paid_absence: true } },
+  ],
+] as const)("keeps a current Buy when %s", async (_, response) => {
+  const { statuses, limits } = deferEditorReads();
+  await act(async () => root.render(<App viewMode="popup" />));
+  await act(async () => {
+    statuses[0]!.resolve(signedInOffer);
+    limits[0]!.resolve({ rate_limit: eligible });
+  });
+  await act(async () => buyButton()!.click());
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  await act(async () => limits[1]!.resolve(response ?? { rate_limit: eligible }));
+  await act(async () => statuses[1]!.resolve(signedInOffer));
+  expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
+});
+
+it.each(["current", "superseded"] as const)(
+  "handles a %s disabled package check bundled with an installation Improve",
+  async (observation) => {
+    const { statuses, limits } = deferEditorReads();
+    const result = deferred();
+    const send = vi.mocked(browser.runtime.sendMessage);
+    const read = send.getMockImplementation()!;
+    send.mockImplementation((raw) =>
+      (raw as { type: string }).type === "IMPROVE_REQUEST" ? result.promise : read(raw),
+    );
+    await act(async () => root.render(<App viewMode="sidepanel" />));
+    await act(async () => {
+      statuses[0]!.resolve(signedInOffer);
+      limits[0]!.resolve({ rate_limit: eligible });
+    });
+    await act(async () => {
+      const field = host.querySelector<HTMLTextAreaElement>(".original-textarea")!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        field,
+        "Improve while checkout is being checked",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => buyButton()!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
+    expect(
+      send.mock.calls.some(([raw]) => (raw as { type: string }).type === "IMPROVE_REQUEST"),
+    ).toBe(true);
+    if (observation === "superseded") {
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      await act(async () => limits[1]!.resolve({ rate_limit: eligible }));
+    }
+    await act(async () =>
+      result.resolve({
+        request_id: "installation-result",
+        improved_text: "Delivered",
+        ...packageDisabled,
+      }),
+    );
+    expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe("Delivered");
+    await act(async () => limits.at(-1)!.resolve({ rate_limit: eligible }));
+    await act(async () => statuses[1]!.resolve(signedInOffer));
+    expect(browser.tabs.create).toHaveBeenCalledTimes(observation === "current" ? 0 : 1);
+    expect(buyButton()?.disabled).toBe(false);
   },
 );
 
@@ -372,6 +474,22 @@ it("keeps Buy disabled through window recovery while the requested tab opens", a
   await act(async () => opening.resolve({}));
   expect(buyButton()?.disabled).toBe(false);
   expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
+});
+
+it.each([
+  ["outage", { quota: eligible, quotaUnavailable: true }],
+  ["disabled check", { quota: packageDisabled.rate_limit }],
+] as const)("retires Buy when the account control observes a package %s", async (_, blocked) => {
+  const requests = deferStatuses();
+  await act(async () => root.render(<AccountControl quota={eligible} />));
+  await act(async () => requests[0]!.resolve(signedInOffer));
+  await act(async () => buyButton()!.click());
+  await act(async () => root.render(<AccountControl {...blocked} />));
+  expect(buyButton()?.disabled).toBe(true);
+  await act(async () => root.render(<AccountControl quota={eligible} />));
+  await act(async () => requests[1]!.resolve(signedInOffer));
+  expect(browser.tabs.create).not.toHaveBeenCalled();
+  expect(buyButton()?.disabled).toBe(false);
 });
 
 it.each([

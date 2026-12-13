@@ -442,6 +442,8 @@ function OptimizerApp({
     if (activeQuotaLookup.current?.mode !== "installation") quotaMutationVersion.current++;
     quotaStateRevision.current++;
     packageObservationRevision.current++;
+    // Recovery may commit before this outage is rendered.
+    accountControl.current?.cancelPendingPurchase();
     setPackageLookup("unavailable");
   }, []);
   const [libraryCount, setLibraryCount] = useState(0);
@@ -712,6 +714,8 @@ function OptimizerApp({
               (independent ? undefined : info.paid_capability_absent)),
         };
       }
+      if ((!installationOnly && info.paid_access_status === "disabled") || observedDisabledAccess)
+        accountControl.current?.cancelPendingPurchase();
       if (source !== "lookup" && source !== "installation-lookup") quotaMutationVersion.current++;
       quotaStateRevision.current++;
       if (!installationOnly) packageObservationRevision.current++;

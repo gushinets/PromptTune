@@ -210,7 +210,6 @@ export function AccountControl({
     // quota during a lookup does not prove eligibility or consume the transition.
     if (typeof ineligible !== "boolean") return;
     contextObservation.current = { epoch, ineligible };
-    if (ineligible) cancelPendingPurchase();
     if (
       previous.ineligible === true &&
       !ineligible &&
@@ -219,7 +218,7 @@ export function AccountControl({
       !import.meta.env.FIREFOX
     )
       void refresh().catch(() => undefined);
-  }, [paidContextIneligible, epoch, refresh, status?.purchaseUrl, cancelPendingPurchase]);
+  }, [paidContextIneligible, epoch, refresh, status?.purchaseUrl]);
   useEffect(() => {
     if (!status?.pending) return;
     let canceled = false;
@@ -274,6 +273,7 @@ export function AccountControl({
   };
   const contextIneligible = paidContextIneligible === true;
   const packageCheckDisabled = !verifiedPackageAbsence && quota?.paid_access_status === "disabled";
+  const purchaseBlocked = contextIneligible || quotaUnavailable || packageCheckDisabled;
   const checkoutUrl = getCheckoutUrl(status);
   const canRetryContext = contextIneligible && !!checkoutUrl && !!onRetryQuota;
   const packageUnavailable =
@@ -284,12 +284,10 @@ export function AccountControl({
       quota?.paid_capability_absent !== true);
   const canPurchase =
     !!checkoutUrl &&
-    !contextIneligible &&
+    !purchaseBlocked &&
     !disabled &&
     !busy &&
-    !quotaUnavailable &&
-    (!status?.signedIn || !packageUnavailable) &&
-    !packageCheckDisabled;
+    (!status?.signedIn || !packageUnavailable);
   const purchase = () => {
     if (!canPurchase || purchaseIntent.current) return;
     purchaseIntent.current = { opening: false, userId: status?.userId };
@@ -300,6 +298,10 @@ export function AccountControl({
     void refresh().catch(() => undefined);
   };
   useEffect(() => {
+    if (purchaseBlocked) {
+      cancelPendingPurchase();
+      return;
+    }
     if (
       !purchaseValidation ||
       !mounted.current ||
@@ -324,7 +326,7 @@ export function AccountControl({
       .finally(() => {
         if (mounted.current && purchaseIntent.current === intent) clearPurchase();
       });
-  }, [purchaseValidation, canPurchase, clearPurchase]);
+  }, [purchaseBlocked, purchaseValidation, canPurchase, cancelPendingPurchase, clearPurchase]);
   const showPackage = (status?.signedIn || (visible && contextIneligible)) && !unavailable && !busy;
   return (
     <div className={visible ? "account-control" : undefined}>
