@@ -1108,6 +1108,9 @@ editor offers a manual status check and makes bounded automatic retries.
 An explicitly private window does not trigger those retries. A successful
 window recovery refreshes limits to replace stale context observations. Any
 accepted account or window check that blocks the purchase ends the current click.
+An accepted installation-only window response cancels checkout before tab
+creation is requested, including while the account check is pending. Recovery
+restores the Buy button and requires a fresh click to open checkout.
 Checkout validation and limits reads are bound to the editor's account epoch.
 A checkout click also belongs to the identity shown when the user clicked.
 

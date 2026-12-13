@@ -253,6 +253,127 @@ function deferStatuses() {
   return requests;
 }
 
+function deferEditorReads() {
+  const statuses: ReturnType<typeof deferred>[] = [];
+  const limits: ReturnType<typeof deferred>[] = [];
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type } = raw as { type: string };
+    if (type !== "GET_LIMITS" && type !== "AUTH_STATUS") return { ok: true };
+    const next = deferred();
+    (type === "GET_LIMITS" ? limits : statuses).push(next);
+    return next.promise;
+  });
+  return { statuses, limits };
+}
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [false, true].flatMap((signedIn) =>
+      (["focus", "manual check", "one commit"] as const).map((recovery) => ({
+        viewMode,
+        signedIn,
+        recovery,
+      })),
+    ),
+  ),
+)(
+  "requires a fresh Buy after window access is lost in $viewMode ($recovery, signedIn=$signedIn)",
+  async ({ viewMode, signedIn, recovery }) => {
+    const { statuses, limits } = deferEditorReads();
+    const offer = {
+      ...guest,
+      signedIn,
+      ...(signedIn ? { userId: "owner" } : {}),
+      purchaseUrl: url,
+    };
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      statuses[0]!.resolve(offer);
+      limits[0]!.resolve({ rate_limit: eligible });
+    });
+    await act(async () => buyButton()!.click());
+    expect(statuses).toHaveLength(2);
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(limits).toHaveLength(2);
+
+    const resolveRecovery = () => {
+      limits[2]!.resolve({ rate_limit: eligible });
+      statuses[2]!.resolve({ ...offer, purchaseUrl: `${url}?recovery=1` });
+    };
+    if (recovery === "one commit") {
+      await act(async () => {
+        limits[1]!.resolve({ rate_limit: quota });
+        await vi.advanceTimersByTimeAsync(0);
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(0);
+        resolveRecovery();
+      });
+    } else {
+      await act(async () => limits[1]!.resolve({ rate_limit: quota }));
+      expect(host.querySelector(".package-status")?.textContent).toContain(
+        "Only installation quota is available",
+      );
+      expect(buyButton()?.disabled).toBe(true);
+      await act(async () => {
+        if (recovery === "focus") window.dispatchEvent(new Event("focus"));
+        else
+          [...host.querySelectorAll("button")]
+            .find((button) => button.textContent === "Check purchase availability")!
+            .click();
+      });
+      await act(async () => resolveRecovery());
+    }
+    await act(async () => statuses[1]!.resolve(offer));
+    expect(browser.tabs.create).not.toHaveBeenCalled();
+    expect(buyButton()?.disabled).toBe(false);
+    await act(async () => buyButton()!.click());
+    await act(async () => statuses[3]!.resolve({ ...offer, purchaseUrl: `${url}?fresh=1` }));
+    expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: `${url}?fresh=1` });
+  },
+);
+
+it.each(["popup", "sidepanel"] as const)(
+  "keeps a current Buy when an older lookup reports window loss in %s",
+  async (viewMode) => {
+    const { statuses, limits } = deferEditorReads();
+    const offer = { ...guest, signedIn: true, userId: "owner", purchaseUrl: url };
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await act(async () => {
+      statuses[0]!.resolve(offer);
+      limits[0]!.resolve({ rate_limit: eligible });
+    });
+    await act(async () => buyButton()!.click());
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await act(async () => limits[2]!.resolve({ rate_limit: eligible }));
+    await act(async () => limits[1]!.resolve({ rate_limit: quota }));
+    await act(async () => statuses[2]!.resolve(offer));
+    await act(async () => statuses[1]!.resolve(offer));
+    expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
+  },
+);
+
+it("keeps Buy disabled through window recovery while the requested tab opens", async () => {
+  const requests = deferStatuses();
+  const offer = { ...guest, purchaseUrl: url };
+  const opening = deferred();
+  vi.mocked(browser.tabs.create).mockImplementationOnce(
+    () => opening.promise as ReturnType<typeof browser.tabs.create>,
+  );
+  await act(async () => root.render(<AccountControl quota={eligible} />));
+  await act(async () => requests[0]!.resolve(offer));
+  await act(async () => buyButton()!.click());
+  await act(async () => requests[1]!.resolve(offer));
+  expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
+
+  await act(async () => root.render(<AccountControl quota={quota} />));
+  await act(async () => root.render(<AccountControl quota={eligible} />));
+  expect(buyButton()?.disabled).toBe(true);
+  await act(async () => opening.resolve({}));
+  expect(buyButton()?.disabled).toBe(false);
+  expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
+});
+
 it.each([
   ["unresolved window", { ...guest, purchaseContextUnavailable: true }],
   ["status failure", { ok: false }],

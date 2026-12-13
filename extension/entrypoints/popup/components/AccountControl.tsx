@@ -29,6 +29,7 @@ function getCheckoutUrl(status: Status | null): string | undefined {
 }
 
 export interface AccountControlHandle {
+  cancelPendingPurchase: () => void;
   refreshStatus: () => void;
   recheckSession: () => void;
 }
@@ -91,6 +92,9 @@ export function AccountControl({
     purchaseIntent.current = null;
     setOpeningPurchase(false);
   }, []);
+  const cancelPendingPurchase = useCallback(() => {
+    if (purchaseIntent.current?.opening === false) clearPurchase();
+  }, [clearPurchase]);
   const invalidateStatus = useCallback(() => {
     ++statusRequest.current;
     purchaseContextNeedsRecovery.current = false;
@@ -176,7 +180,8 @@ export function AccountControl({
     setStatus((current) => current && { ...current, signedIn: false, sessionUnavailable: true });
     refreshStatus();
   }, [invalidateStatus, refreshStatus]);
-  useImperativeHandle(ref, () => ({ refreshStatus, recheckSession }), [
+  useImperativeHandle(ref, () => ({ cancelPendingPurchase, refreshStatus, recheckSession }), [
+    cancelPendingPurchase,
     refreshStatus,
     recheckSession,
   ]);
@@ -205,6 +210,7 @@ export function AccountControl({
     // quota during a lookup does not prove eligibility or consume the transition.
     if (typeof ineligible !== "boolean") return;
     contextObservation.current = { epoch, ineligible };
+    if (ineligible) cancelPendingPurchase();
     if (
       previous.ineligible === true &&
       !ineligible &&
@@ -213,7 +219,7 @@ export function AccountControl({
       !import.meta.env.FIREFOX
     )
       void refresh().catch(() => undefined);
-  }, [paidContextIneligible, epoch, refresh, status?.purchaseUrl]);
+  }, [paidContextIneligible, epoch, refresh, status?.purchaseUrl, cancelPendingPurchase]);
   useEffect(() => {
     if (!status?.pending) return;
     let canceled = false;

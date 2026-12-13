@@ -399,6 +399,7 @@ function OptimizerApp({
   const [paidContextIneligible, setPaidContextIneligible] = useState(
     initialQuotaSnapshot?.paid_context_ineligible,
   );
+  const accountControl = useRef<AccountControlHandle>(null);
   const paidContextSequence = useRef({
     dispatched: 0,
     accepted: 0,
@@ -408,7 +409,11 @@ function OptimizerApp({
     // Newer window evidence wins even if an earlier request replies first.
     if (typeof ineligible !== "boolean" || request <= paidContextSequence.current.accepted) return;
     paidContextSequence.current.accepted = request;
-    if (ineligible) paidContextSequence.current.restricted = request;
+    if (ineligible) {
+      paidContextSequence.current.restricted = request;
+      // Retire the click even if a later recovery is committed in the same render.
+      accountControl.current?.cancelPendingPurchase();
+    }
     setPaidContextIneligible(ineligible);
   }, []);
   const [pendingQuotaLookup, setPendingQuotaLookup] = useState<LimitsLookupMode | null>(null);
@@ -469,7 +474,6 @@ function OptimizerApp({
   const [quotaInfo, setQuotaInfo] = useState<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const accountQuotaRecoveryNeeded = useRef(false);
-  const accountControl = useRef<AccountControlHandle>(null);
   const accountSessionRevision = useRef(0);
   const handleAccountStatusUnavailable = useCallback((knownAccount: boolean) => {
     accountQuotaRecoveryNeeded.current = true;
