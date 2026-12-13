@@ -422,6 +422,12 @@ function OptimizerApp({
   const quotaStateRevision = useRef(0);
   const paidBalanceObservation = useRef({ request: 0, package: 0 });
   const packageObservationRevision = useRef(0);
+  const packageObservationRequest = useRef(0);
+  const recordPackageObservation = useCallback((request = 0) => {
+    packageObservationRevision.current++;
+    // Independent account invalidation has no limits/Improve dispatch number.
+    packageObservationRequest.current = Math.max(packageObservationRequest.current, request);
+  }, []);
   const hasNewerPaidBalance = useCallback((request: number) => {
     const balance = paidBalanceObservation.current;
     return (
@@ -437,15 +443,18 @@ function OptimizerApp({
   } | null>(null);
   const quotaObservedRequest = useRef(0);
   const quotaMutationVersion = useRef(0);
-  const markPackageLookupUnavailable = useCallback(() => {
-    // Revoke package proof without fencing a request that only reads installation quota.
-    if (activeQuotaLookup.current?.mode !== "installation") quotaMutationVersion.current++;
-    quotaStateRevision.current++;
-    packageObservationRevision.current++;
-    // Recovery may commit before this outage is rendered.
-    accountControl.current?.cancelPendingPurchase();
-    setPackageLookup("unavailable");
-  }, []);
+  const markPackageLookupUnavailable = useCallback(
+    (request: number) => {
+      // Revoke package proof without fencing a request that only reads installation quota.
+      if (activeQuotaLookup.current?.mode !== "installation") quotaMutationVersion.current++;
+      quotaStateRevision.current++;
+      recordPackageObservation(request);
+      // Recovery may commit before this outage is rendered.
+      accountControl.current?.cancelPendingPurchase();
+      setPackageLookup("unavailable");
+    },
+    [recordPackageObservation],
+  );
   const [libraryCount, setLibraryCount] = useState(0);
   const [showTooltip, setShowTooltip] = useState(false);
   const startQuotaLookup = useCallback((mode: LimitsLookupMode, offer?: () => boolean) => {
@@ -477,17 +486,20 @@ function OptimizerApp({
   const quotaSnapshot = useRef<RateLimitInfo | null>(initialQuotaSnapshot ?? null);
   const accountQuotaRecoveryNeeded = useRef(false);
   const accountSessionRevision = useRef(0);
-  const handleAccountStatusUnavailable = useCallback((knownAccount: boolean) => {
-    accountQuotaRecoveryNeeded.current = true;
-    accountSessionRevision.current++;
-    // Fence paid proof without discarding an independent installation read in flight.
-    packageObservationRevision.current++;
-    quotaStateRevision.current++;
-    setPackageLookup("unavailable");
-    const current = quotaSnapshot.current;
-    if (knownAccount || current?.quota_source === "paid" || current?.paid_access_status)
-      setInstallationQuotaAdvisory(true);
-  }, []);
+  const handleAccountStatusUnavailable = useCallback(
+    (knownAccount: boolean) => {
+      accountQuotaRecoveryNeeded.current = true;
+      accountSessionRevision.current++;
+      // Fence paid proof without discarding an independent installation read in flight.
+      recordPackageObservation();
+      quotaStateRevision.current++;
+      setPackageLookup("unavailable");
+      const current = quotaSnapshot.current;
+      if (knownAccount || current?.quota_source === "paid" || current?.paid_access_status)
+        setInstallationQuotaAdvisory(true);
+    },
+    [recordPackageObservation],
+  );
   const recheckAccountStatus = useCallback(() => {
     accountControl.current?.recheckSession();
   }, []);
@@ -668,7 +680,12 @@ function OptimizerApp({
         | "email"
         | "installation-result" = "mutation",
       producingIntent?: EmailSendIntent | null,
-      observation?: { currentPackage?: boolean; newerPaidBalance?: boolean; request?: number },
+      observation?: {
+        currentPackage?: boolean;
+        newerPaidBalance?: boolean;
+        disabledAccess?: boolean;
+        request?: number;
+      },
     ) => {
       // Quota responses cannot settle an unresolved account check. Installation
       // counters remain usable, but paid proof waits for account recovery.
@@ -678,10 +695,7 @@ function OptimizerApp({
         source === "installation-result" &&
         info.quota_source === "installation" &&
         info.paid_capability_absent === true;
-      const observedDisabledAccess =
-        source === "installation-result" &&
-        observation?.currentPackage === true &&
-        info.paid_access_status === "disabled";
+      const observedDisabledAccess = observation?.disabledAccess === true;
       const previous = quotaSnapshot.current;
       const replacesUnavailablePaid =
         previous?.quota_source === "paid" &&
@@ -703,11 +717,15 @@ function OptimizerApp({
         // result can independently observe context without refreshing entitlement.
         // A paid snapshot invalidated by account loss no longer owns the display.
         if (previous?.quota_source === "paid" && !independent) return;
+        const keepReportedAccess =
+          !independent &&
+          (source !== "installation-result" || info.paid_access_status !== "disabled");
         info = {
           ...info,
           paid_access_status: observedDisabledAccess
             ? "disabled"
-            : (previous?.paid_access_status ?? (independent ? undefined : info.paid_access_status)),
+            : (previous?.paid_access_status ??
+              (keepReportedAccess ? info.paid_access_status : undefined)),
           paid_capability_absent: observedDisabledAccess
             ? false
             : (previous?.paid_capability_absent ??
@@ -718,7 +736,8 @@ function OptimizerApp({
         accountControl.current?.cancelPendingPurchase();
       if (source !== "lookup" && source !== "installation-lookup") quotaMutationVersion.current++;
       quotaStateRevision.current++;
-      if (!installationOnly) packageObservationRevision.current++;
+      if (!installationOnly || observedDisabledAccess)
+        recordPackageObservation(observation?.request);
       if (info.quota_source === "paid") {
         paidBalanceObservation.current = {
           request: observation?.request ?? 0,
@@ -771,7 +790,7 @@ function OptimizerApp({
         setShowEmailBonus(true);
       }
     },
-    [t, resolveEmailQuotaError, reconcileEmailForm],
+    [t, resolveEmailQuotaError, reconcileEmailForm, recordPackageObservation],
   );
   const runLimitsLookup = useCallback(
     async function lookupLimits({
@@ -881,7 +900,7 @@ function OptimizerApp({
             setLimitsUnavailable(true);
         } else if (hasVerifiedPaidAbsence(error)) {
           if (!samePackageObservation() || accountQuotaRecoveryNeeded.current) return null;
-          packageObservationRevision.current++;
+          recordPackageObservation(contextRequest);
           quotaStateRevision.current++;
           setPackageLookup("absence-only");
           observeLookupContext(false);
@@ -905,7 +924,7 @@ function OptimizerApp({
             handleAccountStatusUnavailable(true);
           else recheckAccountStatus();
         } else {
-          markPackageLookupUnavailable();
+          markPackageLookupUnavailable(contextRequest);
           if (
             !current ||
             current.quota_source === "paid" ||
@@ -934,6 +953,7 @@ function OptimizerApp({
       startQuotaLookup,
       handleAccountStatusUnavailable,
       markPackageLookupUnavailable,
+      recordPackageObservation,
       recheckAccountStatus,
       t.tooltipUnavailable,
     ],
@@ -2104,6 +2124,11 @@ function OptimizerApp({
           recoverQuota();
         } else if (result.rate_limit) {
           const currentQuota = quotaSnapshot.current;
+          const observedDisabledAccess =
+            quotaSource !== "paid" &&
+            result.rate_limit.paid_access_status === "disabled" &&
+            packageObservationRequest.current <= submittedPaidContext &&
+            !accountQuotaRecoveryNeeded.current;
           const periodOrder = compareInstant(
             result.rate_limit.next_reset_at,
             currentQuota?.next_reset_at,
@@ -2138,6 +2163,7 @@ function OptimizerApp({
             // Keep newer credit, period, spending and challenge observations.
             // Revalidate the bundled debit before reconciling verification, for
             // guests too: their result has no paid-fallback refresh below.
+            if (observedDisabledAccess) markPackageLookupUnavailable(submittedPaidContext);
             revalidatePackageQuota();
           } else if (
             quotaSource === "paid" &&
@@ -2156,6 +2182,8 @@ function OptimizerApp({
             applyQuota(result.rate_limit, true, "installation-result", undefined, {
               currentPackage: packageObservationRevision.current === submittedPackageObservation,
               newerPaidBalance: hasNewerPaidBalance(submittedPaidContext),
+              disabledAccess: observedDisabledAccess,
+              request: submittedPaidContext,
             });
             // Replace fenced reads without inventing failed package authority.
             // Pending gates signed-in checkout; healthy guests remain eligible.
@@ -2215,15 +2243,20 @@ function OptimizerApp({
         (quotaSnapshot.current?.quota_source === "paid" || earlierPaidLookup) &&
         !hasNewerPaidBalance(submittedPaidContext);
       const accountRecheck = requiresAccountRecheck(err);
-      const markedPackageFailure = requiresPackageRecheck(err);
-      const newerPackageObservation =
-        submittedPackageObservation !== undefined &&
-        packageObservationRevision.current !== submittedPackageObservation;
+      const paidRefusal =
+        err instanceof ApiError && err.status === 429 && err.quota_source === "paid";
+      const packageFailure = requiresPackageRecheck(err) || paidRefusal;
+      // Arrival order is insufficient: an earlier read can publish during Improve.
+      const newerPackageObservation = packageObservationRequest.current > submittedPaidContext;
       // The quota preflight handles its own status recovery before it throws.
       if (accountRecheck) {
         if (submitted) recheckAccountStatus();
-      } else if ((markedPackageFailure && !newerPackageObservation) || conflictingPaidAbsence)
-        markPackageLookupUnavailable();
+      } else if (
+        submittedPaidContext &&
+        !accountQuotaRecoveryNeeded.current &&
+        ((packageFailure && !newerPackageObservation) || conflictingPaidAbsence)
+      )
+        markPackageLookupUnavailable(submittedPaidContext);
       const info = mapErrorToToast(err);
       const paidOperationSettled =
         err instanceof ApiError &&
@@ -2242,14 +2275,15 @@ function OptimizerApp({
         !accountRecheck &&
         info.type !== "rate-limit" &&
         (conflictingPaidAbsence ||
-          (markedPackageFailure && newerPackageObservation && !accountQuotaRecoveryNeeded.current))
+          (submittedPaidContext > 0 &&
+            packageFailure &&
+            newerPackageObservation &&
+            !accountQuotaRecoveryNeeded.current))
       )
         // A later accepted observation wins over this older flight's failure.
         // Recheck without discarding its balance; a fresh failure still revokes it.
         recoverQuota();
       if (!accountRecheck && info.type === "rate-limit") {
-        const paidRefusal =
-          err instanceof ApiError && err.status === 429 && err.quota_source === "paid";
         const paidFailure =
           err instanceof ApiError &&
           (err.quota_source === "paid" ||

@@ -1171,6 +1171,11 @@ balance. Installation counters remain available independently.
 When Improve reports that paid access was unavailable and used installation
 quota, a paid balance can take precedence only if requested after Improve. An
 older response cannot hide the installation debit or its email bonus.
+An accepted disabled-access result cancels pending checkout even if the linked
+installation counters are too old to publish. A successful package check
+dispatched after Improve supersedes that result. A paid refusal hides balances
+from checks dispatched before Improve until the editor confirms current quota,
+even when those requests replied during Improve.
 
 An authenticated 401 from paid history or reopening a result also invalidates
 the current account check and cancels pending checkout in that view. It still

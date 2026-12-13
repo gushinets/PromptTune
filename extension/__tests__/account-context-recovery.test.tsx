@@ -408,9 +408,22 @@ it.each([
   expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
 });
 
-it.each(["current", "superseded"] as const)(
-  "handles a %s disabled package check bundled with an installation Improve",
-  async (observation) => {
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (
+      [
+        "none",
+        "earlier paid",
+        "late earlier paid",
+        "stale counters",
+        "later paid",
+        "later absence",
+      ] as const
+    ).map((lookup) => ({ viewMode, lookup })),
+  ),
+)(
+  "orders an Improve result with disabled access against $lookup in $viewMode",
+  async ({ viewMode, lookup }) => {
     const { statuses, limits } = deferEditorReads();
     const result = deferred();
     const send = vi.mocked(browser.runtime.sendMessage);
@@ -418,7 +431,20 @@ it.each(["current", "superseded"] as const)(
     send.mockImplementation((raw) =>
       (raw as { type: string }).type === "IMPROVE_REQUEST" ? result.promise : read(raw),
     );
-    await act(async () => root.render(<App viewMode="sidepanel" />));
+    const paidQuota: RateLimitInfo = {
+      ...eligible,
+      quota_source: "paid",
+      paid_access_status: undefined,
+      paid_capability_absent: false,
+      remaining: 1,
+      total: 15,
+      per_day_remaining: 1,
+      per_day_total: 15,
+    };
+    const earlier =
+      lookup === "earlier paid" || lookup === "late earlier paid" || lookup === "stale counters";
+    const later = lookup === "later paid" || lookup === "later absence";
+    await act(async () => root.render(<App viewMode={viewMode} />));
     await act(async () => {
       statuses[0]!.resolve(signedInOffer);
       limits[0]!.resolve({ rate_limit: eligible });
@@ -432,26 +458,51 @@ it.each(["current", "superseded"] as const)(
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => buyButton()!.click());
+    if (earlier) await act(async () => vi.advanceTimersByTimeAsync(60_000));
     await act(async () => host.querySelector<HTMLButtonElement>(".btn-improve")!.click());
     expect(
       send.mock.calls.some(([raw]) => (raw as { type: string }).type === "IMPROVE_REQUEST"),
     ).toBe(true);
-    if (observation === "superseded") {
-      await act(async () => vi.advanceTimersByTimeAsync(60_000));
-      await act(async () => limits[1]!.resolve({ rate_limit: eligible }));
-    }
+    if (later) await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    if (lookup !== "none" && lookup !== "late earlier paid")
+      await act(async () =>
+        limits[1]!.resolve({
+          rate_limit:
+            lookup === "stale counters"
+              ? {
+                  ...eligible,
+                  remaining: 1,
+                  per_day_remaining: 1,
+                  next_reset_at: "2027-02-01T00:00:00Z",
+                }
+              : lookup === "later absence"
+                ? eligible
+                : paidQuota,
+        }),
+      );
     await act(async () =>
       result.resolve({
         request_id: "installation-result",
         improved_text: "Delivered",
-        ...packageDisabled,
+        rate_limit: { ...packageDisabled.rate_limit, next_reset_at: "2027-01-01T00:00:00Z" },
       }),
     );
     expect(host.querySelector<HTMLTextAreaElement>(".improved-textarea")?.value).toBe("Delivered");
+    if (lookup === "late earlier paid")
+      await act(async () => limits[1]!.resolve({ rate_limit: paidQuota }));
+    if (lookup === "stale counters")
+      expect(host.querySelector(".rate-limit-badge")?.textContent).toContain("1/50");
     await act(async () => limits.at(-1)!.resolve({ rate_limit: eligible }));
     await act(async () => statuses[1]!.resolve(signedInOffer));
-    expect(browser.tabs.create).toHaveBeenCalledTimes(observation === "current" ? 0 : 1);
+    expect(browser.tabs.create).toHaveBeenCalledTimes(later ? 1 : 0);
     expect(buyButton()?.disabled).toBe(false);
+    if (!later) {
+      await act(async () => buyButton()!.click());
+      await act(async () =>
+        statuses[2]!.resolve({ ...signedInOffer, purchaseUrl: `${url}?fresh=1` }),
+      );
+      expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: `${url}?fresh=1` });
+    }
   },
 );
 

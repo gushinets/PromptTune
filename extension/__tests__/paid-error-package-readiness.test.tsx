@@ -277,6 +277,75 @@ it.each(["popup", "sidepanel"] as const)(
   },
 );
 
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    (["earlier reply", "late earlier reply", "later reply"] as const).flatMap((order) =>
+      [429, 503].map((status) => ({ viewMode, order, status })),
+    ),
+  ),
+)(
+  "orders a paid $status refusal against an $order in $viewMode",
+  async ({ viewMode, order, status }) => {
+    const sampledBalance = { ...paid, remaining: 1, per_day_remaining: 1 };
+    const reads: ((value: unknown) => void)[] = [];
+    let queries = 0;
+    let refuseImprove!: (value: unknown) => void;
+    messages(
+      () => {
+        if (++queries === 1) return { rate_limit: paid };
+        return new Promise((resolve) => reads.push(resolve));
+      },
+      () =>
+        new Promise((resolve) => {
+          refuseImprove = resolve;
+        }),
+    );
+    const badge = () => host.querySelector<HTMLButtonElement>(".rate-limit-badge")!;
+    const later = order === "later reply";
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    if (!later) await act(async () => window.dispatchEvent(new Event("focus")));
+    await click("Improve");
+    if (later) await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(reads).toHaveLength(1);
+    if (order !== "late earlier reply") {
+      await act(async () => reads[0]!({ rate_limit: sampledBalance }));
+      expect(badge().textContent).toContain("1/15");
+    }
+    await act(async () =>
+      refuseImprove({
+        type: "IMPROVE_ERROR",
+        error: {
+          kind: "api",
+          status,
+          detail: "Paid admission refused",
+          code: "paid_admission_refused",
+          package_recheck_required: true,
+          ...(status === 429 ? { quota_source: "paid" } : {}),
+        },
+      }),
+    );
+    if (order === "late earlier reply")
+      await act(async () => reads[0]!({ rate_limit: sampledBalance }));
+    if (later) expect(badge().textContent).toContain("1/15");
+    else {
+      expect(badge().textContent).toContain("—");
+      expect(badge().title).toMatch(/unavailable/i);
+      expect(host.textContent).not.toContain("Available: 1 · Purchased: 15");
+      expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    }
+    if (status === 429 || later) {
+      expect(reads).toHaveLength(2);
+      await act(async () =>
+        reads[1]!({
+          rate_limit: { ...sampledBalance, remaining: 0, per_day_remaining: 0, exhausted: true },
+        }),
+      );
+      expect(badge().textContent).toContain("0/15");
+    }
+  },
+);
+
 it.each(["popup", "sidepanel"] as const)(
   "retires a late older paid balance when Improve has verified package absence in %s",
   async (viewMode) => {
