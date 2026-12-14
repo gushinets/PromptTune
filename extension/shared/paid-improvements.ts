@@ -1,5 +1,6 @@
 import browser from "webextension-polyfill";
 import { API_BASE_URL } from "./constants";
+import { sha256 } from "./sha256";
 import {
   ApiError,
   markPaidContextRequired,
@@ -113,11 +114,6 @@ async function credentialsUnlocked(epoch?: string, owner?: string) {
 
 async function credentials(epoch?: string, owner?: string) {
   return withPortalAccountLock(() => credentialsUnlocked(epoch, owner));
-}
-
-async function digest(value: string): Promise<string> {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 const VERIFIED_PAID_ABSENCE = Symbol("verified paid absence");
@@ -284,11 +280,8 @@ async function unavailableRecovery(
     proof.idempotency_key === key &&
     (proof.status === "failed" || proof.status === "cancelled" || proof.status === "expired")
   )
-    return new ApiError(
-      409,
-      `Paid improvement ${proof.status}`,
-      undefined,
-      "paid_operation_terminal",
+    return markPackageRecheckRequired(
+      new ApiError(409, `Paid improvement ${proof.status}`, undefined, "paid_operation_terminal"),
     );
   return new PaidRecoveryError("paid_recovery_missing");
 }
@@ -313,7 +306,7 @@ type LogicalInput = Pick<ImproveRequest, "text" | "audience_mode" | "goal">;
 async function journalKey(owner: string, req: LogicalInput): Promise<string> {
   try {
     const input = JSON.stringify([req.text, req.audience_mode ?? "ai", req.goal ?? "general"]);
-    return `paid_operation_${await digest(owner)}_${await digest(input)}`;
+    return `paid_operation_${await sha256(owner)}_${await sha256(input)}`;
   } catch (error) {
     throw markPackageRecheckRequired(error);
   }
@@ -766,7 +759,7 @@ export const paidImprovements = {
   async acknowledge(receipt: PaidReceipt, epoch: string): Promise<void> {
     const auth = await credentials(epoch);
     if (!auth) throw new ApiError(401, "Sign in required");
-    const prefix = `paid_operation_${await digest(auth.owner)}_`;
+    const prefix = `paid_operation_${await sha256(auth.owner)}_`;
     if (
       !receipt ||
       !receipt.idempotency_key ||
@@ -889,7 +882,7 @@ export const paidImprovements = {
         .map((operation) => [operation.idempotency_key, operation]),
     );
     if (terminal.size) {
-      const prefix = `paid_operation_${await digest(auth.owner)}_`;
+      const prefix = `paid_operation_${await sha256(auth.owner)}_`;
       await withPortalAccountLock(async () => {
         await credentialsUnlocked(epoch, auth.owner);
         const journals = await browser.storage.local.get(null);

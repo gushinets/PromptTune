@@ -31,7 +31,6 @@ const cases = [
   { name: "entitlement HTTP", status: 503, required: true },
   { name: "entitlement transport", status: 0, required: true },
   { name: "invalid entitlement", status: 502, required: true },
-  { name: "terminal paid operation", status: 409, code: "paid_operation_terminal", required: true },
   { name: "paid admission refusal", status: 503, code: "paid_admission_refused", required: true },
   { name: "disabled fallback execution", status: 503, required: true },
   { name: "paid provider error", status: 503, required: true },
@@ -172,6 +171,91 @@ it.each(
       expect(host.textContent).toContain(
         value.paidSnapshot ? "Available: 12 · Purchased: 15" : "No purchased package",
       );
+  },
+);
+
+it.each(
+  (["popup", "sidepanel"] as const).flatMap((viewMode) =>
+    [
+      { marked: false, intervening: false },
+      { marked: true, intervening: false },
+      { marked: true, intervening: true },
+    ].map((scenario) => ({ viewMode, ...scenario })),
+  ),
+)(
+  "refreshes released paid capacity after exact recovery in $viewMode (marked=$marked, intervening=$intervening)",
+  async ({ viewMode, marked, intervening }) => {
+    let quotaReads = 0;
+    let attempts = 0;
+    let finishRefresh!: (value: unknown) => void;
+    let finishRecovery!: (value: unknown) => void;
+    const readsBeforeTerminal = intervening ? 2 : 1;
+    messages(
+      () =>
+        ++quotaReads <= readsBeforeTerminal
+          ? {
+              rate_limit: {
+                ...paid,
+                remaining: 0,
+                per_day_remaining: 0,
+                pending_improvements: 1,
+              },
+            }
+          : new Promise((resolve) => {
+              finishRefresh = resolve;
+            }),
+      () => {
+        if (++attempts === 1)
+          return {
+            ...failure({ name: "network", status: 0, required: false }),
+            paid_recovery_key: "expired-key",
+          };
+        if (attempts === 3) return { request_id: "new", improved_text: "New improvement" };
+        return new Promise((resolve) => {
+          finishRecovery = resolve;
+        });
+      },
+    );
+    await act(async () => root.render(<App viewMode={viewMode} />));
+    await input();
+    await click("Improve");
+    expect(host.textContent).toContain("Available: 0");
+    await act(async () => host.querySelector<HTMLButtonElement>(".error-toast-retry")!.click());
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "IMPROVE_REQUEST",
+        payload: expect.objectContaining({ paid_recovery_key: "expired-key" }),
+      }),
+    );
+    if (intervening) await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(quotaReads).toBe(readsBeforeTerminal);
+    await act(async () =>
+      finishRecovery(
+        failure({
+          name: "terminal",
+          status: 409,
+          code: "paid_operation_terminal",
+          required: marked,
+        }),
+      ),
+    );
+    expect(host.querySelector(".error-toast")?.textContent).toContain("ended without a result");
+    expect(host.textContent).not.toContain("Available: 0");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(true);
+    expect(quotaReads).toBe(readsBeforeTerminal + 1);
+    await act(async () =>
+      finishRefresh({ rate_limit: { ...paid, remaining: 1, per_day_remaining: 1 } }),
+    );
+    expect(host.textContent).toContain("Available: 1 · Purchased: 15");
+    expect(button("Buy Prompt Optimizer package").disabled).toBe(false);
+    expect(button("Improve").disabled).toBe(false);
+    await click("Improve");
+    const requests = vi
+      .mocked(browser.runtime.sendMessage)
+      .mock.calls.map(([message]) => message as { type: string; payload?: object })
+      .filter(({ type }) => type === "IMPROVE_REQUEST");
+    expect(requests).toHaveLength(3);
+    expect(requests[2]?.payload).not.toHaveProperty("paid_recovery_key");
   },
 );
 

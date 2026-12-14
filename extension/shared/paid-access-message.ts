@@ -15,10 +15,15 @@ export const paidHotkeyMessages = {
   en: {
     sessionRejected: "Your Portal session has expired. Sign in again in PromptTune.",
     packageUnavailable: "The paid package is unavailable right now. Try again later.",
+    serviceUnavailable:
+      "The service is temporarily unavailable. Please try again in a few minutes.",
+    networkFailure: "Check your internet and try again.",
   },
   ru: {
     sessionRejected: "Сессия Портала истекла. Войдите снова в расширении PromptTune.",
     packageUnavailable: "Сейчас не удалось проверить платный пакет. Повторите попытку позже.",
+    serviceUnavailable: "Сервис временно недоступен. Попробуйте снова через несколько минут.",
+    networkFailure: "Проверьте интернет-соединение и попробуйте снова.",
   },
 };
 

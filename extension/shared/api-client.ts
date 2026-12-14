@@ -3,6 +3,7 @@ import { paidImprovements } from "./paid-improvements";
 import {
   ApiError,
   markPackageRecheckRequired,
+  markInstallationRequest,
   markVerifiedPaidAbsence,
   PaidRecoveryError,
 } from "./api-error";
@@ -57,12 +58,16 @@ async function post<TReq, TRes>(
 ): Promise<TRes> {
   const authHeaders =
     path === "/v1/improve" || path === "/v1/prompts" ? await portalHeaders(expectedEpoch) : {};
+  const installationRequest = path === "/v1/improve";
+  const propagate = (error: unknown): never => {
+    throw installationRequest ? markInstallationRequest(error) : error;
+  };
   const res = await fetch(`${API_BASE_URL}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify(body),
     ...(signal ? { signal } : {}),
-  });
+  }).catch(propagate);
 
   if (!res.ok) {
     const rawDetail = await res.text().catch(() => res.statusText);
@@ -71,7 +76,7 @@ async function post<TReq, TRes>(
       extractErrorDetail(rawDetail, res.statusText),
       undefined,
       undefined,
-      path === "/v1/improve" ? "installation" : undefined,
+      installationRequest ? "installation" : undefined,
     );
     if (res.status === 401 && typeof authHeaders.Authorization === "string") {
       await assertPortalAuthorizationCurrent(authHeaders.Authorization, expectedEpoch);
@@ -80,7 +85,7 @@ async function post<TReq, TRes>(
     throw error;
   }
 
-  return res.json();
+  return res.json().catch(propagate);
 }
 
 async function get<TRes>(

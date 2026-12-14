@@ -9,7 +9,15 @@ import {
   markPackageRecheckRequired,
   hasVerifiedPaidAbsence,
   markVerifiedPaidAbsence,
+  getRequestQuotaSource,
+  markInstallationRequest,
 } from "./api-error";
+
+type FailureMetadata = {
+  package_recheck_required?: true;
+  verified_paid_absence?: true;
+  request_quota_source?: "installation";
+};
 
 export type BackgroundErrorResponse = {
   account_epoch?: string;
@@ -18,24 +26,20 @@ export type BackgroundErrorResponse = {
   paid_context_required?: true;
   type: "IMPROVE_ERROR" | "LIMITS_ERROR";
   error:
-    | {
+    | (FailureMetadata & {
         kind: "api";
         status: number;
         detail: string;
         quota_source?: "paid";
         code?: string;
-        package_recheck_required?: true;
-        verified_paid_absence?: true;
-      }
+      })
     | { kind: "aborted" }
     | { kind: "session-replaced" }
-    | {
+    | (FailureMetadata & {
         kind: "error";
         name: string;
         message: string;
-        package_recheck_required?: true;
-        verified_paid_absence?: true;
-      };
+      });
 };
 
 /** Return plain data: runtime messaging does not preserve custom Error fields. */
@@ -50,14 +54,19 @@ export function serializeBackgroundError(
   };
   if (error instanceof PortalSessionReplacedError)
     return { type, ...recovery, error: { kind: "session-replaced" } };
+  const quotaSource = getRequestQuotaSource(error);
+  const metadata: FailureMetadata = {
+    ...(requiresPackageRecheck(error) ? { package_recheck_required: true } : {}),
+    ...(hasVerifiedPaidAbsence(error) ? { verified_paid_absence: true } : {}),
+    ...(quotaSource ? { request_quota_source: quotaSource } : {}),
+  };
   if (error instanceof ApiError) {
     return {
       type,
       ...recovery,
       error: {
         kind: "api",
-        ...(requiresPackageRecheck(error) ? { package_recheck_required: true } : {}),
-        ...(hasVerifiedPaidAbsence(error) ? { verified_paid_absence: true } : {}),
+        ...metadata,
         status: error.status,
         detail: error.detail,
         ...(error.quota_source ? { quota_source: error.quota_source } : {}),
@@ -73,8 +82,7 @@ export function serializeBackgroundError(
     ...recovery,
     error: {
       kind: "error",
-      ...(requiresPackageRecheck(error) ? { package_recheck_required: true } : {}),
-      ...(hasVerifiedPaidAbsence(error) ? { verified_paid_absence: true } : {}),
+      ...metadata,
       name: error instanceof Error ? error.name : "Error",
       message: error instanceof Error ? error.message : String(error),
     },
@@ -95,16 +103,22 @@ export function throwIfBackgroundFailed(response: unknown): void {
     if (paid_context_required === true) markPaidContextRequired(restored);
     return markPaidRecovery(restored, key);
   };
-  if (error.kind === "api") {
-    const restored = new ApiError(error.status, error.detail, error.quota_source, error.code);
-    restorePaidRetry(restored);
-    if (error.verified_paid_absence === true) markVerifiedPaidAbsence(restored);
-    throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;
-  }
   if (error.kind === "aborted") throw new DOMException("Aborted", "AbortError");
   if (error.kind === "session-replaced") throw restorePaidRetry(new PortalSessionReplacedError());
-  const restored = new Error(error.message);
-  restored.name = error.name;
+  const restored =
+    error.kind === "api"
+      ? new ApiError(
+          error.status,
+          error.detail,
+          error.quota_source,
+          error.code,
+          error.request_quota_source,
+        )
+      : new Error(error.message);
+  if (error.kind === "error") {
+    restored.name = error.name;
+    if (error.request_quota_source === "installation") markInstallationRequest(restored);
+  }
   restorePaidRetry(restored);
   if (error.verified_paid_absence === true) markVerifiedPaidAbsence(restored);
   throw error.package_recheck_required === true ? markPackageRecheckRequired(restored) : restored;

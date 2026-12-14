@@ -1,5 +1,6 @@
 import {
   paidAccessMessages,
+  paidHotkeyMessages,
   paidRecoveryMessages,
   sessionReplacedMessages,
 } from "../paid-access-message";
@@ -231,8 +232,8 @@ export const ru: TranslationKeys = {
   errorPaidRecoveryTerminal: paidRecoveryMessages.ru.terminal,
   checkPaidRecoveryWindow: "Проверить окно браузера",
   errorAuthMessage: "Ваш логин недействителен. Обновите или переустановите расширение.",
-  errorNetworkMessage: "Проверьте интернет-соединение и попробуйте снова.",
-  errorServiceUnavailable: "Сервис временно недоступен. Попробуйте снова через несколько минут.",
+  errorNetworkMessage: paidHotkeyMessages.ru.networkFailure,
+  errorServiceUnavailable: paidHotkeyMessages.ru.serviceUnavailable,
   errorRateLimitMessage: (total: number) =>
     `Вы использовали все ${total.toLocaleString()} улучшений в этом месяце.`,
   errorGenericFallback: "Что-то пошло не так. Попробуйте снова.",

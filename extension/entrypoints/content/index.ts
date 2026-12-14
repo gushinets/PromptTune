@@ -4,9 +4,10 @@ import browser from "webextension-polyfill";
 import { getAdapter } from "@adapters/registry";
 import { trackEvent } from "@shared/analytics";
 import { extractImproveResponse, isPeriodQuotaExhausted } from "@shared/response-utils";
-import { ApiError } from "@shared/api-client";
 import {
+  ApiError,
   getPaidRecoveryKey,
+  getRequestQuotaSource,
   PortalSessionReplacedError,
   requiresAccountRecheck,
   requiresPackageRecheck,
@@ -21,6 +22,7 @@ import {
 import { acknowledgePaidResult } from "@shared/paid-result";
 import { getResultQuotaSource } from "@shared/result-quota-source";
 import { throwIfBackgroundFailed, backgroundAccountEpoch } from "@shared/background-error";
+import { sha256 } from "@shared/sha256";
 import type { Message } from "@shared/messages";
 import type { ImproveGoal } from "@shared/types";
 
@@ -45,9 +47,14 @@ async function assertContentAccountEpoch(epoch: string): Promise<void> {
   })) as { ok?: boolean } | undefined;
   if (response?.ok !== true) throw new Error("Account state unavailable");
   // Recheck public custody after the message hop, immediately before insertion.
+  if ((await readCommittedAccountEpoch()) !== epoch) throw new Error("Account changed");
+}
+
+async function readCommittedAccountEpoch(): Promise<string | undefined> {
   const data = await browser.storage.local.get([AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY]);
-  if (data[AUTH_TRANSITION_KEY] || (data[AUTH_EPOCH_KEY] ?? "") !== epoch)
-    throw new Error("Account changed");
+  if (data[AUTH_TRANSITION_KEY]) return;
+  const epoch = data[AUTH_EPOCH_KEY] ?? "";
+  if (typeof epoch === "string") return epoch;
 }
 
 function canInsertIntoField(field: HTMLElement | null): field is HTMLElement {
@@ -89,8 +96,30 @@ export default defineContentScript({
     });
 
     const adapter = getAdapter(location.hostname);
-    const paidRecovery = new Map<string, { key?: string }>();
+    let recovery: { epoch: string; entries: Map<string, { key?: string }> } | undefined;
+    let accountStorageRevision = 0;
     const activeInputs = new Set<string>();
+
+    browser.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !(AUTH_EPOCH_KEY in changes || AUTH_TRANSITION_KEY in changes))
+        return;
+      const revision = ++accountStorageRevision;
+      const current = recovery;
+      if (!current) return;
+      void readCommittedAccountEpoch()
+        .then((epoch) => {
+          if (
+            revision !== accountStorageRevision ||
+            current !== recovery ||
+            epoch === undefined ||
+            epoch === current.epoch
+          )
+            return;
+          current.entries.clear();
+          recovery = undefined;
+        })
+        .catch(() => undefined);
+    });
 
     // Listen for messages from background
     browser.runtime.onMessage.addListener(async (raw: unknown) => {
@@ -143,11 +172,14 @@ export default defineContentScript({
           const text = adapter.getText(field);
           if (!text.trim()) return;
           const goal = detectAiGoalFromHostname(location.hostname);
-          const input = JSON.stringify([submittedEpoch, text.trim(), goal]);
-          if (activeInputs.has(input)) return;
-          activeInputs.add(input);
+          const activeInput = JSON.stringify([submittedEpoch, text.trim(), goal]);
+          // Hold the duplicate guard through key derivation and delivery acknowledgment.
+          if (activeInputs.has(activeInput)) return;
+          activeInputs.add(activeInput);
           try {
-            const pendingRecoveryKey = paidRecovery.get(input)?.key;
+            const input = await sha256(activeInput);
+            const pendingRecoveryKey =
+              recovery?.epoch === submittedEpoch ? recovery.entries.get(input)?.key : undefined;
             const account = (await browser.runtime.sendMessage({
               type: "GET_ACCOUNT_EPOCH",
               account_epoch: submittedEpoch,
@@ -156,8 +188,21 @@ export default defineContentScript({
             throwIfBackgroundFailed(account);
             if (account?.account_epoch !== submittedEpoch)
               throw new Error("Account state unavailable");
-            if (!canInsertIntoField(field)) return;
+            const revision = accountStorageRevision;
+            const committedEpoch = await readCommittedAccountEpoch();
+            if (
+              committedEpoch !== submittedEpoch ||
+              revision !== accountStorageRevision ||
+              !canInsertIntoField(field)
+            )
+              return;
 
+            if (recovery?.epoch !== submittedEpoch) {
+              recovery?.entries.clear();
+              recovery = { epoch: submittedEpoch, entries: new Map() };
+            }
+            const submittedRecovery = recovery;
+            const paidRecovery = submittedRecovery.entries;
             if (pendingRecoveryKey && account.paid_recovery_delivered === true)
               paidRecovery.delete(input);
             const paidRetry = paidRecovery.get(input);
@@ -183,16 +228,16 @@ export default defineContentScript({
               const retryKey = recoveryKey ?? getPaidRecoveryKey(error);
               const code = error instanceof ApiError ? error.code : undefined;
               const rejectedSession = requiresAccountRecheck(error);
-              const unavailablePackage =
-                (requiresPackageRecheck(error) || requiresPaidContext(error)) &&
-                (!(error instanceof ApiError) || error.status >= 500);
+              const unavailable = !(error instanceof ApiError) || error.status >= 500;
               const missing = code === "paid_recovery_missing";
               const unavailableWindow = code === "paid_recovery_window_unavailable";
               const terminal = code === "paid_operation_terminal";
-              if (terminal || code === "paid_admission_refused") {
-                paidRecovery.delete(input);
-              } else if (retryKey || paidRetry || requiresPaidContext(error)) {
-                paidRecovery.set(input, { key: retryKey });
+              if (recovery === submittedRecovery) {
+                if (terminal || code === "paid_admission_refused") {
+                  paidRecovery.delete(input);
+                } else if (retryKey || paidRetry || requiresPaidContext(error)) {
+                  paidRecovery.set(input, { key: retryKey });
+                }
               }
               const recoveryMessage = terminal
                 ? "terminal"
@@ -206,7 +251,15 @@ export default defineContentScript({
                 message = getSessionReplacedMessage();
               else if (recoveryMessage) message = getPaidRecoveryMessage(recoveryMessage);
               else if (rejectedSession) message = getPaidHotkeyMessage("sessionRejected");
-              else if (unavailablePackage) message = getPaidHotkeyMessage("packageUnavailable");
+              else if (unavailable && getRequestQuotaSource(error) === "installation")
+                message = getPaidHotkeyMessage(
+                  error instanceof ApiError ||
+                    (error instanceof Error && error.name === "SyntaxError")
+                    ? "serviceUnavailable"
+                    : "networkFailure",
+                );
+              else if (unavailable && (requiresPackageRecheck(error) || requiresPaidContext(error)))
+                message = getPaidHotkeyMessage("packageUnavailable");
               else if (
                 error instanceof ApiError &&
                 error.status === 403 &&
@@ -251,7 +304,7 @@ export default defineContentScript({
             const result = extractImproveResponse(response);
 
             if (result?.improved_text.trim()) {
-              if (result.paid_receipt)
+              if (recovery === submittedRecovery && result.paid_receipt)
                 paidRecovery.set(input, { key: result.paid_receipt.idempotency_key });
               const quotaSource = getResultQuotaSource(result);
               try {
@@ -335,7 +388,7 @@ export default defineContentScript({
               }
             }
           } finally {
-            activeInputs.delete(input);
+            activeInputs.delete(activeInput);
           }
           break;
         }

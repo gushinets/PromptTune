@@ -2278,24 +2278,31 @@ function OptimizerApp({
         (quotaSnapshot.current?.quota_source === "paid" || earlierPaidLookup) &&
         !hasNewerPaidBalance(submittedPaidContext);
       const accountRecheck = requiresAccountRecheck(err);
+      const paidOperationTerminal =
+        err instanceof ApiError && err.code === "paid_operation_terminal";
       const paidRefusal =
         err instanceof ApiError && err.status === 429 && err.quota_source === "paid";
-      const packageFailure = requiresPackageRecheck(err) || paidRefusal;
+      const packageFailure = requiresPackageRecheck(err) || paidRefusal || paidOperationTerminal;
       // Arrival order is insufficient: an earlier read can publish during Improve.
       const newerPackageObservation = packageObservationRequest.current > submittedPaidContext;
+      const observedQuota = quotaSnapshot.current;
+      const mayShowReleasedReservation =
+        paidOperationTerminal &&
+        observedQuota?.quota_source === "paid" &&
+        (observedQuota.pending_improvements ?? 0) > 0;
       // The quota preflight handles its own status recovery before it throws.
       if (accountRecheck) {
         if (submitted) recheckAccountStatus();
       } else if (
         submittedPaidContext &&
         !accountQuotaRecoveryNeeded.current &&
-        ((packageFailure && !newerPackageObservation) || conflictingPaidAbsence)
+        ((packageFailure && (!newerPackageObservation || mayShowReleasedReservation)) ||
+          conflictingPaidAbsence)
       )
         markPackageLookupUnavailable(submittedPaidContext);
       const info = mapErrorToToast(err);
       const paidOperationSettled =
-        err instanceof ApiError &&
-        (err.code === "paid_operation_terminal" || err.code === "paid_admission_refused");
+        paidOperationTerminal || (err instanceof ApiError && err.code === "paid_admission_refused");
       if ((recoveryKey || needsPaidContext) && !paidOperationSettled) {
         info.retryImproveKey = recoveryInputKey;
         info.paidRecoveryKey = recoveryKey;
@@ -2305,7 +2312,8 @@ function OptimizerApp({
       }
       if (paidRecoveryKey && paidOperationSettled) setRecoverablePaidInput(null);
       setError(info);
-      if (!accountRecheck && info.type === "paid-access") recoverQuota();
+      if (!accountRecheck && paidOperationTerminal) recoverQuota({ mode: "package-refresh" });
+      else if (!accountRecheck && info.type === "paid-access") recoverQuota();
       else if (
         !accountRecheck &&
         info.type !== "rate-limit" &&

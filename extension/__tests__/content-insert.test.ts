@@ -6,6 +6,7 @@ import browser from "webextension-polyfill";
 import type { Message } from "@shared/messages";
 import * as analytics from "@shared/analytics";
 import { paidHotkeyMessages } from "@shared/paid-access-message";
+import { AUTH_EPOCH_KEY, AUTH_TRANSITION_KEY } from "@shared/portal-session";
 import { en } from "@shared/i18n/en";
 import { ru } from "@shared/i18n/ru";
 
@@ -288,6 +289,119 @@ it("keeps independent paid retries when two hotkey failures arrive out of order"
       payload: expect.objectContaining({ text: "first", paid_recovery_key: "key-first" }),
     }),
   );
+});
+
+it("keeps a digest for exact hotkey recovery and retires it only after an account switch commits", async () => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "private composer prompt";
+  document.body.append(field);
+  const set = vi.spyOn(Map.prototype, "set");
+  vi.stubGlobal("alert", vi.fn());
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ [AUTH_EPOCH_KEY]: "account-a" });
+  let finishLateReply!: (value: unknown) => void;
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const message = raw as Message;
+    if (message.type === "GET_ACCOUNT_EPOCH") return { account_epoch: message.account_epoch };
+    if (message.type === "IMPROVE_REQUEST") {
+      if (message.payload.text === "another pending prompt")
+        return new Promise((resolve) => {
+          finishLateReply = resolve;
+        });
+      return {
+        type: "IMPROVE_ERROR",
+        paid_recovery_key: "retained-key",
+        error: {
+          kind: "api",
+          status: 503,
+          detail: "Paid attempt interrupted",
+          package_recheck_required: true,
+        },
+      };
+    }
+    return { ok: true };
+  });
+  const command = { type: "IMPROVE_ACTIVE_FIELD", account_epoch: "account-a" } as const;
+  await handle(command);
+  const index = set.mock.calls.findIndex(([, value]) => value?.key === "retained-key");
+  const retained = set.mock.results[index]?.value as Map<string, { key?: string }>;
+  set.mockRestore();
+  expect([...retained.keys()]).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)]);
+  field.value = "  private composer prompt  ";
+  await handle(command);
+  expect(browser.runtime.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "IMPROVE_REQUEST",
+      payload: expect.objectContaining({ paid_recovery_key: "retained-key" }),
+    }),
+  );
+  field.value = "another pending prompt";
+  const pending = handle(command);
+  await vi.waitFor(() => expect(finishLateReply).toBeTypeOf("function"));
+  const onStorageChanged = vi.mocked(browser.storage.onChanged.addListener).mock.calls.at(-1)![0];
+  vi.mocked(browser.storage.local.get).mockResolvedValue({
+    [AUTH_EPOCH_KEY]: "account-b",
+    [AUTH_TRANSITION_KEY]: { pending: true },
+  });
+  await onStorageChanged({ [AUTH_EPOCH_KEY]: { newValue: "account-b" } }, "local");
+  expect(retained.size).toBe(1);
+  vi.mocked(browser.storage.local.get).mockResolvedValue({ [AUTH_EPOCH_KEY]: "account-b" });
+  await onStorageChanged({ [AUTH_TRANSITION_KEY]: { oldValue: { pending: true } } }, "local");
+  await vi.waitFor(() => expect(retained.size).toBe(0));
+  finishLateReply({
+    type: "IMPROVE_ERROR",
+    paid_recovery_key: "late-key",
+    error: {
+      kind: "api",
+      status: 503,
+      detail: "Paid attempt interrupted",
+      package_recheck_required: true,
+    },
+  });
+  await pending;
+  expect(retained.size).toBe(0);
+});
+
+it.each([
+  {
+    kind: "provider",
+    error: { kind: "api", status: 503, detail: "Provider unavailable" },
+    message: en.errorServiceUnavailable,
+  },
+  {
+    kind: "network",
+    error: { kind: "error", name: "TypeError", message: "Failed to fetch" },
+    message: en.errorNetworkMessage,
+  },
+  {
+    kind: "response",
+    error: { kind: "error", name: "SyntaxError", message: "Invalid JSON" },
+    message: en.errorServiceUnavailable,
+  },
+])("explains an installation $kind failure after the paid fallback", async ({ error, message }) => {
+  const field = document.createElement("textarea");
+  field.id = "prompt-textarea";
+  field.value = "keep my input";
+  document.body.append(field);
+  const show = vi.fn();
+  vi.stubGlobal("alert", show);
+  vi.mocked(browser.runtime.sendMessage).mockImplementation(async (raw) => {
+    const { type } = raw as Message;
+    if (type === "GET_ACCOUNT_EPOCH") return { account_epoch: "" };
+    if (type === "IMPROVE_REQUEST")
+      return {
+        type: "IMPROVE_ERROR",
+        error: {
+          ...error,
+          package_recheck_required: true,
+          request_quota_source: "installation",
+        },
+      };
+    return { ok: true };
+  });
+  await handle({ type: "IMPROVE_ACTIVE_FIELD", account_epoch: "" });
+  expect(show).toHaveBeenCalledExactlyOnceWith(message);
+  expect(field.value).toBe("keep my input");
 });
 
 it("starts new work on the next hotkey after the original key is confirmed terminal", async () => {

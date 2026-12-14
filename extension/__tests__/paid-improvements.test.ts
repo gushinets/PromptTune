@@ -1099,9 +1099,14 @@ it.each(["failed", "cancelled", "expired", "compact cancellation"])(
         return fetchNext(url, init);
       }),
     );
-    await expect(
-      apiClient.improve(req, undefined, "epoch-a", { paidRecoveryKey: key }),
-    ).rejects.toMatchObject({ code: "paid_operation_terminal" });
+    const error = await apiClient
+      .improve(req, undefined, "epoch-a", { paidRecoveryKey: key })
+      .catch((error: unknown) => error);
+    expect(error).toMatchObject({ code: "paid_operation_terminal" });
+    expect(serializeBackgroundError(error).error).toMatchObject({
+      code: "paid_operation_terminal",
+      package_recheck_required: true,
+    });
     expect(keys).toEqual([key]);
     await apiClient.improve(req, undefined, "epoch-a");
     expect(keys).toHaveLength(2);
@@ -2879,6 +2884,7 @@ it.each(
     );
     const wire = JSON.parse(JSON.stringify(serializeBackgroundError(error)));
     expect(wire.error.verified_paid_absence === true).toBe(lookup === "absent" && kind !== "abort");
+    expect(wire.error.request_quota_source).toBe(kind === "abort" ? undefined : "installation");
     if (kind === "api" || kind === "unauthorized")
       expect(wire.error).toMatchObject({
         kind: "api",

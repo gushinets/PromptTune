@@ -7,7 +7,7 @@ export class ApiError extends Error {
     detail: string,
     readonly quota_source?: "paid",
     readonly code?: string,
-    // Executed request provenance for analytics; quota_source describes paid admission refusals.
+    // Executed request provenance. quota_source describes paid admission refusals.
     readonly request_quota_source?: "installation",
   ) {
     const safeDetail = detail.trim() || "Request failed";
@@ -77,6 +77,19 @@ function canObservePackage(error: unknown): error is object {
     !(error instanceof PaidRecoveryError) &&
     !("name" in error && error.name === "AbortError")
   );
+}
+
+const installationRequestFailures = new WeakSet<object>();
+
+export function markInstallationRequest<T>(error: T): T {
+  if (canObservePackage(error)) installationRequestFailures.add(error);
+  return error;
+}
+
+export function getRequestQuotaSource(error: unknown): "installation" | undefined {
+  if (error instanceof ApiError && error.request_quota_source) return error.request_quota_source;
+  if (error && typeof error === "object" && installationRequestFailures.has(error))
+    return "installation";
 }
 
 /** Require fresh package proof without changing the failure's class or HTTP classification. */
