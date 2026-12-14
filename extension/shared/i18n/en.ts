@@ -1,4 +1,9 @@
-import { paidAccessMessages } from "../paid-access-message";
+import {
+  paidAccessMessages,
+  paidHotkeyMessages,
+  paidRecoveryMessages,
+  sessionReplacedMessages,
+} from "../paid-access-message";
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 export const en = {
@@ -11,6 +16,23 @@ export const en = {
   accountSignIn: "Sign in",
   accountSignOut: "Sign out",
   accountGuest: "Guest",
+  accountIdentity: (id: string) => `Account: ${id}`,
+  packageBuy: "Buy Prompt Optimizer package",
+  packagePurchaseError: "Could not open the portal. Try again.",
+  packagePurchaseContextUnavailable: "Could not verify the browser window for purchase.",
+  packagePurchaseRetry: "Check purchase availability",
+  packageNotChecked:
+    "The paid package cannot be checked right now. Guest quota is available separately.",
+  packageNoPackage: "No purchased package. Guest quota is available separately.",
+  packageContextIneligible:
+    "Only installation quota is available in this context. Open a regular browser window to use a paid package.",
+  packageChecking: "Checking package…",
+  packageUnavailable: "Package data unavailable. Check again.",
+  packageBalance: (remaining: number, total: number) =>
+    `Available: ${remaining} · Purchased: ${total} improvements`,
+  packageReserved: (n: number) => `Temporarily reserved: ${n}`,
+  packageGuestBonus:
+    "The free email bonus increases guest quota. A paid package is purchased separately in the portal.",
   accountSignedIn: "Portal account",
   accountPending: "Signing in…",
   accountSignInAgain: "Sign in again",
@@ -20,6 +42,7 @@ export const en = {
   accountReauthRequired: "Sign in required",
   accountUnavailable: "Account temporarily unavailable",
   accountRetry: "Retry",
+  accountRefresh: "Refresh",
 
   returnToResult: "Return to result",
   quotaPending: "Improvements are still processing. Your balance will refresh when they finish.",
@@ -88,6 +111,7 @@ export const en = {
   settingsModeRequiredSubtitle: "Set your mode once in settings to tailor goal presets.",
   rateLimitUnlimited: "Unlimited",
   rateLimitLoading: "Loading limits...",
+  rateLimitRetry: "Retry limits",
   rateLimitUnavailable: "Limits unavailable",
   rateLimitToday: (remaining: number, total: number) =>
     total > 0 ? `${remaining}/${total} this month` : `${remaining} this month`,
@@ -201,10 +225,14 @@ export const en = {
 
   // Errors
   errorPaidAccessMessage: paidAccessMessages.en,
+  errorSessionReplaced: sessionReplacedMessages.en,
+  errorPaidRecoveryMissing: paidRecoveryMessages.en.missing,
+  errorPaidRecoveryWindow: paidRecoveryMessages.en.window,
+  errorPaidRecoveryTerminal: paidRecoveryMessages.en.terminal,
+  checkPaidRecoveryWindow: "Check browser window",
   errorAuthMessage: "Your login is invalid. Try refreshing the extension or reinstalling.",
-  errorNetworkMessage: "Check your internet and try again.",
-  errorServiceUnavailable:
-    "The service is temporarily unavailable. Please try again in a few minutes.",
+  errorNetworkMessage: paidHotkeyMessages.en.networkFailure,
+  errorServiceUnavailable: paidHotkeyMessages.en.serviceUnavailable,
   errorRateLimitMessage: (total: number) =>
     `You've used all ${total.toLocaleString()} improvements this month.`,
   errorGenericFallback: "Something went wrong. Please try again.",

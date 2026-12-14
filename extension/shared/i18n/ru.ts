@@ -1,4 +1,9 @@
-import { paidAccessMessages } from "../paid-access-message";
+import {
+  paidAccessMessages,
+  paidHotkeyMessages,
+  paidRecoveryMessages,
+  sessionReplacedMessages,
+} from "../paid-access-message";
 import type { ImproveGoal } from "../types";
 import { formatCharacterCount } from "../prompt-length";
 import type { TranslationKeys } from "./en";
@@ -13,6 +18,22 @@ export const ru: TranslationKeys = {
   accountSignIn: "Войти",
   accountSignOut: "Выйти",
   accountGuest: "Гость",
+  accountIdentity: (id: string) => `Аккаунт: ${id}`,
+  packageBuy: "Купить пакет Prompt Optimizer",
+  packagePurchaseError: "Не удалось открыть портал. Попробуйте ещё раз.",
+  packagePurchaseContextUnavailable: "Не удалось проверить окно браузера для покупки.",
+  packagePurchaseRetry: "Проверить доступность покупки",
+  packageNotChecked: "Платный пакет сейчас проверить нельзя. Гостевой лимит доступен отдельно.",
+  packageNoPackage: "Купленного пакета нет. Гостевой лимит доступен отдельно.",
+  packageContextIneligible:
+    "В этом контексте доступен только лимит установки. Откройте обычное окно браузера, чтобы использовать платный пакет.",
+  packageChecking: "Проверяем пакет…",
+  packageUnavailable: "Данные пакета недоступны. Проверьте ещё раз.",
+  packageBalance: (remaining: number, total: number) =>
+    `Доступно: ${remaining} · Куплено: ${total} улучшений`,
+  packageReserved: (n: number) => `Временно зарезервировано: ${n}`,
+  packageGuestBonus:
+    "Бесплатный бонус за email увеличивает гостевой лимит. Платный пакет покупается отдельно в портале.",
   accountSignedIn: "Аккаунт портала",
   accountPending: "Выполняется вход…",
   accountSignInAgain: "Войти повторно",
@@ -22,6 +43,7 @@ export const ru: TranslationKeys = {
   accountReauthRequired: "Требуется повторный вход",
   accountUnavailable: "Аккаунт временно недоступен",
   accountRetry: "Повторить",
+  accountRefresh: "Обновить",
 
   returnToResult: "Вернуться к результату",
   quotaPending: "Улучшения ещё обрабатываются. Остаток обновится после завершения запросов.",
@@ -89,6 +111,7 @@ export const ru: TranslationKeys = {
   settingsModeRequiredSubtitle: "Установите режим в настройках, чтобы получить нужные пресеты.",
   rateLimitUnlimited: "Без лимита",
   rateLimitLoading: "Загрузка...",
+  rateLimitRetry: "Повторить проверку лимитов",
   rateLimitUnavailable: "Лимиты недоступны",
   rateLimitToday: (remaining: number, total: number) =>
     total > 0 ? `${remaining}/${total} в этом месяце` : `${remaining} в этом месяце`,
@@ -203,9 +226,14 @@ export const ru: TranslationKeys = {
 
   // Errors
   errorPaidAccessMessage: paidAccessMessages.ru,
+  errorSessionReplaced: sessionReplacedMessages.ru,
+  errorPaidRecoveryMissing: paidRecoveryMessages.ru.missing,
+  errorPaidRecoveryWindow: paidRecoveryMessages.ru.window,
+  errorPaidRecoveryTerminal: paidRecoveryMessages.ru.terminal,
+  checkPaidRecoveryWindow: "Проверить окно браузера",
   errorAuthMessage: "Ваш логин недействителен. Обновите или переустановите расширение.",
-  errorNetworkMessage: "Проверьте интернет-соединение и попробуйте снова.",
-  errorServiceUnavailable: "Сервис временно недоступен. Попробуйте снова через несколько минут.",
+  errorNetworkMessage: paidHotkeyMessages.ru.networkFailure,
+  errorServiceUnavailable: paidHotkeyMessages.ru.serviceUnavailable,
   errorRateLimitMessage: (total: number) =>
     `Вы использовали все ${total.toLocaleString()} улучшений в этом месяце.`,
   errorGenericFallback: "Что-то пошло не так. Попробуйте снова.",

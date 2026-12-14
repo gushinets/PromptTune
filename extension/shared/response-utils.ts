@@ -142,3 +142,7 @@ export function isPeriodQuotaExhausted(info: RateLimitInfo): boolean {
       (info.exhausted !== false && (info.pending_improvements ?? 0) === 0))
   );
 }
+
+export function canOfferInstallationEmailBonus(info: RateLimitInfo): boolean {
+  return info.quota_source !== "paid" && !info.bonus_claimed && isPeriodQuotaExhausted(info);
+}

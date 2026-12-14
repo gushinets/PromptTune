@@ -11,12 +11,18 @@ import {
   preparePortalView,
   preparePortalSelection,
 } from "@shared/portal-auth";
-import { AUTH_EPOCH_KEY, assertAccountEpoch, withPortalAccountLock } from "@shared/portal-session";
+import {
+  AUTH_EPOCH_KEY,
+  getPortalSession,
+  assertAccountEpoch,
+  withPortalAccountLock,
+} from "@shared/portal-session";
 import browser from "webextension-polyfill";
 import { requireEmailConsent } from "@shared/email-consent";
 import { openQuotaWindow } from "@shared/quota-window";
 import { apiClient, ApiError } from "@shared/api-client";
-import { allowsPaidWork } from "@shared/paid-context";
+import { PaidRecoveryError } from "@shared/api-error";
+import { allowsPaidWork, resolvePaidContext } from "@shared/paid-context";
 import { paidImprovements, USER_CANCELLED_IMPROVEMENT } from "@shared/paid-improvements";
 import { serializeBackgroundError } from "@shared/background-error";
 import { ANALYTICS_ENABLED, BACKEND_MODE, STORAGE_KEYS, WELCOME_PAGE_URL } from "@shared/constants";
@@ -142,6 +148,9 @@ export default defineBackground(() => {
           !input ||
           typeof input.text !== "string" ||
           typeof input.account_epoch !== "string" ||
+          (input.paid_recovery_key !== undefined &&
+            (typeof input.paid_recovery_key !== "string" || !input.paid_recovery_key)) ||
+          (input.paid_context_required !== undefined && input.paid_context_required !== true) ||
           !isOptimizerRequestContext({
             mode: input.audience_mode ?? "ai",
             goal: input.goal ?? "general",
@@ -156,6 +165,8 @@ export default defineBackground(() => {
           account_epoch: input.account_epoch,
           audience_mode: input.audience_mode ?? "ai",
           goal: input.goal ?? "general",
+          ...(input.paid_recovery_key ? { paid_recovery_key: input.paid_recovery_key } : {}),
+          ...(input.paid_context_required ? { paid_context_required: true } : {}),
         };
       }
       requestId = id;
@@ -168,7 +179,11 @@ export default defineBackground(() => {
         // immediately, but never execute cancellation before verified privacy.
         recoverySnapshot: recoveryInput
           ? paidImprovements
-              .bindRecoveryCancellation(recoveryInput, recoveryInput.account_epoch)
+              .bindRecoveryCancellation(
+                recoveryInput,
+                recoveryInput.account_epoch,
+                recoveryInput.paid_recovery_key,
+              )
               .then(
                 (cancel) => ({ cancel }),
                 (error: unknown) => ({ error }),
@@ -476,7 +491,14 @@ export default defineBackground(() => {
       extension_version: clientVersion,
       os: mapPlatformOs(platform.os),
       chrome_version: detectChromeMajor(),
-      user_plan: "free",
+      user_plan:
+        properties.quota_source === "paid"
+          ? "paid"
+          : properties.quota_source === "installation"
+            ? "free"
+            : (await getPortalSession())
+              ? "signed_in"
+              : "free",
       source,
       properties: eventProperties,
     };
@@ -494,9 +516,12 @@ export default defineBackground(() => {
       if (first.isFirst) {
         const firstEvent = await buildEvent(
           "first_result_copied",
-          first.timeSinceInstallMin !== undefined
-            ? { time_since_install_min: first.timeSinceInstallMin }
-            : {},
+          {
+            ...(first.timeSinceInstallMin !== undefined
+              ? { time_since_install_min: first.timeSinceInstallMin }
+              : {}),
+            quota_source: payload.properties?.quota_source,
+          },
           source,
         );
         await enqueueEvent(firstEvent);
@@ -597,7 +622,15 @@ export default defineBackground(() => {
             await preparePortalView();
             return { ok: true };
           }
-          if (msg.type === "AUTH_STATUS") return await portalStatus();
+          if (msg.type === "AUTH_STATUS") {
+            const epoch = msg.account_epoch;
+            if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
+            const purchaseContext = await resolvePaidContext(sender, msg.source_window_id);
+            const status = await portalStatus({ purchaseContext });
+            // Session and window checks can outlive an account switch in another view.
+            if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
+            return { ...status, paid_context_ineligible: purchaseContext !== "eligible" };
+          }
           if (msg.type === "AUTH_LOGIN") {
             await loginToPortal();
             await withPortalAccountLock(async () => {
@@ -669,7 +702,15 @@ export default defineBackground(() => {
         return withPortalAccountLock(async () => {
           if (typeof msg.account_epoch !== "string") throw new Error("Account state unavailable");
           await assertAccountEpoch(msg.account_epoch);
-          return { account_epoch: msg.account_epoch };
+          const recoveryKey = msg.paid_recovery_key;
+          const delivered =
+            typeof recoveryKey === "string" &&
+            !!recoveryKey &&
+            (await paidImprovements.wasDelivered(msg.account_epoch, recoveryKey));
+          return {
+            account_epoch: msg.account_epoch,
+            ...(delivered ? { paid_recovery_delivered: true } : {}),
+          };
         });
       }
 
@@ -754,6 +795,12 @@ export default defineBackground(() => {
       }
 
       case "ACK_PAID_HISTORY": {
+        const source = sender.url?.split(/[?#]/)[0];
+        if (
+          source !== browser.runtime.getURL("popup.html") &&
+          source !== browser.runtime.getURL("sidepanel.html")
+        )
+          return { ok: false };
         try {
           await paidImprovements.acknowledgeHistory(msg.receipt, msg.account_epoch);
           return { ok: true };
@@ -767,9 +814,13 @@ export default defineBackground(() => {
           if (!(await allowsPaidWork(sender, msg.source_window_id)))
             return { recoverable: false, account_epoch: msg.account_epoch };
           await assertAccountEpoch(msg.account_epoch);
-          const recoverable = await paidImprovements.hasRecovery(msg, msg.account_epoch);
+          const key = await paidImprovements.getRecoveryKey(msg, msg.account_epoch);
           await assertAccountEpoch(msg.account_epoch);
-          return { recoverable, account_epoch: msg.account_epoch };
+          return {
+            recoverable: !!key,
+            account_epoch: msg.account_epoch,
+            ...(key ? { paid_recovery_key: key } : {}),
+          };
         } catch {
           return { recoverable: false };
         }
@@ -777,6 +828,10 @@ export default defineBackground(() => {
 
       case "IMPROVE_REQUEST": {
         // Paid receipts are acknowledged separately by the receiving surface.
+        const recoveryKey = msg.payload.paid_recovery_key;
+        const requirePaidContext = msg.payload.paid_context_required === true;
+        if (recoveryKey !== undefined && (typeof recoveryKey !== "string" || !recoveryKey))
+          throw new Error("Invalid paid recovery key");
         const requestKey = msg.payload.client_request_id ?? crypto.randomUUID();
         if (pendingRequests.has(requestKey)) throw new Error("Duplicate improve request");
         const owner = msg.payload.owner_required ? requestOwners.get(requestKey) : undefined;
@@ -789,7 +844,9 @@ export default defineBackground(() => {
               (owner.recoveryInput.account_epoch !== (msg.payload.account_epoch ?? "") ||
                 owner.recoveryInput.text !== msg.payload.text.trim() ||
                 owner.recoveryInput.audience_mode !== (msg.payload.audience_mode ?? "ai") ||
-                owner.recoveryInput.goal !== (msg.payload.goal ?? "general"))) ||
+                owner.recoveryInput.goal !== (msg.payload.goal ?? "general") ||
+                owner.recoveryInput.paid_recovery_key !== recoveryKey ||
+                (owner.recoveryInput.paid_context_required === true) !== requirePaidContext)) ||
             owner.controller.signal.aborted)
         )
           throw new Error("Improve request owner unavailable");
@@ -798,10 +855,14 @@ export default defineBackground(() => {
         pendingRequests.set(requestKey, controller);
         const authEpoch = msg.payload.account_epoch ?? "";
         pendingRequestEpochs.set(requestKey, authEpoch);
+        let contextIneligible: boolean | undefined;
         try {
           const allowPaid = await allowsPaidWork(sender, msg.source_window_id);
+          if (BACKEND_MODE === "fastapi") contextIneligible = !allowPaid;
           await preparePortalView();
           await assertAccountEpoch(authEpoch);
+          if ((recoveryKey || requirePaidContext) && (!allowPaid || BACKEND_MODE !== "fastapi"))
+            throw new PaidRecoveryError("paid_recovery_window_unavailable");
           if (allowPaid) {
             let cancel: () => Promise<void>;
             if (owner?.recoverySnapshot) {
@@ -816,6 +877,7 @@ export default defineBackground(() => {
               cancel = await paidImprovements.bindRecoveryCancellation(
                 { ...msg.payload, text: msg.payload.text.trim() },
                 authEpoch,
+                recoveryKey,
               );
             }
             pendingPaidCancellations.set(requestKey, cancel);
@@ -826,7 +888,7 @@ export default defineBackground(() => {
               await cancel();
           }
           controller.signal.throwIfAborted();
-          if (BACKEND_MODE === "fastapi") {
+          if (BACKEND_MODE === "fastapi" && !recoveryKey) {
             await apiClient.promptInputLimit(true);
             try {
               apiClient.validateImproveInput(msg.payload.text);
@@ -906,19 +968,33 @@ export default defineBackground(() => {
               },
               controller.signal,
               typeof authEpoch === "string" ? authEpoch : "",
-              { allowPaid, ...(allowPaid ? { beforeInstallation: registerInstallation } : {}) },
+              {
+                allowPaid,
+                ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
+                ...(recoveryKey ? { paidRecoveryKey: recoveryKey } : {}),
+                ...(requirePaidContext ? { requirePaidContext: true } : {}),
+              },
             );
 
             controller.signal.throwIfAborted();
             await withPortalAccountLock(() => assertAccountEpoch(authEpoch));
             controller.signal.throwIfAborted();
+            if (result.rate_limit) {
+              result.rate_limit.paid_context_ineligible = !allowPaid;
+            }
             result.account_epoch = typeof authEpoch === "string" ? authEpoch : "";
             result.completed_at ??= Date.now();
             if (typeof result.latency_ms !== "number") {
               result.latency_ms = Date.now() - startedAt;
             }
 
-            return { type: "IMPROVE_RESULT", payload: result };
+            return {
+              type: "IMPROVE_RESULT",
+              payload: result,
+              ...(!result.rate_limit && contextIneligible !== undefined
+                ? { paid_context_ineligible: contextIneligible }
+                : {}),
+            };
           } catch (error: unknown) {
             if ((await canTrackAnalytics()) && error instanceof ApiError) {
               try {
@@ -926,6 +1002,14 @@ export default defineBackground(() => {
                   "api_error",
                   {
                     endpoint: "/v1/improve",
+                    quota_source:
+                      error.quota_source ??
+                      error.request_quota_source ??
+                      (["paid_operation_terminal", "paid_admission_refused"].includes(
+                        error.code ?? "",
+                      )
+                        ? "paid"
+                        : undefined),
                     status: error.status,
                     error_code: error.detail,
                     error_type:
@@ -960,9 +1044,16 @@ export default defineBackground(() => {
             }
           }
           const response = serializeBackgroundError(error);
-          return error instanceof ApiError && error.status === 429 && authEpoch !== undefined
-            ? { ...response, account_epoch: authEpoch }
-            : response;
+          if (response.error.kind === "aborted") return response;
+          return {
+            ...response,
+            ...(contextIneligible === undefined
+              ? {}
+              : { paid_context_ineligible: contextIneligible }),
+            ...(error instanceof ApiError && error.status === 429
+              ? { account_epoch: authEpoch }
+              : {}),
+          };
         } finally {
           pendingRequests.delete(requestKey);
           pendingRequestEpochs.delete(requestKey);
@@ -988,6 +1079,7 @@ export default defineBackground(() => {
           sender.tab,
           msg.payload.goal,
           epoch,
+          msg.payload.paid_refusal === true,
         );
         return { ok: true };
       }
@@ -1006,27 +1098,47 @@ export default defineBackground(() => {
         return apiClient.confirmEmailBonus(installationId, msg.code);
       }
       case "GET_LIMITS": {
+        const epoch = msg.account_epoch;
+        let contextIneligible: boolean | undefined;
         try {
           await preparePortalView();
+          if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
           const allowPaid =
             msg.installation_only !== true && (await allowsPaidWork(sender, msg.source_window_id));
+          if (msg.installation_only !== true) contextIneligible = !allowPaid;
           if (!allowPaid) await registerInstallation();
           const installationId = await getInstallationId();
           const rate_limit = await apiClient.limits(installationId, {
             allowPaid,
+            ...(epoch === undefined ? {} : { accountEpoch: epoch }),
             ...(allowPaid ? { beforeInstallation: registerInstallation } : {}),
           });
+          if (epoch !== undefined) await withPortalAccountLock(() => assertAccountEpoch(epoch));
           return {
             type: "LIMITS_RESULT",
             payload: {
               rate_limit: {
                 ...rate_limit,
-                paid_capability_absent: allowPaid && rate_limit.quota_source === "installation",
+                paid_context_ineligible: msg.installation_only !== true && !allowPaid,
               },
             },
           };
         } catch (error) {
-          return serializeBackgroundError(error, "LIMITS_ERROR");
+          // Failed installation counters can carry paid proof, so errors must
+          // pass the same account boundary as successful replies.
+          if (epoch !== undefined) {
+            try {
+              await withPortalAccountLock(() => assertAccountEpoch(epoch));
+            } catch (accountError) {
+              return serializeBackgroundError(accountError, "LIMITS_ERROR");
+            }
+          }
+          return {
+            ...serializeBackgroundError(error, "LIMITS_ERROR"),
+            ...(contextIneligible === undefined
+              ? {}
+              : { paid_context_ineligible: contextIneligible }),
+          };
         }
       }
 

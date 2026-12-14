@@ -22,6 +22,7 @@ it("blocks a direct background request before analytics or improve POST", async 
     handle({ type: "IMPROVE_REQUEST", payload: { text: "x".repeat(30001) } }),
   ).resolves.toEqual({
     type: "IMPROVE_ERROR",
+    paid_context_ineligible: true,
     error: {
       kind: "api",
       status: 422,

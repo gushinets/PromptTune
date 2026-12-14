@@ -1,6 +1,12 @@
-import { portalHeaders } from "./portal-session";
+import { assertPortalAuthorizationCurrent, portalHeaders } from "./portal-session";
 import { paidImprovements } from "./paid-improvements";
-import { ApiError } from "./api-error";
+import {
+  ApiError,
+  markPackageRecheckRequired,
+  markInstallationRequest,
+  markVerifiedPaidAbsence,
+  PaidRecoveryError,
+} from "./api-error";
 export { ApiError } from "./api-error";
 import { countPromptCharacters, parseInputLengthError } from "./prompt-length";
 import {
@@ -18,6 +24,15 @@ import type {
   SavePromptResponse,
 } from "./types";
 import type { AnalyticsEventOut } from "./analytics-types";
+
+function withPaidFallback(
+  info: RateLimitInfo,
+  status: RateLimitInfo["paid_access_status"],
+): RateLimitInfo {
+  return status && info.quota_source === "installation"
+    ? { ...info, paid_access_status: status, paid_capability_absent: status === "absent" }
+    : info;
+}
 
 function extractErrorDetail(raw: string, fallback: string): string {
   const text = raw.trim();
@@ -43,19 +58,34 @@ async function post<TReq, TRes>(
 ): Promise<TRes> {
   const authHeaders =
     path === "/v1/improve" || path === "/v1/prompts" ? await portalHeaders(expectedEpoch) : {};
+  const installationRequest = path === "/v1/improve";
+  const propagate = (error: unknown): never => {
+    throw installationRequest ? markInstallationRequest(error) : error;
+  };
   const res = await fetch(`${API_BASE_URL}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify(body),
     ...(signal ? { signal } : {}),
-  });
+  }).catch(propagate);
 
   if (!res.ok) {
     const rawDetail = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, extractErrorDetail(rawDetail, res.statusText));
+    const error = new ApiError(
+      res.status,
+      extractErrorDetail(rawDetail, res.statusText),
+      undefined,
+      undefined,
+      installationRequest ? "installation" : undefined,
+    );
+    if (res.status === 401 && typeof authHeaders.Authorization === "string") {
+      await assertPortalAuthorizationCurrent(authHeaders.Authorization, expectedEpoch);
+      throw markPackageRecheckRequired(error);
+    }
+    throw error;
   }
 
-  return res.json();
+  return res.json().catch(propagate);
 }
 
 async function get<TRes>(
@@ -179,13 +209,23 @@ export const apiClient = {
     req: ImproveRequest,
     signal?: AbortSignal,
     expectedEpoch?: string,
-    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
+    options: {
+      allowPaid?: boolean;
+      beforeInstallation?: () => Promise<void>;
+      paidRecoveryKey?: string;
+      requirePaidContext?: boolean;
+    } = {},
   ): Promise<ImproveResponse> {
     signal?.throwIfAborted();
+    if (
+      (options.paidRecoveryKey || options.requirePaidContext) &&
+      (options.allowPaid === false || BACKEND_MODE !== "fastapi")
+    )
+      throw new PaidRecoveryError("paid_recovery_window_unavailable");
     if (BACKEND_MODE === "n8n") {
       return improveViaN8n(req, signal);
     }
-    await apiClient.promptInputLimit();
+    if (!options.paidRecoveryKey) await apiClient.promptInputLimit();
     signal?.throwIfAborted();
     const request = { ...req };
     for (const [field, limit] of [
@@ -197,26 +237,41 @@ export const apiClient = {
       if (value !== undefined && (typeof value !== "string" || Array.from(value).length > limit))
         delete request[field];
     }
+    let paidStatus: RateLimitInfo["paid_access_status"];
     try {
       const paid =
         options.allowPaid === false
           ? null
-          : await paidImprovements.improve(request, signal, expectedEpoch, () =>
-              apiClient.validateImproveInput(req.text),
+          : await paidImprovements.improve(
+              request,
+              signal,
+              expectedEpoch,
+              () => apiClient.validateImproveInput(req.text),
+              (status) => {
+                paidStatus = status;
+              },
+              options.paidRecoveryKey,
             );
       if (paid) return paid;
+      if (options.paidRecoveryKey) throw new PaidRecoveryError("paid_recovery_missing");
       apiClient.validateImproveInput(req.text);
       await options.beforeInstallation?.();
       signal?.throwIfAborted();
-      return await post<ImproveRequest, ImproveResponse>(
+      const result = await post<ImproveRequest, ImproveResponse>(
         "/v1/improve",
         request,
         signal,
         expectedEpoch,
       );
+      if (result.rate_limit) result.rate_limit = withPaidFallback(result.rate_limit, paidStatus);
+      return result;
     } catch (error) {
       rememberInputLengthError(error);
-      throw error;
+      throw paidStatus === "disabled"
+        ? markPackageRecheckRequired(error)
+        : paidStatus === "absent"
+          ? markVerifiedPaidAbsence(error)
+          : error;
     }
   },
 
@@ -251,7 +306,11 @@ export const apiClient = {
 
   async limits(
     installation_id: string,
-    options: { allowPaid?: boolean; beforeInstallation?: () => Promise<void> } = {},
+    options: {
+      allowPaid?: boolean;
+      accountEpoch?: string;
+      beforeInstallation?: () => Promise<void>;
+    } = {},
   ): Promise<RateLimitInfo> {
     if (BACKEND_MODE !== "fastapi") {
       return Promise.resolve({
@@ -262,10 +321,23 @@ export const apiClient = {
       });
     }
 
-    const paid = options.allowPaid === false ? null : await paidImprovements.limits();
+    let paidStatus: RateLimitInfo["paid_access_status"];
+    const paid =
+      options.allowPaid === false
+        ? null
+        : await paidImprovements.limits(options.accountEpoch, (status) => {
+            paidStatus = status;
+          });
     if (paid) return paid;
-    await options.beforeInstallation?.();
-    return get("/v1/limits", { installation_id });
+    try {
+      await options.beforeInstallation?.();
+      return withPaidFallback(
+        await get<RateLimitInfo>("/v1/limits", { installation_id }),
+        paidStatus,
+      );
+    } catch (error) {
+      throw paidStatus === "absent" ? markVerifiedPaidAbsence(error) : error;
+    }
   },
 
   requestEmailBonus(installation_id: string, email: string): Promise<{ sent: boolean }> {

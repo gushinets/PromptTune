@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import browser from "webextension-polyfill";
 import { apiClient } from "@shared/api-client";
+import { ApiError, markVerifiedPaidAbsence } from "@shared/api-error";
 import { assertAccountEpoch } from "@shared/portal-session";
 import { preparePortalView } from "@shared/portal-auth";
 import { paidImprovements } from "@shared/paid-improvements";
@@ -49,9 +50,10 @@ it.each([
   { window: 21, installationOnly: false, paid: false, verified: true },
   { window: 21, installationOnly: true, paid: false, verified: false },
   { window: 21, installationOnly: false, paid: true, verified: false },
-])("marks paid capability absence only after a permitted lookup: %j", async (context) => {
+])("preserves the API capability observation after a context-gated lookup: %j", async (context) => {
   const limits = vi.spyOn(apiClient, "limits").mockResolvedValue({
     quota_source: context.paid ? "paid" : "installation",
+    ...(context.verified ? { paid_access_status: "absent", paid_capability_absent: true } : {}),
     per_day_remaining: 4,
     per_day_total: 5,
     per_minute_remaining: 4,
@@ -71,9 +73,14 @@ it.each([
       ? { beforeInstallation: expect.any(Function) }
       : {}),
   });
-  expect(response).toMatchObject({
+  expect(response).toEqual({
     type: "LIMITS_RESULT",
-    payload: { rate_limit: { paid_capability_absent: context.verified } },
+    payload: {
+      rate_limit: {
+        ...(await limits.mock.results[0]!.value),
+        paid_context_ineligible: context.window === undefined && !context.installationOnly,
+      },
+    },
   });
 });
 it.each(["PAID_HISTORY", "PAID_REOPEN"])(
@@ -84,6 +91,191 @@ it.each(["PAID_HISTORY", "PAID_REOPEN"])(
     expect(paidImprovements.history).not.toHaveBeenCalled();
     expect(paidImprovements.reopen).not.toHaveBeenCalled();
     expect(preparePortalView).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["private", "unresolved", "eligible"])(
+  "requires paid context for an exact retry in a %s window",
+  async (context) => {
+    const improve = vi.spyOn(apiClient, "improve").mockResolvedValue({
+      request_id: "original-delivery",
+      improved_text: "Saved",
+    });
+    const response = await handle(
+      {
+        type: "IMPROVE_REQUEST",
+        ...(context === "eligible" ? { source_window_id: 21 } : {}),
+        payload: {
+          text: "Original",
+          account_epoch: "epoch-a",
+          paid_recovery_key: "original-key",
+        },
+      },
+      context === "private" ? { tab: { incognito: true } } : sender,
+    );
+    if (context === "eligible") {
+      expect(response).toMatchObject({ type: "IMPROVE_RESULT" });
+      expect(improve).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "Original" }),
+        expect.anything(),
+        "epoch-a",
+        expect.objectContaining({ allowPaid: true, paidRecoveryKey: "original-key" }),
+      );
+    } else {
+      expect(response).toMatchObject({
+        type: "IMPROVE_ERROR",
+        error: { code: "paid_recovery_window_unavailable" },
+      });
+      expect(improve).not.toHaveBeenCalled();
+      expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it.each(["private", "unresolved", "eligible", "aborted", "changed account"] as const)(
+  "reports window eligibility on failed Improve in %s",
+  async (context) => {
+    vi.spyOn(apiClient, "improve").mockImplementation(async () => {
+      if (context === "aborted") throw new DOMException("Cancelled", "AbortError");
+      if (context === "changed account")
+        vi.mocked(assertAccountEpoch).mockRejectedValueOnce(new Error("Account changed"));
+      throw new ApiError(503, "Unavailable");
+    });
+    const response = await handle(
+      {
+        type: "IMPROVE_REQUEST",
+        ...(context === "unresolved" ? {} : { source_window_id: 21 }),
+        payload: { text: "Original", account_epoch: "epoch-a" },
+      },
+      context === "private" ? { tab: { incognito: true } } : sender,
+    );
+    if (context === "aborted" || context === "changed account") {
+      expect(response).toMatchObject({ type: "IMPROVE_ERROR", error: { kind: "aborted" } });
+      expect(response).not.toHaveProperty("paid_context_ineligible");
+    } else {
+      expect(response).toMatchObject({
+        type: "IMPROVE_ERROR",
+        paid_context_ineligible: context !== "eligible",
+        error: { kind: "api", status: 503 },
+      });
+    }
+  },
+);
+
+it("keeps window evidence when a successful installation Improve omits quota", async () => {
+  vi.spyOn(apiClient, "improve").mockResolvedValue({
+    request_id: "improved",
+    improved_text: "Result",
+  });
+  await expect(
+    handle(
+      { type: "IMPROVE_REQUEST", payload: { text: "Original", account_epoch: "epoch-a" } },
+      { tab: { incognito: true } },
+    ),
+  ).resolves.toMatchObject({
+    type: "IMPROVE_RESULT",
+    paid_context_ineligible: true,
+    payload: { improved_text: "Result" },
+  });
+});
+
+it("reports missing exact recovery even if a new request would exceed the input limit", async () => {
+  const validate = vi.spyOn(apiClient, "validateImproveInput").mockImplementation(() => {
+    throw new ApiError(422, "Input length limit changed");
+  });
+  const execute = vi
+    .spyOn(apiClient, "improve")
+    .mockRejectedValue(
+      new ApiError(409, "Original operation unavailable", undefined, "paid_recovery_missing"),
+    );
+  const response = await handle(
+    {
+      type: "IMPROVE_REQUEST",
+      source_window_id: 21,
+      payload: { text: "Original", account_epoch: "epoch-a", paid_recovery_key: "original-key" },
+    },
+    sender,
+  );
+
+  expect(response).toMatchObject({
+    type: "IMPROVE_ERROR",
+    error: { code: "paid_recovery_missing" },
+  });
+  expect(validate).not.toHaveBeenCalled();
+  expect(execute).toHaveBeenCalledOnce();
+});
+
+it("does not run an installation improvement for a paid preflight retry without a resolved window", async () => {
+  const execute = vi
+    .spyOn(apiClient, "improve")
+    .mockResolvedValue({ request_id: "id", improved_text: "Unexpected result" });
+  const message = {
+    type: "IMPROVE_REQUEST",
+    source_window_id: 21,
+    payload: { text: "Original", account_epoch: "epoch-a", paid_context_required: true },
+  };
+  vi.mocked(browser.windows.get).mockRejectedValueOnce(new Error("Window temporarily unavailable"));
+  await expect(handle(message, sender)).resolves.toMatchObject({
+    type: "IMPROVE_ERROR",
+    error: { code: "paid_recovery_window_unavailable" },
+  });
+  expect(execute).not.toHaveBeenCalled();
+  expect(paidImprovements.bindRecoveryCancellation).not.toHaveBeenCalled();
+  await expect(handle(message, sender)).resolves.toMatchObject({ type: "IMPROVE_RESULT" });
+  expect(execute).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ text: "Original" }),
+    expect.anything(),
+    "epoch-a",
+    expect.objectContaining({ allowPaid: true, requirePaidContext: true }),
+  );
+});
+
+it.each([false, true])(
+  "returns partial package authority only while the GET_LIMITS account still matches (changed=%s)",
+  async (changed) => {
+    const limits = vi.spyOn(apiClient, "limits").mockImplementation(async () => {
+      if (changed)
+        vi.mocked(assertAccountEpoch).mockRejectedValueOnce(new Error("Account changed"));
+      throw markVerifiedPaidAbsence(new ApiError(429, "Installation limits unavailable"));
+    });
+    const result = await handle(
+      { type: "GET_LIMITS", account_epoch: "epoch-a", source_window_id: 21 },
+      sender,
+    );
+    expect(limits).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      expect.objectContaining({ allowPaid: true, accountEpoch: "epoch-a" }),
+    );
+    expect(assertAccountEpoch).toHaveBeenCalledTimes(2);
+    if (changed)
+      expect(result).toMatchObject({
+        type: "LIMITS_ERROR",
+        error: { kind: "error", message: "Account changed" },
+      });
+    else
+      expect(result).toMatchObject({
+        type: "LIMITS_ERROR",
+        error: { kind: "api", status: 429, verified_paid_absence: true },
+      });
+  },
+);
+
+it.each([false, true])(
+  "ships window context on a failed full read, without inventing scope for installation-only=%s",
+  async (installationOnly) => {
+    vi.spyOn(apiClient, "limits").mockRejectedValue(
+      new ApiError(429, "Installation limits unavailable"),
+    );
+    const result = await handle(
+      { type: "GET_LIMITS", account_epoch: "epoch-a", installation_only: installationOnly },
+      { tab: { incognito: true } },
+    );
+    expect(result).toMatchObject({
+      type: "LIMITS_ERROR",
+      error: { kind: "api", status: 429 },
+    });
+    if (installationOnly) expect(result).not.toHaveProperty("paid_context_ineligible");
+    else expect(result).toHaveProperty("paid_context_ineligible", true);
   },
 );
 it.each(["PAID_HISTORY", "PAID_REOPEN"])(
@@ -128,6 +320,38 @@ const cancel = (id: string) => ({
   type: "CANCEL_IMPROVE",
   source_window_id: 21,
   payload: { client_request_id: id, cancel_paid: true },
+});
+it("binds paid recovery execution and cancellation to the same owner claim", async () => {
+  const { client, server } = createPortPair();
+  Object.assign(server, { sender });
+  vi.mocked(browser.runtime.onConnect.addListener).mock.calls.at(-1)![0](server);
+  client.postMessage({
+    client_request_id: "pinned",
+    recovery_input: {
+      text: "original",
+      account_epoch: "epoch-a",
+      paid_recovery_key: "operation-a",
+    },
+  });
+  await Promise.resolve();
+  expect(paidImprovements.bindRecoveryCancellation).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ text: "original" }),
+    "epoch-a",
+    "operation-a",
+  );
+  const intended = improve("pinned");
+  await expect(
+    handle(
+      {
+        ...intended,
+        payload: { ...intended.payload, paid_recovery_key: "operation-b" },
+      },
+      sender,
+    ),
+  ).rejects.toThrow("owner unavailable");
+  await handle(cancel("pinned"), sender);
+  expect(cancelJournal).toHaveBeenCalledOnce();
+  client.disconnect();
 });
 it("executes explicit cancellation without a delayed submission and immediately frees the owner", async () => {
   const model = vi.spyOn(apiClient, "improve");
@@ -314,4 +538,20 @@ it("retains captured recovery after an unresolved-window request exits until ver
   const replacement = await owner("unresolved-recovery");
   port.disconnect();
   replacement.disconnect();
+});
+
+it("retains disabled paid lookup without claiming package absence", async () => {
+  vi.spyOn(apiClient, "limits").mockResolvedValue({
+    quota_source: "installation",
+    paid_access_status: "disabled",
+    paid_capability_absent: false,
+    per_day_remaining: 4,
+    per_day_total: 5,
+    per_minute_remaining: 4,
+    per_minute_total: 5,
+  });
+  expect(await handle({ type: "GET_LIMITS", source_window_id: 21 }, sender)).toMatchObject({
+    type: "LIMITS_RESULT",
+    payload: { rate_limit: { paid_access_status: "disabled", paid_capability_absent: false } },
+  });
 });

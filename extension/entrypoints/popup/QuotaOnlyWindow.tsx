@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import browser from "webextension-polyfill";
 import { resolveBrowserTarget } from "@shared/browser-target";
-import { extractRateLimitResponse } from "@shared/response-utils";
+import {
+  canOfferInstallationEmailBonus,
+  extractRateLimitResponse,
+  isPeriodQuotaExhausted,
+} from "@shared/response-utils";
 import { useT } from "@shared/i18n";
 import type { RateLimitInfo } from "@shared/types";
 import { EmailBonusModal } from "./components/EmailBonusModal";
@@ -10,19 +14,16 @@ import { EmailBonusModal } from "./components/EmailBonusModal";
 export function QuotaOnlyWindow({
   initialQuota,
   returnTarget,
+  offerOnLaunch,
 }: {
   initialQuota?: RateLimitInfo;
   returnTarget?: { tabId: number; sessionId: string };
+  offerOnLaunch: boolean;
 }) {
   const t = useT();
   const [quota, setQuota] = useState(initialQuota);
   const [offer, setOffer] = useState(
-    Boolean(
-      initialQuota &&
-      !initialQuota.bonus_claimed &&
-      !initialQuota.pending_improvements &&
-      (initialQuota.remaining ?? initialQuota.per_day_remaining) === 0,
-    ),
+    Boolean(offerOnLaunch && initialQuota && canOfferInstallationEmailBonus(initialQuota)),
   );
   const [alreadyClaimed, setAlreadyClaimed] = useState(false);
   const revision = useRef(0);
@@ -37,19 +38,8 @@ export function QuotaOnlyWindow({
         );
         if (!active || request !== revision.current || !info) return;
         setQuota(info);
-        if (
-          info.bonus_claimed ||
-          (info.remaining ?? info.per_day_remaining) > 0 ||
-          info.pending_improvements
-        ) {
-          setOffer(false);
-        } else if (
-          initial &&
-          !info.bonus_claimed &&
-          !info.pending_improvements &&
-          (info.remaining ?? info.per_day_remaining) === 0
-        )
-          setOffer(true);
+        if (!canOfferInstallationEmailBonus(info)) setOffer(false);
+        else if (offerOnLaunch && initial) setOffer(true);
         initial = false;
       } catch {
         /* Retain the one-shot quota snapshot while offline. */
@@ -63,7 +53,7 @@ export function QuotaOnlyWindow({
       clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [initialQuota]);
+  }, [initialQuota, offerOnLaunch]);
   const applyQuota = (info: RateLimitInfo) => {
     revision.current += 1;
     setQuota(info);
@@ -102,7 +92,7 @@ export function QuotaOnlyWindow({
         <h3>{t.appName}</h3>
         {quota && (
           <p>
-            {quota.pending_improvements
+            {quota.pending_improvements || (remaining <= 0 && !isPeriodQuotaExhausted(quota))
               ? t.quotaPending
               : remaining > 0
                 ? t.quotaAvailable(remaining)
@@ -119,7 +109,7 @@ export function QuotaOnlyWindow({
             )}
           </p>
         )}
-        {quota && !quota.bonus_claimed && !quota.pending_improvements && remaining === 0 && (
+        {quota && canOfferInstallationEmailBonus(quota) && (
           <button className="btn-upgrade" onClick={() => setOffer(true)}>
             {t.emailBonusTitle}
           </button>

@@ -7,6 +7,8 @@ export interface ImproveOwnerInput {
   audience_mode?: AudienceMode;
   goal?: ImproveGoal;
   account_epoch: string;
+  paid_recovery_key?: string;
+  paid_context_required?: true;
 }
 
 export interface ImproveOwner {

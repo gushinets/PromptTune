@@ -11,7 +11,8 @@ import type { AnalyticsTrackPayload, AnalyticsTrackContext } from "./analytics-t
 export const IMPROVE_OWNER_PORT = "prompttune-improve-owner";
 
 export type Message =
-  | { type: "AUTH_STATUS" | "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
+  | { type: "AUTH_STATUS"; source_window_id?: number; account_epoch?: string }
+  | { type: "AUTH_LOGIN" | "AUTH_LOGOUT" | "AUTH_INIT" }
   | {
       type: "PAID_HISTORY";
       source_window_id?: number;
@@ -46,6 +47,8 @@ export type Message =
         account_epoch?: string;
         client_request_id?: string;
         owner_required?: boolean;
+        paid_recovery_key?: string;
+        paid_context_required?: true;
         audience_mode?: AudienceMode;
         goal?: ImproveGoal;
         site?: string;
@@ -61,16 +64,22 @@ export type Message =
       source_window_id?: number;
       payload: { client_request_id: string; cancel_paid?: boolean };
     }
-  | { type: "IMPROVE_RESULT"; payload: ImproveResponse }
-  | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string }
+  | { type: "IMPROVE_RESULT"; payload: ImproveResponse; paid_context_ineligible?: boolean }
+  | { type: "GET_ACCOUNT_EPOCH"; account_epoch: string; paid_recovery_key?: string }
   | { type: "ASSERT_ACCOUNT_EPOCH"; account_epoch: string }
   | { type: "GET_PROMPT_LIMIT" }
-  | { type: "GET_LIMITS"; installation_only?: boolean; source_window_id?: number }
+  | {
+      type: "GET_LIMITS";
+      installation_only?: boolean;
+      source_window_id?: number;
+      account_epoch?: string;
+    }
   | {
       type: "SHOW_QUOTA";
       payload: {
         original: string;
         result?: ImproveResponse;
+        paid_refusal?: true;
         goal?: ImproveGoal;
         account_epoch?: string;
       };
