@@ -97,10 +97,17 @@ async def test_expired_code_resend_guess_limits_and_delivery_failure(quota_sessi
             await service.confirm("a", sent[-1])
 
 
-async def test_renewal_preserves_claim_and_discards_bonus(quota_sessions):
+@pytest.mark.parametrize("base", [50, 7])
+async def test_renewal_preserves_claim_and_discards_bonus(
+    client, quota_sessions, monkeypatch, base
+):
+    from app import quota_policy
     from app.services.email_bonus import EmailBonusService
     from app.services.quota import QuotaService
 
+    monkeypatch.setattr(quota_policy, "BASE_MONTHLY_IMPROVEMENTS", base)
+    public = (await client.get("/v1/config")).json()
+    assert public["free_quota"]["limit_count"] == base
     clock = [datetime(2028, 1, 10, tzinfo=UTC)]
     sent = []
 
@@ -110,11 +117,15 @@ async def test_renewal_preserves_claim_and_discards_bonus(quota_sessions):
     async with quota_sessions() as db:
         service = EmailBonusService(db, sender=send, secret="secret", now=lambda: clock[0])
         await service.request("a", "a@example.com")
-        await service.confirm("a", sent[-1])
+        awarded = await service.confirm("a", sent[-1])
+        assert awarded.remaining == awarded.total == base + 50
+        assert (await client.get("/v1/config")).json() == public
+
         clock[0] = datetime(2028, 2, 10, tzinfo=UTC)
         info = await QuotaService(db, now=lambda: clock[0]).status("a")
-        assert info.remaining == info.total == 50
+        assert info.remaining == info.total == base
         assert info.bonus_claimed and info.email_verified
+        assert (await client.get("/v1/config")).json() == public
 
 
 async def test_concurrent_claims_credit_email_once_across_installations(quota_sessions):

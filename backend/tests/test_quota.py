@@ -6,6 +6,36 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 
+@pytest.mark.parametrize("base", [50, 7])
+async def test_public_quota_matches_initial_grant_and_renewal(
+    client, quota_sessions, monkeypatch, base
+):
+    from app import quota_policy
+    from app.services.quota import QuotaService
+
+    monkeypatch.setattr(quota_policy, "BASE_MONTHLY_IMPROVEMENTS", base)
+    public = (await client.get("/v1/config")).json()["free_quota"]["limit_count"]
+    assert public == base
+
+    clock = [datetime(2028, 1, 10, tzinfo=UTC)]
+    async with quota_sessions() as db:
+        service = QuotaService(db, now=lambda: clock[0])
+        initial = await service.status("monthly")
+        assert initial.remaining == initial.total == public
+
+        reservation, _ = await service.reserve("monthly")
+        assert reservation
+        await service.finish(reservation)
+        await db.commit()
+        used = await service.status("monthly")
+        assert used.remaining == public - 1
+        assert used.total == public
+
+        clock[0] = initial.next_reset_at
+        renewed = await service.status("monthly")
+        assert renewed.remaining == renewed.total == public
+
+
 async def test_fifty_successes_and_refund(quota_sessions):
     from app.services.quota import QuotaService
 

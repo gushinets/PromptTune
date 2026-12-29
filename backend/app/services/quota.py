@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import quota_policy
 from app.api.schemas import RateLimitInfo
 from app.config import settings
 from app.db.models import ImprovementQuota, Installation, QuotaReservation
@@ -60,8 +61,8 @@ class QuotaService:
                 anchor_at=anchor,
                 period_start=anchor,
                 next_reset_at=period_boundary(anchor, 1),
-                remaining=50,
-                total=50,
+                remaining=quota_policy.BASE_MONTHLY_IMPROVEMENTS,
+                total=quota_policy.BASE_MONTHLY_IMPROVEMENTS,
                 bonus_claimed=False,
                 email_verified=False,
                 challenge_attempts=0,
@@ -85,7 +86,7 @@ class QuotaService:
                 months -= 1
             quota.period_start = period_boundary(quota.anchor_at, months)
             quota.next_reset_at = period_boundary(quota.anchor_at, months + 1)
-            quota.remaining = quota.total = 50
+            quota.remaining = quota.total = quota_policy.BASE_MONTHLY_IMPROVEMENTS
         expired = (
             (
                 await self.db.execute(

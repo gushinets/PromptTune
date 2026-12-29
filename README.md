@@ -279,13 +279,41 @@ In FastAPI mode, `GET /v1/config` exposes `prompt_input_max_chars` from the back
 blocks oversized requests before submission and analytics. Characters are counted
 as Unicode code points, matching Python (an emoji counts as one character).
 
+The same endpoint returns the base free quota without credentials or an
+`installation_id`. Reading it never creates an installation or changes a balance.
+This example uses the default input limit.
+
+```json
+{
+  "prompt_input_max_chars": 30000,
+  "free_quota": {
+    "limit_count": 50,
+    "unit": "improvement",
+    "period": "monthly",
+    "scope": "installation"
+  }
+}
+```
+
+`free_quota.limit_count` is the number of successful improvements granted to each
+installation at first use and at every monthly renewal. It must be a positive
+integer and excludes the one-time email bonus. The
+[renewal date](docs/deployment.md#any-825-monthly-quota-and-email-verification)
+follows the original installation day at Moscow midnight, using the last day of
+shorter months when needed. Unused improvements, including bonus units, expire
+at renewal. `GET /v1/limits` returns the installation's personal
+balance, bonus status and next renewal time.
+
+Older servers return only `prompt_input_max_chars`. Consumers should treat a
+missing `free_quota` as unavailable and never infer a limit from personal data.
+The extension reads the input limit from either response.
+
 If configuration is unavailable, the extension retains the last known limit or
 uses `DEFAULT_PROMPT_INPUT_MAX_CHARS` (30 000). The backend and deployment template
 also default to 30 000. Existing deployments must update any explicit
 `PROMPT_INPUT_MAX_CHARS=8000` override to `30000` before releasing the extension.
 Open panels refresh the displayed limit on focus and when becoming visible.
 Oversized originals also disable Save to Library while keeping Copy and Insert available.
-`GET /v1/limits` continues to return only request quotas.
 The n8n profile retains its existing behavior: it does not fetch FastAPI configuration
 or apply its input-length limit to improvement or local library saves.
 
