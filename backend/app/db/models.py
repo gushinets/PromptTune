@@ -16,6 +16,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from app.quota_policy import BASE_MONTHLY_IMPROVEMENTS
+
 
 class Base(DeclarativeBase):
     pass
@@ -88,8 +90,8 @@ class ImprovementQuota(Base):
     anchor_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     next_reset_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    remaining: Mapped[int] = mapped_column(Integer, default=50)
-    total: Mapped[int] = mapped_column(Integer, default=50)
+    remaining: Mapped[int] = mapped_column(Integer, default=BASE_MONTHLY_IMPROVEMENTS)
+    total: Mapped[int] = mapped_column(Integer, default=BASE_MONTHLY_IMPROVEMENTS)
     bonus_claimed: Mapped[bool] = mapped_column(default=False)
     email: Mapped[str | None] = mapped_column(String(254))
     email_verified: Mapped[bool] = mapped_column(default=False)

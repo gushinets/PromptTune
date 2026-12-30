@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import AwareDatetime, BaseModel, Field
 
 from app.goals import AudienceMode, ImproveGoal
+from app.quota_policy import BASE_MONTHLY_IMPROVEMENTS
 
 
 class ImproveRequest(BaseModel):
@@ -24,8 +25,8 @@ class RateLimitInfo(BaseModel):
     pending_improvements: int = 0
     exhausted: bool | None = None
     email_bonus_outcome: Literal["awarded", "already_claimed"] | None = None
-    remaining: int = 50
-    total: int = 50
+    remaining: int = BASE_MONTHLY_IMPROVEMENTS
+    total: int = BASE_MONTHLY_IMPROVEMENTS
     next_reset_at: datetime | None = None
     bonus_claimed: bool = False
     email_verified: bool = False
